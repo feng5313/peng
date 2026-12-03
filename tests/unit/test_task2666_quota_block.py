@@ -329,13 +329,72 @@ class TestCooldownAndBlockSemantics:
         info = cfg._get_failure_info("z-glm5.3")
         assert info.cooldown == cfg.max_cooldown
 
-    def test_new_declaration_does_not_shorten_block(self):
-        """多个事务先后报错：恢复时刻取更晚者（不缩短既有阻塞）"""
+    def test_latest_declaration_overrides_stale_block(self):
+        """🔧 事务#3009：最新声明是权威事实——陈旧长冷却不得给"已恢复"声明续命
+
+        实测事故：00:54:44 z-glm5.3 声明额度将在 01:11:40 恢复（cooldown=1015s），
+        01:11:39（距真实恢复仅1秒）再撞一次429；旧实现 `cooldown = max(旧冷却,
+        新剩余)` 保留 1015s，把两个事务静默挂到 01:28:34，白等约17分钟。
+        """
         cfg = _make_cfg()
         t = time.time()
-        cfg.mark_provider_blocked("z-glm5.3", t + 1800, "事务A额度耗尽")
-        cfg.mark_provider_blocked("z-glm5.3", t + 600, "事务B额度耗尽")
+        cfg.mark_provider_blocked("z-glm5.3", t + 1800, "事务A额度耗尽（长窗口）")
+        cfg.mark_provider_blocked("z-glm5.3", t + 1, "事务B额度耗尽（额度已恢复又撞一次）")
+        info = cfg._get_failure_info("z-glm5.3")
+        assert info.unavailable_until <= t + 2, (
+            f"陈旧长阻塞未被最新声明覆盖: {info.unavailable_until}"
+        )
+        assert info.cooldown <= cfg.default_cooldown, (
+            f"陈旧冷却给新声明续命: cooldown={info.cooldown}"
+        )
+        assert cfg._usable_remaining("z-glm5.3") <= cfg.default_cooldown
+
+    def test_longer_later_declaration_still_extends(self):
+        """滚动窗口下更晚的恢复时刻同样按最新声明生效（覆盖是双向的）"""
+        cfg = _make_cfg()
+        t = time.time()
+        cfg.mark_provider_blocked("z-glm5.3", t + 60, "短窗口声明")
+        cfg.mark_provider_blocked("z-glm5.3", t + 1800, "更晚声明（滚动窗口）")
         assert cfg.provider_blocked("z-glm5.3")[0] == pytest.approx(t + 1800, abs=1)
+        assert cfg._usable_remaining("z-glm5.3") > 1790
+
+    def test_wait_loop_is_interruptible_and_announced(self, monkeypatch):
+        """🔧 事务#3009：额度等待必须①可向事务输出可见②被暂停/紧急info立刻打断"""
+        cfg = _make_cfg()
+        cfg.mark_provider_blocked("z-glm5.3", time.time() + 600, "额度耗尽(429)")
+        slept: list[float] = []
+        monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
+        written: list[str] = []
+
+        class _FakeOutputManager:
+            def write_output(self, task_id, content, source="system"):
+                written.append(content)
+
+        monkeypatch.setattr(
+            "peng.task.output_manager.get_output_manager", lambda: _FakeOutputManager()
+        )
+        monkeypatch.setattr(cfg, "_wait_interrupted", lambda tid, p: True)
+
+        waited = cfg._wait_provider_usable("z-glm5.3", task_id=999)
+        assert waited <= 2.0, f"紧急中断未生效: waited={waited}"
+        assert written, "额度等待未写入事务输出（WebUI看起来就是卡死）"
+        assert "z-glm5.3" in written[0] and "额度硬阻塞" in written[0]
+
+    def test_wait_loop_adopts_earlier_recovery(self, monkeypatch):
+        """跨进程复查：其他事务落盘更早恢复时刻时立刻返回，不死等到原时刻
+
+        断言用本循环自己累计的 waited（time.sleep 被 DB/输出管理等组件共享调用，
+        sum(slept) 会混入他方轮询睡眠，不可作为本循环的度量）。
+        """
+        cfg = _make_cfg()
+        cfg.mark_provider_blocked("z-glm5.3", time.time() + 600, "额度耗尽(429)")
+        slept: list[float] = []
+        monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
+        remaining_seq = iter([600.0, 600.0, 120.0, 120.0, 0.0])
+        monkeypatch.setattr(cfg, "_usable_remaining", lambda p, now=None: next(remaining_seq))
+        monkeypatch.setattr(cfg, "_wait_interrupted", lambda tid, p: False)
+        waited = cfg._wait_provider_usable("z-glm5.3", task_id=999)
+        assert waited <= 5.0, f"未采纳更早的恢复时刻: waited={waited}"
 
 
 class TestPersistenceAcrossProcesses:

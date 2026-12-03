@@ -2096,6 +2096,12 @@ class LLMConfig(BaseModel):
         🔧 事务#2666：显式指定/锁定的provider处于额度硬阻塞时，尊重用户意图仍
         用它，但必须等到恢复时刻再发请求——立即返回只会发起注定失败的429请求。
 
+        🔧 事务#3009：等待改为1秒小步循环，并具备三项能力（旧实现是一次性长睡，
+        在 WebUI 上与"卡死"无法区分且完全不可打断）：
+        - 每轮复查跨进程状态，恢复时刻被其他事务提前时立刻返回；
+        - 每2秒检测事务状态/进程身份/未读紧急info，暂停·重启·紧急指示可立刻中断；
+        - 向事务输出写一条可见的"⏳ 锁定provider额度冷却，等到HH:MM:SS"提示。
+
         Returns:
             实际等待秒数（0=立即可用）
         """
@@ -2113,14 +2119,42 @@ class LLMConfig(BaseModel):
                 else ""
             )
         )
-        # 等待期间每30秒更新一次心跳，避免心跳超时
-        wait_interval = 30
-        wait_remaining = wait_needed
-        while wait_remaining > 0:
-            sleep_time = min(wait_interval, wait_remaining)
+        # 🔧 事务#3009：等待必须在**事务输出**里可见。旧实现只写 server logger，
+        # WebUI 侧一片空白——风主看到的是"事务卡死半小时"却毫不知原因。
+        self._announce_provider_wait(provider, task_id, wait_needed, blocked_detail)
+
+        # 🔧 事务#3009：小步睡眠 + 每轮复查。旧实现每30秒才醒一次且从不复查：
+        # ① 其他事务落盘的更早恢复时刻不能及时生效；② 暂停/重启/紧急info完全打
+        # 不断（resume 后新进程再挂一遍，旧进程仍挂到冷却结束才退出）。
+        step = 1.0
+        interrupt_interval = 2.0
+        heartbeat_interval = 30.0
+        waited = 0.0
+        since_interrupt = 0.0
+        since_heartbeat = 0.0
+        while wait_needed > 0:
+            sleep_time = min(step, wait_needed)
             time.sleep(sleep_time)
-            wait_remaining -= sleep_time
-            if task_id is not None:
+            waited += sleep_time
+            wait_needed -= sleep_time
+            since_interrupt += sleep_time
+            since_heartbeat += sleep_time
+            if task_id is None:
+                continue
+            # 跨进程复查：以落盘状态为准（其他事务的额度声明可能提前或推后恢复时刻）
+            wait_needed = self._usable_remaining(provider)
+            if wait_needed <= 0:
+                logger.info(
+                    f"[LLMConfig] {provider} 阻塞已解除（跨进程状态更新），"
+                    f"已等待 {waited:.1f} 秒后返回"
+                )
+                break
+            if since_interrupt >= interrupt_interval:
+                since_interrupt = 0.0
+                if self._wait_interrupted(task_id, provider):
+                    break
+            if since_heartbeat >= heartbeat_interval:
+                since_heartbeat = 0.0
                 try:
                     from peng.task.manager import TaskManager
 
@@ -2128,7 +2162,97 @@ class LLMConfig(BaseModel):
                     task_manager.update_heartbeat(task_id)
                 except Exception as e:
                     logger.debug(f"[LLMConfig] 心跳更新失败: {e}")
-        return wait_needed
+        return waited
+
+    def _announce_provider_wait(
+        self,
+        provider: str,
+        task_id: int | None,
+        wait_needed: float,
+        blocked_detail: tuple[float, str] | None,
+    ) -> None:
+        """把"锁定provider额度冷却等待"写入事务输出（事务#3009）
+
+        额度等待不是卡死，但静默等待在 WebUI 上与卡死无法区分；必须写明等什么、
+        等到几点、能否打断。失败绝不阻塞等待主流程。
+        """
+        if task_id is None:
+            return
+        # 短暂冷却（<10秒）不值得占用事务输出，避免刷屏
+        if wait_needed < 10:
+            return
+        try:
+            from peng.common.colors import ANSI_COLORS
+            from peng.llm.tool_engine import fmt_wait_duration
+            from peng.task.output_manager import get_output_manager
+
+            detail = ""
+            if blocked_detail:
+                detail = (
+                    f"，恢复时刻 "
+                    f"{time.strftime('%m-%d %H:%M:%S', time.localtime(blocked_detail[0]))}"
+                    + (f"（{blocked_detail[1]}）" if blocked_detail[1] else "")
+                )
+            msg = (
+                f"⏳ [LLMConfig] 锁定provider {provider} 不可用（冷却/额度硬阻塞），"
+                f"等待约{fmt_wait_duration(wait_needed)}后继续{detail}"
+                f"——这是额度等待而非卡死，暂停/取消/紧急info可立刻打断\n"
+            )
+            get_output_manager().write_output(
+                task_id=task_id,
+                content=f"{ANSI_COLORS.get('bright_yellow')}{msg}{ANSI_COLORS.get('reset')}",
+                source="system",
+            )
+        except Exception as e:  # pragma: no cover - 提示失败不影响等待语义
+            logger.debug(f"[LLMConfig] 额度等待提示写入失败(忽略): {e}")
+
+    def _wait_interrupted(self, task_id: int, provider: str) -> bool:
+        """额度等待期间的中断检测（事务#3009）
+
+        命中以下任一条件立刻结束等待：事务被暂停/取消（状态非 running/accepting）、
+        事务被重启（DB记录的 process_id 与当前进程不同）、收到未读紧急info（!开头）。
+        旧实现的整段 sleep 是检测真空期，resume/紧急指示完全无法生效。
+        """
+        try:
+            from peng.task.info import (
+                get_unread_info_items,
+                is_urgent_content,
+                parse_info_to_list_with_status,
+            )
+            from peng.task.manager import TaskManager
+
+            task = TaskManager().db.get_task(task_id)
+        except Exception as e:  # pragma: no cover - 查询失败不打断等待
+            logger.debug(f"[LLMConfig] 等待中断检测查询失败(忽略): {e}")
+            return False
+        if not task:
+            logger.info(f"[LLMConfig] 事务#{task_id} 已不存在，结束 {provider} 额度等待")
+            return True
+        status = task.get("status")
+        if status not in ("running", "accepting"):
+            logger.info(
+                f"[LLMConfig] 事务#{task_id} 状态={status}（暂停/取消），"
+                f"结束 {provider} 额度等待"
+            )
+            return True
+        pid = task.get("process_id")
+        if pid and pid != os.getpid():
+            logger.info(
+                f"[LLMConfig] 事务#{task_id} 记录进程#{pid}≠当前#{os.getpid()}（已重启），"
+                f"结束旧进程的 {provider} 额度等待"
+            )
+            return True
+        info_items = parse_info_to_list_with_status(task.get("info") or "")
+        urgent = [
+            item for item in get_unread_info_items(info_items) if is_urgent_content(item["content"])
+        ]
+        if urgent:
+            logger.info(
+                f"[LLMConfig] 事务#{task_id} 收到紧急info（{len(urgent)}条），"
+                f"结束 {provider} 额度等待立刻处理"
+            )
+            return True
+        return False
 
     def mark_provider_blocked(
         self, provider: str, until_ts: float | None, reason: str = "额度耗尽(429)"
@@ -2154,11 +2278,17 @@ class LLMConfig(BaseModel):
 
         info.failure_count += 1
         info.last_failure_time = now
-        if until_ts is not None and until_ts > now:
-            # 新声明不缩短既有阻塞（多个事务先后报错时取更保守的恢复时刻）
-            info.unavailable_until = max(info.unavailable_until, until_ts)
-            # 启发式冷却同步到阻塞窗口（封顶max_cooldown），使冷却语义与硬阻塞一致
-            info.cooldown = max(info.cooldown, min(int(until_ts - now), self.max_cooldown))
+        if until_ts is not None:
+            # 🔧 事务#3009：服务端声明的恢复时刻是**权威事实**，按最新声明重设阻塞
+            # 窗口与启发式冷却。旧实现取 max()——上一次429留下的陈旧长冷却会给新的
+            # "已恢复"声明续命：实测 z-glm5.3 额度 01:11:40 已恢复，00:54:44 留下的
+            # cooldown=1015s 却在 01:11:39 再次429后被 max(1015,1)=1015 保留，把两个
+            # 事务静默挂到 01:28:34（白等约17分钟）。
+            info.unavailable_until = until_ts if until_ts > now else 0.0
+            # floor=default_cooldown：多个事务同时醒来的惊群回避；cap=max_cooldown。
+            info.cooldown = max(
+                min(int(max(until_ts - now, 0)), self.max_cooldown), self.default_cooldown
+            )
         else:
             # 额度耗尽但无恢复时刻：最长保守冷却，避免其他事务反复撞墙
             info.cooldown = self.max_cooldown
