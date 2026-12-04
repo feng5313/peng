@@ -116,6 +116,14 @@ class FailureInfo:
 #: （时区歧义/荒谬数值），不建立硬阻塞，回落既有自适应冷却语义
 QUOTA_BLOCK_MAX_SECONDS = 72 * 3600
 
+#: naive文案"刚刚已过"的宽容窗口（秒，事务#3021）：本地墙钟按分钟取整、响应延迟、
+#: 时钟抖动都会让"将在 T 重置"在到达时变成 T-ε。此时额度其实**此刻已恢复**，必须按
+#: 已恢复处理；绝不能再走"UTC自愈"——那会凭空加上本地时区偏移（CST=+8小时），把刚
+#: 恢复的额度谎报成8小时后恢复（实测 #3021 在 06:28:47 恢复却被挂到 14:28:47，白挂4小时）。
+#: 上限取 600 秒：真实 UTC 墙钟与本地解释相差整小时级（最浅的时区偏移也有30分钟），
+#: 远超该窗口，仍由 UTC 自愈分支处理。
+QUOTA_RESET_JUST_PAST_GRACE_SECONDS = 600
+
 #: 完整日期时间（ISO/API文案格式，可带时区后缀）
 _QUOTA_DATETIME_RE = re.compile(
     r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
@@ -171,10 +179,13 @@ def _quota_epoch_sane(epoch: float, now: float) -> bool:
 
 
 def _parse_quota_datetime_token(token: str, now: float) -> float | None:
-    """解析日期时间token为epoch秒（含时区歧义自愈）
+    """解析日期时间token为epoch秒（含"刚刚已过"宽容与时区歧义自愈）
 
-    naive 值先按本地时区解释；若得到过去时刻（文案其实是UTC墙钟），再按UTC
-    解释——取两者中落在合理未来的那个。带显式时区（Z/±hh:mm）则精确换算。
+    naive 值先按本地时区解释；落在合理未来即定案。若得到**刚刚已过**的时刻
+    （≤QUOTA_RESET_JUST_PAST_GRACE_SECONDS），那是墙钟取整/响应延迟造成的微小过去，
+    额度此刻已恢复 → 按 now 返回（事务#3021：此前这类文案被UTC自愈分支加上8小时，
+    刚恢复的额度被谎报成8小时后恢复）。只有过去得远超该窗口（小时级）才怀疑文案
+    是 UTC 墙钟并按 UTC 重新解释。带显式时区（Z/±hh:mm）则精确换算。
     """
     from datetime import datetime, timezone
 
@@ -202,6 +213,10 @@ def _parse_quota_datetime_token(token: str, now: float) -> float | None:
             epoch_local = dt.timestamp()  # naive → 按本地时区解释
             if _quota_epoch_sane(epoch_local, now):
                 return epoch_local
+            # 🔧 事务#3021：刚刚已过（墙钟取整/响应延迟）= 额度已恢复，按 now 返回；
+            # 绝不能用UTC解释给它加上整小时的本地时区偏移。
+            if 0 <= now - epoch_local <= QUOTA_RESET_JUST_PAST_GRACE_SECONDS:
+                return now
             epoch_utc = dt.replace(tzinfo=timezone.utc).timestamp()  # 文案为UTC墙钟
             if _quota_epoch_sane(epoch_utc, now):
                 return epoch_utc
@@ -224,6 +239,10 @@ def _parse_quota_time_only(token: str, now: float) -> float | None:
     target = today.replace(hour=hour, minute=minute, second=sec, microsecond=0)
     epoch = target.timestamp()
     if epoch <= now:
+        # 🔧 事务#3021：刚刚已过（≤宽容窗口）说明额度此刻已恢复，按 now 返回；
+        # 只有明显过去（超过窗口）才顺延到明天——否则刚恢复的额度被挂一整天。
+        if now - epoch <= QUOTA_RESET_JUST_PAST_GRACE_SECONDS:
+            return now
         epoch += 86400  # 已过→明天（配额窗口通常≤数小时，顺延合理）
     if _quota_epoch_sane(epoch, now):
         return epoch

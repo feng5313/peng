@@ -5701,8 +5701,20 @@ class ToolExecutionEngine:
                         )
                 # 使用绝对deadline避免误差积累（exit_on_unexpected_status执行时间不可忽略）
                 deadline = time.monotonic() + wait_time
+                _hb_last = time.monotonic()
                 while time.monotonic() < deadline:
                     self.exit_on_unexpected_status()
+                    # 🔧 事务#3021：本等待循环（最长300秒）此前不刷新心跳，心跳看门狗
+                    # 把"额度等待"误判为真卡死并连续两次强制恢复（06:00、06:34），白白
+                    # 重启runner。与额度分段等待同样每30秒保活。
+                    if task_id and time.monotonic() - _hb_last >= 30:
+                        try:
+                            self.task_manager.update_heartbeat(task_id)
+                        except Exception as _hb_err:
+                            logger.debug(
+                                f"[ToolEngine] provider重试等待心跳更新失败(忽略): {_hb_err}"
+                            )
+                        _hb_last = time.monotonic()
                     # 🔧 事务#2064：重试等待期间同样检测紧急中断/控制信号——
                     # 此前该等待循环（429限流最长300秒）是检测真空期，用户发的
                     # 感叹号紧急info/消息完全无法打断。检测到则立刻跳出等待，

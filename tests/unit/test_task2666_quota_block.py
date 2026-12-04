@@ -150,6 +150,39 @@ class TestParseQuotaResetTime:
         assert epoch > now, "UTC墙钟文案被误判为过去时刻而丢弃"
         assert epoch <= future + 2, f"UTC解释偏差过大: {epoch} vs {future}"
 
+    def test_just_past_local_reset_means_recovered(self):
+        """🔧 事务#3021事故：恢复时刻"刚刚已过"必须按已恢复，绝不+本地时区偏移
+
+        现场：06:28:47（本地CST）撞429，文案"您的限额将在 2026-12-04 06:28:47 重置"
+        （本地墙钟，到达时已过1秒）。旧实现走UTC自愈得到 14:28:47，把刚恢复的额度
+        谎报成8小时后恢复，事务白挂4小时。
+        """
+        now = time.time()
+        wall = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 1))
+        epoch, src = parse_quota_reset_time(
+            f"已达到 5 小时的使用上限。您的限额将在 {wall} 重置", None, now=now
+        )
+        assert epoch is not None
+        assert epoch == pytest.approx(now, abs=2), f"刚刚已过被推后: {epoch} vs {now}"
+        assert "文案重置时刻" in src
+
+    def test_time_only_just_past_not_rolled_to_tomorrow(self):
+        """仅时刻文案同样按刚刚已过处理，不顺延24小时"""
+        now = time.time()
+        wall = time.strftime("%H:%M:%S", time.localtime(now - 1))
+        epoch, _src = parse_quota_reset_time(f"您的限额将在 {wall} 重置", None, now=now)
+        assert epoch == pytest.approx(now, abs=2), f"仅时刻被顺延到明天: {epoch}"
+
+    def test_just_past_declaration_yields_no_long_block(self):
+        """刚刚已过的声明落盘后不得形成长硬阻塞（provider应在default_cooldown内可用）"""
+        cfg = _make_cfg()
+        now = time.time()
+        wall = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 1))
+        epoch, src = parse_quota_reset_time(f"限额将在 {wall} 重置", None, now=now)
+        cfg.mark_provider_blocked("z-glm5.3", epoch, f"额度耗尽(429)，{src}")
+        assert cfg.blocked_remaining("z-glm5.3") == 0.0, "刚恢复却被建立长硬阻塞"
+        assert cfg._usable_remaining("z-glm5.3") <= cfg.default_cooldown
+
     def test_epoch_in_message(self):
         now = time.time()
         epoch, src = parse_quota_reset_time(
