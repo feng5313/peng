@@ -916,7 +916,7 @@ class TaskTool(Tool):
      示例：status 1（显示事务#1的状态）
 5. 创建子事务：subtask <parent_id> 事务需求描述 --prompt 提示词名称 --workdir 子事务工作目录 --creator 子事务创建者 [--small-model]
      示例：subtask 1 子事务需求描述 --prompt 提示词名称 --small-model （创建子事务，指定需求描述，指定提示词名称，使用小模型）
-     注意：子事务创建后不会自动启动，需用task start <子事务id>启动。
+     注意：创建子事务必须使用task-master技能！ 子事务创建后不会自动启动，需用task start <子事务id>启动。
 6. 删除子事务：delete <id>
      示例：delete 5（递归删除事务#5及其所有子事务，树根事务不可删除）
 7. 列出所有未归档根事务：trees（无需参数）
