@@ -68,8 +68,143 @@ class TaskCancelledError(Exception):
     """
 
 
-# thinking标签预编译正则（用于_parse_thinking_tags）
-_THINKING_TAG_PATTERN = re.compile(r"<think\>(.*?)\</think\>", re.DOTALL)
+# 🔧 事务#3098：流式 thinking 标签候选集合。
+# 旧实现把开始/结束标签写成损坏常量（"༌"=U+0F0C 与 "pmat"），实际永远匹配不到，
+# 只能靠"仅有 </think>"的 sglang 兼容分支误打误撞生效；且不识别 <thinking> 变体
+# （实测 Strata 引擎上的 qwen4-35b 在长上下文+高温下会自发输出 </thinking>，
+# 导致思考永远不结束，正文与工具调用全部滞留 thinking 通道 → 空响应）。
+_THINK_START_TAGS = ("<think>", "<thinking>")
+_THINK_END_TAGS = ("</think>", "</thinking>")
+
+# 🔧 事务#3098：文本形态工具调用（部分后端不解析成结构化 tool_calls，直接以文本返回）。
+# 两种形态：
+#   1) sglang 风格  <function=grep><parameter=path>..</parameter></function>
+#   2) JSON 风格    <tool_call>{"name": "grep", "arguments": {...}}</tool_call>
+_XML_FUNC_CALL_RE = re.compile(r"<function=([A-Za-z_][\w.\-]*)\s*>(.*?)</function>", re.DOTALL)
+_XML_PARAM_RE = re.compile(r"<parameter=([A-Za-z_][\w.\-]*)\s*>(.*?)</parameter>", re.DOTALL)
+_XML_TOOL_CALL_JSON_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+# 工具名合法性（从文本里恢复调用前先校验，避免把思考里的伪代码/示例当真实调用）
+_TOOL_NAME_SAFE_RE = re.compile(r"^[A-Za-z_][\w.\-]*$")
+
+_ALL_THINK_TAGS = _THINK_START_TAGS + _THINK_END_TAGS
+
+
+def _pending_tag_prefix_len(text: str) -> int:
+    """返回 text 末尾与任一思考标签前缀重合的最长长度（0=无重合）
+
+    流式输出中标签会被拆到多个 chunk（"<th" + "ink>"），末尾必须缓冲，
+    否则标签永远匹配不到，思考无法开始/结束（事务#3098 现场：
+    模型输出 <thinking> 而解析器只认损坏常量，正文与工具调用全被吞进思考）。
+    """
+    best = 0
+    for tag in _ALL_THINK_TAGS:
+        limit = min(len(tag) - 1, len(text))
+        for length in range(limit, 0, -1):
+            if text.endswith(tag[:length]):
+                if length > best:
+                    best = length
+                break
+    return best
+
+
+def extract_text_tool_calls(text: str) -> tuple[list[ToolCall], list[tuple[int, int]]]:
+    """从任意文本中提取文本形态工具调用（模块级，便于 tool_engine 复用）
+
+    支持两种形态：
+      1) sglang 风格：<function=grep><parameter=path>..</parameter></function>
+      2) JSON 风格：  <tool_call>{"name": "grep", "arguments": {...}}</tool_call>
+
+    Returns:
+        (tool_calls, spans)：spans 为每个调用在原文中的 [start, end) 区间，
+        供调用方按需把已恢复的调用文本从 content/thinking 中剥离。
+    """
+    if not text:
+        return [], []
+
+    found: list[tuple[int, int, ToolCall]] = []
+
+    # 形态1：<tool_call>{"name": ..., "arguments": {...}}</tool_call>
+    for match in _XML_TOOL_CALL_JSON_RE.finditer(text):
+        raw_json = match.group(1)
+        try:
+            payload = json.loads(raw_json)
+        except json.JSONDecodeError:
+            logger.debug(f"[LLM Client] tool_call JSON 解析失败: {raw_json[:200]}")
+            continue
+        if not isinstance(payload, dict):
+            continue
+        name = payload.get("name") or payload.get("tool") or ""
+        arguments = payload.get("arguments", payload.get("parameters", {}))
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                arguments = {"__raw__": arguments}
+        if (
+            not isinstance(name, str)
+            or not _TOOL_NAME_SAFE_RE.match(name)
+            or not isinstance(arguments, dict)
+        ):
+            continue
+        found.append(
+            (match.start(), match.end(), ToolCall(id="xml_0", name=name, arguments=arguments))
+        )
+
+    # 形态2：<function=name><parameter=k>v</parameter>...</function>
+    for match in _XML_FUNC_CALL_RE.finditer(text):
+        function_name = match.group(1).strip()
+        function_body = match.group(2)
+        if not _TOOL_NAME_SAFE_RE.match(function_name):
+            continue
+        arguments: dict[str, Any] = {
+            param_match.group(1).strip(): param_match.group(2).strip("\n")
+            for param_match in _XML_PARAM_RE.finditer(function_body)
+        }
+        if not arguments and function_body.strip():
+            # 函数体可能是 JSON 参数：<function=grep>{"pattern": ...}</function>
+            try:
+                parsed = json.loads(function_body.strip())
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                arguments = parsed
+        found.append(
+            (
+                match.start(),
+                match.end(),
+                ToolCall(id="xml_0", name=function_name, arguments=arguments),
+            )
+        )
+
+    if not found:
+        return [], []
+
+    found.sort(key=lambda item: item[0])
+    tool_calls = [item[2] for item in found]
+    spans = [(item[0], item[1]) for item in found]
+    for index, tool_call in enumerate(tool_calls):
+        tool_call.id = f"xml_{index}"
+        logger.debug(
+            f"[LLM Client] 从文本解析tool_call: {tool_call.name}({tool_call.arguments})"
+        )
+    return tool_calls, spans
+
+
+def strip_text_tool_calls(text: str) -> str:
+    """删除文本中已恢复为工具调用的 XML/JSON 块（保留其余正文）
+
+    用途：文本形态调用被采纳后，原始 XML 文本若继续留在 content/thinking 里进入
+    下一轮上下文，模型会看到"自己上次既输出了 XML 文本又有 tool_calls"，容易重复
+    调用（write/bash 等有副作用的工具尤其危险）。
+    """
+    if not text:
+        return text
+    _tool_calls, spans = extract_text_tool_calls(text)
+    if not spans:
+        return text
+    for start, end in reversed(spans):
+        text = text[:start] + text[end:]
+    return text
 
 
 # 多模态附件part估算token数（与MessageHistory.estimate_tokens保持一致）
@@ -1619,19 +1754,14 @@ class GLMClient:
                         # 处理缓冲区中残留的内容（未闭合的 thinking 标签）
                         if thinking_buffer:
                             if in_thinking:
-                                # 未闭合的 thinking 标签，提取内容作为 thinking 输出
-                                thinking_start = "༌"
-                                if thinking_buffer.startswith(thinking_start):
-                                    remaining_thinking = thinking_buffer[len(thinking_start) :]
-                                    # 只有当 thinking 内容非空时才输出
-                                    if remaining_thinking and remaining_thinking.strip():
-                                        yield StreamChunk(thinking=remaining_thinking)
-                                    elif remaining_thinking:
-                                        # 空的 thinking 内容，跳过不输出
-                                        pass
-                                else:
-                                    # 异常情况，直接作为普通内容输出
-                                    yield StreamChunk(content=thinking_buffer)
+                                # 🔧 事务#3098：缓冲区里就是未闭合的思考文本（不含标签），
+                                # 直接作为 thinking 输出。旧实现误判 buffer 会以开始标签
+                                # 开头（且该标签常量本身是损坏的 "༌"），残留思考被整段丢弃。
+                                if thinking_buffer.strip():
+                                    yield StreamChunk(thinking=thinking_buffer)
+                            else:
+                                # 非思考态残留（正常流程不会出现）：按普通内容输出，避免丢字
+                                yield StreamChunk(content=thinking_buffer)
                         logger.debug(f"[LLM Client] SSE流结束，共读取{line_count}行")
                         break
 
@@ -1856,13 +1986,12 @@ class GLMClient:
                                 usage=current_usage,
                             )
                         else:
-                            # 如果没有标准tool_call，尝试从content中解析xml格式的tool_call（sglang格式）
-                            xml_tool_calls = self._parse_xml_tool_calls(current_content)
+                            # 如果没有标准tool_call，尝试从 content/thinking 文本恢复工具调用
+                            # （部分后端不解析，直接以 XML/JSON 文本返回；事务#3098）
+                            xml_tool_calls = self._recover_text_tool_calls(
+                                current_content, current_thinking
+                            )
                             if xml_tool_calls:
-                                logger.debug(
-                                    f"[LLM Response] 从content解析到xml格式tool_call: "
-                                    f"{len(xml_tool_calls)}个"
-                                )
                                 yield StreamChunk(
                                     tool_calls=xml_tool_calls,
                                     finish_reason=finish_reason,
@@ -1951,19 +2080,24 @@ class GLMClient:
         self, content: str, buffer: str = "", in_thinking: bool = False
     ) -> tuple[dict[str, Any], list[str]]:
         """
-        流式解析 content 中的 <think></think> 标签，支持跨 chunk 处理
+        流式解析思考标签（<think> / <thinking>），支持跨 chunk 处理
 
-        Qwen 等模型会在响应中包含 <think></think> 标签，需要将它们分离出来
-        以便分别用不同颜色显示。此方法支持处理被拆分到多个 chunk 中的标签。
+        不同模型/后端的思考标签写法不一：Qwen 用 <think>...</think>；实测 Strata 引擎上的
+        qwen4-35b 在长上下文+高温下会自发写 <thinking>/</thinking>；sglang 剥离开始标签后
+        只留 </think>。三类都要正确切分——否则思考永远不结束，正文与（文本形态的）工具调用
+        全部滞留 thinking 通道，最终被判"空响应"重试（事务#3098 根因之一）。
+
+         🔧 事务#3098：旧实现把标签写成损坏常量（thinking_start="༌" U+0F0C、
+        thinking_end="pmat"），实际永远匹配不到，只剩"仅 </think>"兼容分支误打误撞生效。
 
         Args:
             content: 当前 chunk 的内容字符串
-            buffer: 上一个 chunk 留下的缓冲区内容
+            buffer: 上一个 chunk 留下的缓冲区（thinking 态下为已累积的思考文本，不含标签）
             in_thinking: 是否正处于 thinking 标签内
 
         Returns:
             (thinking_info, content_parts):
-                - thinking_info: 包含 thinking 内容和缓冲状态的字典
+                - thinking_info: {"content": 思考文本, "buffer": 缓冲, "in_thinking": 状态}
                 - content_parts: 普通内容列表
 
         示例:
@@ -1971,188 +2105,127 @@ class GLMClient:
             输出：({"content": "思考内容", "buffer": "", "in_thinking": False}, ["正式回答"])
 
             输入："<think>思考" (未闭合)
-            输出：({"content": "", "buffer": "<think>思考", "in_thinking": True}, [])
+            输出：({"content": "", "buffer": "思考", "in_thinking": True}, [])
 
             输入："<think></think>" (空标签)
             输出：({"content": "", "buffer": "", "in_thinking": False}, [])
         """
-        # 标签常量
-        thinking_start = "༌"
-        thinking_end = "pmat"
 
-        # 合并缓冲区和当前内容
-        full_content = buffer + content if buffer else content
+        def _find_first(text: str, tags: tuple[str, ...]) -> tuple[int, str | None]:
+            """返回最早出现的标签位置与标签文本（无则 (-1, None)）"""
+            best_pos: int = -1
+            best_tag: str | None = None
+            for tag in tags:
+                pos = text.find(tag)
+                if pos != -1 and (best_pos == -1 or pos < best_pos):
+                    best_pos, best_tag = pos, tag
+            return best_pos, best_tag
 
-        thinking_result = {"content": "", "buffer": "", "in_thinking": in_thinking}
-        content_parts = []
+        full_content = (buffer or "") + content
+        thinking_result: dict[str, Any] = {
+            "content": "",
+            "buffer": "",
+            "in_thinking": in_thinking,
+        }
+        content_parts: list[str] = []
 
-        if in_thinking:
-            # 已经在 thinking 标签内，buffer 中存放的是之前 chunk 累积的 thinking 内容（不含 ི 标签）
-            # 在当前 chunk 中查找结束标签
-            end_pos = full_content.find(thinking_end)
+        while full_content:
+            if in_thinking:
+                end_pos, end_tag = _find_first(full_content, _THINK_END_TAGS)
+                if end_pos == -1:
+                    # 思考还未结束：整段留在缓冲区等下一 chunk（避免重复输出）
+                    thinking_result["buffer"] = full_content
+                    thinking_result["in_thinking"] = True
+                    return thinking_result, content_parts
+                thinking_result["content"] += full_content[:end_pos]
+                full_content = full_content[end_pos + len(end_tag) :]
+                in_thinking = False
+                continue
+
+            start_pos, start_tag = _find_first(full_content, _THINK_START_TAGS)
+            end_pos, end_tag = _find_first(full_content, _THINK_END_TAGS)
+            if start_pos != -1 and (end_pos == -1 or start_pos < end_pos):
+                # 有开始标签：标签前的普通内容先输出，然后进入思考态
+                if start_pos > 0:
+                    content_parts.append(full_content[:start_pos])
+                full_content = full_content[start_pos + len(start_tag) :]
+                in_thinking = True
+                continue
             if end_pos != -1:
-                # 找到结束标签，full_content[:end_pos] 就是完整的 thinking 内容
-                thinking_result["content"] = full_content[:end_pos]
-                # 剩余内容继续解析（可能有多个标签或普通内容）
-                remaining = full_content[end_pos + len(thinking_end) :]
+                # 只有结束标签（后端剥离了开始标签，如 sglang）：之前的内容视为思考
+                thinking_result["content"] += full_content[:end_pos]
+                full_content = full_content[end_pos + len(end_tag) :]
+                continue
+            # 无任何标签：全部是普通内容——但末尾若是某个标签的前缀（标签被拆到下一个
+            # chunk，如 "<th" + "ink>"），必须缓冲起来等下一 chunk，否则标签永远匹配不到。
+            keep_len = _pending_tag_prefix_len(full_content)
+            if keep_len:
+                if len(full_content) > keep_len:
+                    content_parts.append(full_content[:-keep_len])
+                thinking_result["buffer"] = full_content[-keep_len:]
                 thinking_result["in_thinking"] = False
-                # 递归处理剩余内容
-                if remaining:
-                    sub_result, sub_content = self._parse_thinking_tags_streaming(
-                        remaining, "", False
-                    )
-                    if sub_result.get("content"):
-                        thinking_result["content"] += sub_result["content"]
-                    thinking_result["buffer"] = sub_result["buffer"]
-                    thinking_result["in_thinking"] = sub_result["in_thinking"]
-                    content_parts.extend(sub_content)
                 return thinking_result, content_parts
-            # 未找到结束标签，全部内容都是 thinking 的一部分，存入缓冲区
-            thinking_result["buffer"] = full_content
-            return thinking_result, content_parts
-        # 不在 thinking 标签内，查找开始标签
-        start_pos = full_content.find(thinking_start)
-        if start_pos != -1:
-            # 找到开始标签，提取标签前的普通内容
-            before_tag = full_content[:start_pos]
-            if before_tag:
-                content_parts.append(before_tag)
+            content_parts.append(full_content)
+            break
 
-            # 从开始标签之后查找结束标签
-            remaining = full_content[start_pos + len(thinking_start) :]
-            end_pos = remaining.find(thinking_end)
-
-            if end_pos != -1:
-                # 找到完整标签，提取 thinking 内容
-                thinking_result["content"] = remaining[:end_pos]
-                thinking_result["in_thinking"] = False
-                # 递归处理剩余内容（可能有多个标签）
-                after_tag = remaining[end_pos + len(thinking_end) :]
-                if after_tag:
-                    sub_result, sub_content = self._parse_thinking_tags_streaming(
-                        after_tag, "", False
-                    )
-                    if sub_result.get("content"):
-                        thinking_result["content"] += sub_result["content"]
-                    thinking_result["buffer"] = sub_result["buffer"]
-                    thinking_result["in_thinking"] = sub_result["in_thinking"]
-                    content_parts.extend(sub_content)
-                return thinking_result, content_parts
-            # 未找到结束标签，进入 thinking 状态，buffer 存储已累积的 thinking 内容（不含 ི）
-            thinking_result["in_thinking"] = True
-            thinking_result["buffer"] = remaining
-            return thinking_result, content_parts
-
-        # 兼容sglang格式：检查sglang结束标签（sglang可能缺少开始标签）
-        # 注意：不依赖sglang开始标签，只检查结束标签
-        sglang_end = "</think>"
-        sglang_end_pos = full_content.find(sglang_end)
-        if sglang_end_pos != -1:
-            # 找到sglang结束标签
-            # 检查是否有Qwen开始标签（Qwen优先）
-            qwen_start_pos = full_content.find(thinking_start)
-            if qwen_start_pos == -1 or qwen_start_pos > sglang_end_pos:
-                # 没有Qwen开始标签，或者Qwen开始标签在sglang结束标签之后
-                # 将sglang结束标签之前的内容当作thinking内容
-                thinking_result["content"] = full_content[:sglang_end_pos]
-                thinking_result["in_thinking"] = False
-                # 递归处理剩余内容
-                after_tag = full_content[sglang_end_pos + len(sglang_end) :]
-                if after_tag:
-                    sub_result, sub_content = self._parse_thinking_tags_streaming(
-                        after_tag, "", False
-                    )
-                    if sub_result.get("content"):
-                        thinking_result["content"] += sub_result["content"]
-                    thinking_result["buffer"] = sub_result["buffer"]
-                    thinking_result["in_thinking"] = sub_result["in_thinking"]
-                    content_parts.extend(sub_content)
-                return thinking_result, content_parts
-
-        # 没有开始标签，全部是普通内容
-        content_parts.append(full_content)
+        thinking_result["in_thinking"] = in_thinking
         return thinking_result, content_parts
+
+    def _recover_text_tool_calls(
+        self, content: str, thinking: str = ""
+    ) -> list[ToolCall]:
+        """
+        🔧 事务#3098：从 content / thinking 文本中恢复文本形态的工具调用
+
+        优先级：content > thinking（content 是模型"正式输出"，更可信）。
+        模型把工具调用写进思考（reasoning_content / 标签内思考）时，provider 未解析成
+        结构化 tool_calls，此类响应旧实现必然被判"空响应"重试，白烧数万 tokens
+        （实测 #3093 连续约 10 轮空响应，每次 2~4 万 prompt tokens）。
+        思考内容不进入下一轮上下文（thinking_type="thinking" 保留模式除外），
+        因此恢复出的调用不会与下一轮重复执行。
+        """
+        tool_calls = self._parse_xml_tool_calls(content)
+        if tool_calls:
+            logger.debug(
+                f"[LLM Response] 从content解析到文本形态tool_call: {len(tool_calls)}个"
+            )
+            return tool_calls
+        if thinking:
+            tool_calls = self._parse_xml_tool_calls(thinking)
+            if tool_calls:
+                logger.warning(
+                    f"[LLM Response] 从思考内容恢复文本形态tool_call: {len(tool_calls)}个"
+                    f"({', '.join(tc.name for tc in tool_calls)})，provider={self.provider}"
+                )
+        return tool_calls
 
     def _parse_xml_tool_calls(self, content: str) -> list[ToolCall]:
         """
-        解析 content 中的 xml 格式 tool_call（sglang 格式）
+        解析文本中的工具调用（兼容两种文本形态）
 
-        sglang 格式的 tool_call 格式如下：
-        <function=read>
-        <parameter=filePath>
-        /tmp/webui.log
-        </parameter>
-        </function>
+        部分后端不会把模型输出的工具调用解析成结构化 tool_calls，而是原样以文本返回：
+          1) sglang 风格：
+             <function=read>
+             <parameter=filePath>
+             /tmp/webui.log
+             </parameter>
+             </function>
+          2) JSON 风格：
+             <tool_call>{"name": "grep", "arguments": {"pattern": "...", "path": "..."}}</tool_call>
 
         Args:
-            content: 包含 xml 格式 tool_call 的内容字符串
+            content: 包含文本形态 tool_call 的内容字符串（content 或 thinking 均可）
 
         Returns:
             ToolCall 对象列表
         """
-        tool_calls = []
-
-        # 使用正则表达式匹配 <function>...</function> 标签
-        pattern = r"<function=([^>]+)>(.*?)</function>"
-        for match in re.finditer(pattern, content, re.DOTALL):
-            function_name = match.group(1).strip()
-            function_body = match.group(2)
-
-            # 解析参数：匹配 <parameter=参数名>参数值</parameter> 格式
-            arguments = {}
-            param_pattern = r"<parameter=([^>]+)>(.*?)</parameter>"
-            for param_match in re.finditer(param_pattern, function_body, re.DOTALL):
-                param_name = param_match.group(1).strip()
-                param_value = param_match.group(2).strip()
-                arguments[param_name] = param_value
-
-            # 创建 ToolCall 对象
-            tool_call = ToolCall(
-                id=f"sglang_{len(tool_calls)}", name=function_name, arguments=arguments
-            )
-            tool_calls.append(tool_call)
-
-            logger.debug(
-                f"[LLM Client] 从content解析xml格式tool_call: {function_name}({arguments})"
-            )
-
+        tool_calls, _spans = self._extract_xml_tool_calls(content)
         return tool_calls
 
-    def _parse_thinking_tags(self, content: str) -> tuple[list[str], list[str]]:
-        """
-        解析 content 中的 <think\\> 标签，分离思考内容和普通内容
+    def _extract_xml_tool_calls(
+        self, text: str
+    ) -> tuple[list[ToolCall], list[tuple[int, int]]]:
+        """🔧 事务#3098：从任意文本中提取文本形态工具调用（委托模块级实现）"""
+        return extract_text_tool_calls(text)
 
-        Qwen 等模型会在响应中包含 <think\\> 标签，需要将它们分离出来
-        以便分别用不同颜色显示。
 
-        Args:
-            content: 原始内容字符串
-
-        Returns:
-            (thinking_parts, content_parts): 思考内容列表和普通内容列表
-
-        示例:
-            输入："<think\\>思考内容\\</think\\>正式回答"
-            输出：(["思考内容"], ["正式回答"])
-
-            输入："开始 <think\\>思考\\</think\\>中间 <think\\>更多思考\\</think\\>结束"
-            输出：(["思考", "更多思考"], ["开始 ", "中间 ", "结束"])
-        """
-        thinking_parts = []
-        content_parts = []
-
-        last_end = 0
-        for match in _THINKING_TAG_PATTERN.finditer(content):
-            # 添加标签前的普通内容
-            if match.start() > last_end:
-                content_parts.append(content[last_end : match.start()])
-
-            # 添加标签内的思考内容
-            thinking_parts.append(match.group(1))
-
-            last_end = match.end()
-
-        # 添加最后一个标签后的普通内容
-        if last_end < len(content):
-            content_parts.append(content[last_end:])
-        return thinking_parts, content_parts

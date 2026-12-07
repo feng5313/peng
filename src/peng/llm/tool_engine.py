@@ -41,7 +41,13 @@ from peng.config import get_agent_name, get_master_name, load_config
 from peng.config.loader import AllProvidersBlockedError, parse_quota_reset_time
 from peng.llm.rate_gate import RATE_GATE_MAX_WINDOW_SECONDS, get_rate_gate, rate_domain_key
 from peng.hooks.manager import HookManager
-from peng.llm.client import GLMClient, LLMError, StreamStallError, TaskCancelledError
+from peng.llm.client import (
+    GLMClient,
+    LLMError,
+    StreamStallError,
+    TaskCancelledError,
+    strip_text_tool_calls,
+)
 from peng.task.info import is_urgent_content
 from peng.task.output_manager import get_output_manager
 from peng.tools.base import DualOutput, Tool, ToolError
@@ -5916,6 +5922,23 @@ class ToolExecutionEngine:
             # 会阻止该移除（连续空响应时空assistant+提醒对不断累积）；
             # 前置注入后空assistant被正常pop，提醒保留为history尾部
             self._remind_thinking_only(history, thinking, content, tool_calls)
+
+            # 🔧 事务#3098：文本形态工具调用（provider 未解析，客户端从 content/thinking
+            # 恢复，id 前缀 xml_）被采纳后，把原始 XML/JSON 块从 content/thinking 中剥离——
+            # 否则下一轮上下文里"既有 XML 文本又有 tool_calls"，模型容易重复调用
+            # （write/bash 等有副作用的工具尤其危险）。
+            if tool_calls and any(
+                str(getattr(tc, "id", "")).startswith("xml_") for tc in tool_calls
+            ):
+                _raw_len = (len(content or ""), len(thinking or ""))
+                content = strip_text_tool_calls(content or "")
+                thinking = strip_text_tool_calls(thinking or "")
+                if _raw_len != (len(content), len(thinking)):
+                    logger.info(
+                        f"[ToolEngine] 事务#{task_id} 已从content/thinking剥离文本形态"
+                        f"工具调用原文（content {_raw_len[0]}→{len(content)}字符，"
+                        f"thinking {_raw_len[1]}→{len(thinking)}字符）"
+                    )
 
             # 6. 更新历史：添加助手消息
             # 当有 tool_calls 时，将 reasoning_content 合并到同一个 assistant 消息中
