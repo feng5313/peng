@@ -76,7 +76,7 @@
     "current_provider": "z-glm5",
     "enable_fallback": true,
     "thinking_mode": "auto",
-    "temperature": 0.7,
+    "temperature": 0.6,
     "max_tokens": 60000,
     "thinking_budget": 4096,
     "frequency_penalty": 0.3,
@@ -114,22 +114,22 @@
       "symbol_output_intervention": "⚠️ 你的输出被检测为无效输出（连续输出大量纯符号字符，无任何字母或中文文字）！该输出已被系统丢弃。请停止输出符号串，立即用正常的中英文语言思考或回复，并调用工具执行实际操作！"
     },
     "providers": {
-      "swift-qwen3.8-iq3": {
+      "qwen4-35b-q4": {
         "api_key": "dummy",
         "base_url": "http://localhost:8080/v1",
-        "model": "swift-1.5-iq3_s",
-        "small_model": "swift-1.5-iq3_s",
+        "model": "qwen4-35b-a3b",
+        "small_model": "qwen4-35b-a3b",
         "thinking_type": "chat_template_kwargs",
-        "reasoning_effort": "xhigh",
+        "thinking_mode": "high",
         "preserve_thinking": true,
         "vision": "yes",
         "enable": false,
         "icon": "🐱",
-        "max_concurrent": 2,
+        "max_concurrent": 5,
         "max_tokens": 32000,
         "thinking_overload_threshold": 32000,
         "compact_threshold": 320000,
-        "priority": 90,
+        "priority": 96,
         "price_input_hit": 0.08,
         "price_input_miss": 1,
         "price_output": 3,
@@ -138,7 +138,7 @@
         "overthinking_threshold": 3,
         "sampling_params": {
           "thinking_on": {
-            "temperature": 0.99,
+            "temperature": 0.3,
             "top_p": 0.95
           },
           "thinking_off": {
