@@ -168,3 +168,121 @@ class TestRecoverFromThinking:
 
     def test_nothing_to_recover(self, client):
         assert client._recover_text_tool_calls("普通回答", "普通思考") == []
+
+
+class TestChatStreamRecoversFromReasoning:
+    """端到端：#3093 现场（XML 在 reasoning_content、content 空、finish=stop）必须产出 tool_calls"""
+
+    @pytest.mark.asyncio
+    async def test_reasoning_xml_becomes_tool_calls(self, monkeypatch, tmp_path):
+        import json as _json
+        from unittest.mock import MagicMock
+
+        import httpx
+
+        import peng.llm.prefill_tracker as prefill_mod
+        import peng.llm.rate_gate as rg_mod
+        import peng.llm.throughput_tracker as tp_mod
+        import peng.task.output_manager as om_mod
+        from peng.config.loader import LLMConfig, ProviderConfig
+
+        reasoning = (
+            "先确认一下。\n"
+            "<tool_call><function=grep><parameter=pattern>invalidateTexture</parameter>"
+            "<parameter=path>D:/work/fcc/src/texture_cache.cpp</parameter></function></tool_call>"
+        )
+        sse_lines = [
+            'data: {"choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}]}',
+            "data: "
+            + _json.dumps(
+                {"choices": [{"delta": {"reasoning_content": reasoning}, "finish_reason": None}]},
+                ensure_ascii=False,
+            ),
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+            'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}',
+            "data: [DONE]",
+        ]
+
+        class _FakeResp:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+            request = object()
+
+            def raise_for_status(self):
+                return None
+
+            def iter_lines(self):
+                yield from sse_lines
+
+            def close(self):
+                pass
+
+        class _FakeCM:
+            def __enter__(self):
+                return _FakeResp()
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(httpx.Client, "stream", lambda self, method, url, **kw: _FakeCM())
+        monkeypatch.setattr(rg_mod, "get_rate_gate", lambda *a, **k: MagicMock())
+        monkeypatch.setattr(prefill_mod, "get_prefill_tracker", lambda *a, **k: MagicMock())
+        monkeypatch.setattr(tp_mod, "get_throughput_tracker", lambda *a, **k: MagicMock())
+        monkeypatch.setattr(om_mod, "get_output_manager", lambda *a, **k: MagicMock())
+
+        cfg = LLMConfig()
+        cfg.providers = {
+            "fake-qwen": ProviderConfig(
+                api_key="k1",
+                base_url="http://fake:8080/v1",
+                model="qwen4",
+                small_model="qwen4",
+                enable=True,
+                priority=99,
+            )
+        }
+        cfg.max_concurrent = 0  # 关闭跨进程并发槽位（测试不写真实槽位文件）
+        cfg._failed_providers_path = tmp_path / "failed_providers.json"
+        monkeypatch.setattr(GLMClient, "config", property(lambda self: cfg))
+
+        class _FakeTaskMgr:
+            def get_task(self, task_id=None):
+                return {"content": "", "info": "[]", "status": "running"}
+
+            def update_heartbeat(self, task_id):
+                pass
+
+        class _FakeMsgMgr:
+            def get_task_manager(self):
+                return _FakeTaskMgr()
+
+        client = GLMClient()
+        chunks = []
+        stream = client.chat_stream(
+            task_id=None,
+            messages=[{"role": "user", "content": "查一下 invalidateTexture"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "grep",
+                        "description": "搜索",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+            message_manager=_FakeMsgMgr(),
+        )
+        async for chunk in stream:
+            chunks.append(chunk)
+
+        tool_calls = [tc for c in chunks if c.tool_calls for tc in c.tool_calls]
+        assert [tc.name for tc in tool_calls] == ["grep"], "reasoning 中的 XML 工具调用必须被恢复"
+        assert tool_calls[0].arguments == {
+            "pattern": "invalidateTexture",
+            "path": "D:/work/fcc/src/texture_cache.cpp",
+        }
+        assert tool_calls[0].id.startswith("xml_")
