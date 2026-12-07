@@ -284,9 +284,9 @@ class ChecklistTool(Tool):
 常用功能：
 1. 读取：action=read（获取当前事务的checklist内容）
 2. 重写：action=write content progress=<0-100整数，必填>（重写checklist内容，同时更新事务总体进度，支持\\n换行符）
-3. 编辑：action=edit oldString newString [replaceAll] [progress=<0-100>，可选不填则保留当前进度]（编辑/替换checklist中部分内容）
+3. 替换：action=replace oldString newString [replaceAll] [progress=<0-100>，可选不填则保留当前进度]（编辑/替换checklist中部分内容）
 4. 查看其他事务：action=read id=<其他事务ID>（只读，不能修改其他事务的checklist）
-重要：write操作时必须提供progress参数（0-100整数，必填）；edit操作时progress可选（不填保留当前进度）。report工具要求progress=100时才允许汇报！
+重要：write操作时必须提供progress参数（0-100整数，必填）；replace操作时progress可选（不填保留当前进度）。report工具要求progress=100时才允许汇报！
 注意：
 checklist 在任务初期必须严格按照需求原样填写，禁止改变描述（因为此时你还没有全面了解情况，改变描述很可能歪曲需求！）
 checklist 应该随着任务进展更新补充为详细完整的任务功能列表、进展（⌛表示未完成， ✅表示已完成）、后继工作相关详细信息、相关代码位置和问题跟踪表，更新时禁止简化checklist避免丢失已有工作记录！
@@ -300,8 +300,8 @@ checklist 和待办事项无关的已完成且提交git的事项必须从checkli
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["read", "write", "edit"],
-                    "description": "操作类型：read=读取检查清单，write=更新检查清单，edit=编辑检查清单（功能类似文件edit工具）",
+                    "enum": ["read", "write", "replace"],
+                    "description": "操作类型：read=读取检查清单，write=更新检查清单，replace=编辑检查清单（功能类似文件edit工具）",
                 },
                 "content": {
                     "type": "string",
@@ -309,7 +309,7 @@ checklist 和待办事项无关的已完成且提交git的事项必须从checkli
                 },
                 "progress": {
                     "type": "string",
-                    "description": "事务总体进度，0-100的整数（也接受JSON数字）。write操作时必填；edit操作时可选（不提供或非法则保留当前进度）。report工具要求progress=100才允许汇报！",
+                    "description": "事务总体进度，0-100的整数（也接受JSON数字）。write操作时必填；replace操作时可选（不提供或非法则保留当前进度）。report工具要求progress=100才允许汇报！",
                 },
                 "id": {
                     "type": "integer",
@@ -317,15 +317,15 @@ checklist 和待办事项无关的已完成且提交git的事项必须从checkli
                 },
                 "oldString": {
                     "type": "string",
-                    "description": "要替换的文本（edit操作时必填）",
+                    "description": "要替换的文本（replace操作时必填）",
                 },
                 "newString": {
                     "type": "string",
-                    "description": "替换后的文本（edit操作时必填，必须与oldString不同）",
+                    "description": "替换后的文本（replace操作时必填，必须与oldString不同）",
                 },
                 "replaceAll": {
                     "type": "boolean",
-                    "description": "是否替换所有匹配的oldString（edit操作时可选，默认false）",
+                    "description": "是否替换所有匹配的oldString（replace操作时可选，默认false）",
                 },
             },
             "required": ["action"],
@@ -346,13 +346,13 @@ checklist 和待办事项无关的已完成且提交git的事项必须从checkli
         执行ChecklistTool操作
 
         Args:
-            action: 操作类型（read/write/edit）
+            action: 操作类型（read/write/replace）
             content: 检查清单内容（write时必填）
-            progress: 事务总体进度 0-100（write/edit时可选）
+            progress: 事务总体进度 0-100（write/replace时可选）
             id: 事务ID（可选，不提供则操作当前事务；其他事务只读）
-            oldString: 要替换的文本（edit时必填）
-            newString: 替换后的文本（edit时必填）
-            replaceAll: 是否替换所有匹配（edit时可选，默认False）
+            oldString: 要替换的文本（replace时必填）
+            newString: 替换后的文本（replace时必填）
+            replaceAll: 是否替换所有匹配（replace时可选，默认False）
         Returns:
             DualOutput: 执行结果
         """
@@ -430,7 +430,7 @@ checklist 和待办事项无关的已完成且提交git的事项必须从checkli
                     display = summary
                 return DualOutput(summary=summary, display=display)
 
-            elif action == "edit":
+            elif action == "replace":
                 # 非自身事务禁止编辑
                 if is_other_task:
                     return DualOutput(
@@ -439,13 +439,13 @@ checklist 和待办事项无关的已完成且提交git的事项必须从checkli
                     )
                 if not oldString:
                     return DualOutput(
-                        summary="❌ edit操作需要提供oldString参数",
-                        display="❌ edit操作需要提供oldString参数",
+                        summary="❌ replace操作需要提供oldString参数",
+                        display="❌ replace操作需要提供oldString参数",
                     )
                 if not newString:
                     return DualOutput(
-                        summary="❌ edit操作需要提供newString参数",
-                        display="❌ edit操作需要提供newString参数",
+                        summary="❌ replace操作需要提供newString参数",
+                        display="❌ replace操作需要提供newString参数",
                     )
                 if oldString == newString:
                     return DualOutput(
