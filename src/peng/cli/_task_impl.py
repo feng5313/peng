@@ -1053,6 +1053,77 @@ def _section_html(icon_title: str, content_html: str) -> str:
     return f'<div class="task-section"><h3>{_h(icon_title)}</h3>{content_html}</div>'
 
 
+# compact工具成功结果消息格式（tool_engine.py compact_by_id 返回），统计解析用（事务#3090）
+_COMPACT_OK_RE = re.compile(r"已精简：id\s*(\d+)\s*对应的工具返回结果，从(\d+)字符精简到(\d+)字符")
+# compact工具失败消息中的id格式（"id#xxxx"，#用于避免构成marker子串被误精简）
+_COMPACT_ERR_ID_RE = re.compile(r"id#(\d+)")
+
+
+def _compact_usage_stats(messages: list[Any]) -> list[dict]:
+    """统计上下文中 compact 工具的调用使用情况（事务#3090，供事务详情页展示）
+
+    扫描上下文消息：assistant 消息 tool_calls 中 name=compact 的调用（提取参数id），
+    配对 role=tool 且 name=compact 的结果消息，解析每次调用的成败与字符变化。
+
+    Returns:
+        按消息流顺序的统计列表，每项：
+        {"id": str, "ok": bool, "orig": int, "new": int, "message": str}
+        - ok=True: 成功精简，orig/new 为精简前/后字符数，message 为工具返回原文
+        - ok=False: 失败调用，message 为错误原文；结果消息缺失时 message 为空串
+    """
+    import json
+
+    call_ids: dict[str, str] = {}  # tool_call_id -> compact调用参数id
+    call_order: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant" or not msg.get("tool_calls"):
+            continue
+        for tc in msg["tool_calls"]:
+            fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+            if not isinstance(fn, dict) or fn.get("name") != "compact":
+                continue
+            tcid = str(tc.get("id") or "")
+            raw_args = fn.get("arguments", "")
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                compact_id = str(args.get("id", "")) if isinstance(args, dict) else ""
+            except Exception:
+                compact_id = ""
+            call_ids[tcid] = compact_id
+            call_order.append(tcid)
+    if not call_ids:
+        return []
+
+    stats: list[dict] = []
+    seen: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "tool" or msg.get("name") != "compact":
+            continue
+        tcid = str(msg.get("tool_call_id") or "")
+        seen.add(tcid)
+        content = _content_to_text(msg.get("content"))
+        m = _COMPACT_OK_RE.search(content)
+        if m:
+            stats.append(
+                {
+                    "id": m.group(1),
+                    "ok": True,
+                    "orig": int(m.group(2)),
+                    "new": int(m.group(3)),
+                    "message": content,
+                }
+            )
+        else:
+            em = _COMPACT_ERR_ID_RE.search(content)
+            cid = call_ids.get(tcid, "") or (em.group(1) if em else "")
+            stats.append({"id": cid, "ok": False, "orig": 0, "new": 0, "message": content})
+    # 有调用但结果消息缺失（如上下文消息被删除）时兜底列出
+    for tcid in call_order:
+        if tcid not in seen:
+            stats.append({"id": call_ids.get(tcid, ""), "ok": False, "orig": 0, "new": 0, "message": ""})
+    return stats
+
+
 def render_task_detail_html(task_id: int, task_agents_md_override: str | None = None) -> str | None:
     """渲染事务详情 HTML 字符串（进程内纯渲染，供 WebUI API 直接调用）
 
@@ -1549,6 +1620,39 @@ def render_task_detail_html(task_id: int, task_agents_md_override: str | None = 
             </h3>
             <div class="context-full" style="display:none">{messages_html}{collapse_html}</div>
         </div>""")
+
+        # ── compact使用统计（事务#3090）：统计compact工具调用情况，列在当前上下文下方 ──
+        compact_stats = _compact_usage_stats(messages)
+        if compact_stats:
+            ok_count = sum(1 for s in compact_stats if s["ok"])
+            fail_count = len(compact_stats) - ok_count
+            total_orig = sum(s["orig"] for s in compact_stats)
+            total_new = sum(s["new"] for s in compact_stats)
+            summary = f"共{len(compact_stats)}次调用：成功{ok_count}次，失败{fail_count}次"
+            if ok_count:
+                summary += f"；累计从{total_orig:,}字符精简到{total_new:,}字符，节省{total_orig - total_new:,}字符"
+            stat_items = []
+            for s in compact_stats:
+                cid = _h(str(s["id"] or "?"))
+                if s["ok"]:
+                    stat_items.append(
+                        f'<li>✅ id {cid}: 从{s["orig"]:,}字符精简到{s["new"]:,}字符（节省{s["orig"] - s["new"]:,}字符）</li>'
+                    )
+                elif s["message"]:
+                    err = s["message"].strip()
+                    # 剥离工具结果时间戳前缀（tool_engine写入的 "[YYYY-MM-DD HH:MM:SS] "）
+                    err = re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*", "", err)
+                    if len(err) > 100:
+                        err = err[:100] + "…"
+                    stat_items.append(f'<li>❌ id {cid}: {_h(err)}</li>')
+                else:
+                    stat_items.append(f'<li>❌ id {cid}: (结果消息缺失)</li>')
+            parts.append(
+                _section_html(
+                    f"🧹 compact使用统计 ({summary})",
+                    f'<ul class="md-list">{"".join(stat_items)}</ul>',
+                )
+            )
 
     # ── Info ──
     if task.get("info") and task.get("info") != "[]":
