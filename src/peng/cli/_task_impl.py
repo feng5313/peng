@@ -1621,7 +1621,7 @@ def render_task_detail_html(task_id: int, task_agents_md_override: str | None = 
             <div class="context-full" style="display:none">{messages_html}{collapse_html}</div>
         </div>""")
 
-        # ── compact使用统计（事务#3090）：统计compact工具调用情况，列在当前上下文下方 ──
+        # ── compact使用统计（事务#3090）：统计compact工具调用情况，列在当前上下文下方（仅总计） ──
         compact_stats = _compact_usage_stats(messages)
         if compact_stats:
             ok_count = sum(1 for s in compact_stats if s["ok"])
@@ -1631,28 +1631,7 @@ def render_task_detail_html(task_id: int, task_agents_md_override: str | None = 
             summary = f"共{len(compact_stats)}次调用：成功{ok_count}次，失败{fail_count}次"
             if ok_count:
                 summary += f"；累计从{total_orig:,}字符精简到{total_new:,}字符，节省{total_orig - total_new:,}字符"
-            stat_items = []
-            for s in compact_stats:
-                cid = _h(str(s["id"] or "?"))
-                if s["ok"]:
-                    stat_items.append(
-                        f'<li>✅ id {cid}: 从{s["orig"]:,}字符精简到{s["new"]:,}字符（节省{s["orig"] - s["new"]:,}字符）</li>'
-                    )
-                elif s["message"]:
-                    err = s["message"].strip()
-                    # 剥离工具结果时间戳前缀（tool_engine写入的 "[YYYY-MM-DD HH:MM:SS] "）
-                    err = re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*", "", err)
-                    if len(err) > 100:
-                        err = err[:100] + "…"
-                    stat_items.append(f'<li>❌ id {cid}: {_h(err)}</li>')
-                else:
-                    stat_items.append(f'<li>❌ id {cid}: (结果消息缺失)</li>')
-            parts.append(
-                _section_html(
-                    f"🧹 compact使用统计 ({summary})",
-                    f'<ul class="md-list">{"".join(stat_items)}</ul>',
-                )
-            )
+            parts.append(_section_html(f"🧹 compact使用统计 ({summary})", ""))
 
     # ── Info ──
     if task.get("info") and task.get("info") != "[]":
