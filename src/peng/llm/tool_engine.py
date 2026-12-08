@@ -3472,6 +3472,36 @@ class ToolExecutionEngine:
         except (TypeError, ValueError):
             return 1024
 
+    def _get_empty_response_config(self) -> tuple[int, float]:
+        """获取空响应重试配置（provider级别优先，None=使用全局值）
+
+        Returns:
+            (max_retries, retry_interval): max_retries=0表示无限重试
+        """
+        cfg = getattr(self.llm, "provider_config", None)
+        if isinstance(cfg, dict):
+            prov_max = cfg.get("empty_response_max_retries")
+            prov_interval = cfg.get("empty_response_retry_interval")
+            if prov_max is not None:
+                try:
+                    max_retries = int(prov_max)
+                except (TypeError, ValueError):
+                    max_retries = 10
+            else:
+                max_retries = getattr(self.llm.config, "empty_response_max_retries", 10)
+            if prov_interval is not None:
+                try:
+                    retry_interval = float(prov_interval)
+                except (TypeError, ValueError):
+                    retry_interval = 10.0
+            else:
+                retry_interval = getattr(self.llm.config, "empty_response_retry_interval", 10.0)
+        else:
+            max_retries = getattr(self.llm.config, "empty_response_max_retries", 10)
+            retry_interval = getattr(self.llm.config, "empty_response_retry_interval", 10.0)
+
+        return (max_retries, retry_interval)
+
     def _allocate_compact_id(self) -> str:
         """分配唯一的4位数字ID（1000-9999，事务#2114）
 
@@ -4060,7 +4090,8 @@ class ToolExecutionEngine:
         self._last_context_tight_iter = -1_000_000
         self._consecutive_blocks = 0
         self._consecutive_empty = 0  # 连续空响应计数
-        self._max_consecutive_empty = 2  # 连续空响应上限，超过则强制结束
+        _init_max_retries, _ = self._get_empty_response_config()
+        self._max_consecutive_empty = _init_max_retries  # 连续空响应上限（可配置，0=无限）
         self._history = history
         self.compact_since_last_progress = 0
         self.last_progress = 0
@@ -6626,6 +6657,8 @@ class ToolExecutionEngine:
             )
 
             # 空响应处理机制：当content为空且无tool_calls时，可能是上下文过长导致模型返回空响应
+            # 🔧 事务#3105：真空响应=无content且无thinking且无tool_calls。若模型有thinking
+            # 输出（thinking-only），说明它在工作，不算"连续空响应"（由下方 elif 分支重置计数）。
             if (
                 should_complete
                 and not exhausted
@@ -6634,6 +6667,7 @@ class ToolExecutionEngine:
                 and not should_quit
                 and not tool_calls
                 and not content.strip()
+                and not thinking.strip()
             ):
                 est_tokens = history.get_token_count()
 
@@ -6648,11 +6682,36 @@ class ToolExecutionEngine:
 
                 self._consecutive_empty += 1
 
-                if self._consecutive_empty <= 2:
-                    # tokens未超限但空响应：可能是一时问题，直接重试（不结束事务）
+                # 从配置读取重试参数（provider级别优先，支持热更新）
+                _max_retries, _retry_interval = self._get_empty_response_config()
+
+                # 判断是否应该重试：max_retries=0表示无限重试
+                _should_retry = (_max_retries == 0) or (self._consecutive_empty <= _max_retries)
+
+                if _should_retry:
+                    # 空响应重试阶段：等待间隔后重试（防止高频空转烧token）
+                    if _retry_interval > 0:
+                        time.sleep(_retry_interval)
+
+                    # 上下文较大时执行compact压缩（tokens超过阈值50%时）
+                    if est_tokens > effective_compact_threshold * 0.5:
+                        ratio = max(0.36, 1 - self._consecutive_empty * 0.16)
+                        orig, after_compact = history.compact(
+                            effective_compact_threshold * ratio, 0.6
+                        )
+                        if orig > after_compact:
+                            history_list = []  # 跳过增量异常检测
+                            self._last_injected_nest = None
+                            self._last_injected_workdir = None
+
+                    # 构建重试提示消息（区分无限/有限重试）
+                    if _max_retries == 0:
+                        _retry_label = f"无限重试"
+                    else:
+                        _retry_label = f"{self._consecutive_empty}/{_max_retries}"
                     warn_msg = (
                         f"⚠️ [toolengine] 事务#{task_id} 空响应(tokens={est_tokens})，"
-                        f"直接重试（{self._consecutive_empty}/2）。"
+                        f"{_retry_label}，等待{_retry_interval:.0f}秒后继续。"
                     )
                     logger.warning(warn_msg)
                     get_output_manager().write_output(
@@ -6661,41 +6720,14 @@ class ToolExecutionEngine:
                         source="system",
                     )
                     should_complete = False
-                elif (
-                    self._consecutive_empty <= 5 and est_tokens > effective_compact_threshold * 0.5
-                ):
-                    # tokens超限：执行compact后重试
-                    ratio = 1 - (self._consecutive_empty) * 0.16
-                    ratio = max(0.36, ratio)
-                    orig, after_compact = history.compact(effective_compact_threshold * ratio, 0.6)
-                    if orig > after_compact:
-                        history_list = []  # 跳过增量异常检测
-                        # compact 后历史被压缩，nest/workdir 信息可能丢失，重置跟踪变量以便重新注入
-                        self._last_injected_nest = None
-                        self._last_injected_workdir = None
-                    warn_msg = (
-                        f"⚠️ [toolengine] 事务#{task_id} 空响应(tokens={est_tokens})，"
-                        f"compact: {orig} → {after_compact}，继续重试"
-                        f"（{self._consecutive_empty}/5）"
-                    )
-                    logger.warning(warn_msg)
-                    _sys_err = (
-                        f"{ANSI_COLORS.get('bright_yellow')}{warn_msg}{ANSI_COLORS.get('reset')}\n"
-                    )
-                    if self._should_report_system_error(_sys_err):
-                        get_output_manager().write_output(
-                            task_id=task_id,
-                            content=_sys_err,
-                            source="system",
-                        )
-                    should_complete = False
                 else:
-                    # 清空上下文重启事务处理
+                    # 超过最大重试次数：清空上下文重启事务处理
                     # （🔧 事务#2084 Fix3：经熔断器防死循环——反复空响应restart
                     # 无效时15分钟内第3次起改为pause，避免死循环烧钱）
                     warn_msg = (
                         f"⚠️ [toolengine] 事务#{task_id} 空响应(tokens={est_tokens})，"
-                        f"compact处理无效，清空上下文重启事务处理"
+                        f"已达最大重试次数({_max_retries})，"
+                        f"清空上下文重启事务处理"
                     )
                     logger.warning(warn_msg)
                     get_output_manager().write_output(
@@ -6704,9 +6736,24 @@ class ToolExecutionEngine:
                         source="system",
                     )
                     self._engine_restart_with_breaker(
-                        task_id, detail=f"空响应compact无效(tokens={est_tokens})"
+                        task_id, detail=f"空响应重试耗尽(tokens={est_tokens})"
                     )
                     should_complete = True
+            elif not content.strip() and not tool_calls and thinking.strip() and not should_quit:
+                # 🔧 事务#3105：thinking-only（有思考输出但无正式内容/工具调用）。
+                # 有思考输出说明模型在工作，不视为"连续空响应"——重置计数并继续迭代
+                # （thinking_only_reminder 提醒已在本轮注入，促使模型输出正式内容）。
+                # 移除本轮空assistant避免累积（与空响应处理同款清理）；防止模型持续
+                # only-thinking 无限空转由 thinking_overload_threshold 强制关闭思考兜底。
+                messages = getattr(history, "_messages", [])
+                if (
+                    messages
+                    and messages[-1].get("role") == "assistant"
+                    and not messages[-1].get("tool_calls")
+                ):
+                    messages.pop()
+                self._consecutive_empty = 0
+                should_complete = False
             elif content.strip() or tool_calls:
                 # 有有效内容或工具调用，重置空响应计数
                 self._consecutive_empty = 0

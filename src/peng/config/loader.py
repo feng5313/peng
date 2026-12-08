@@ -1365,6 +1365,12 @@ class ProviderConfig(BaseModel):
     # None 时使用全局 LLMConfig.pua_threshold
     pua_threshold: int | None = None
 
+    # 空响应重试配置（provider级别覆盖，None=使用全局LLMConfig值）
+    # empty_response_max_retries: 最大重试次数，0=无限重试，超过则清空上下文重启事务
+    # empty_response_retry_interval: 每次重试的最小间隔秒数
+    empty_response_retry_interval: float | None = None
+    empty_response_max_retries: int | None = None
+
     def is_vision_enabled(self) -> bool:
         return self.vision.lower() in ("true", "on,", "yes", "enabled", "only")
 
@@ -1597,6 +1603,12 @@ class LLMConfig(BaseModel):
     # 一旦调用了write/edit/line_edit进行有效工作，重置计数器并恢复思考模式。
     # 单位：字节，0=禁用此功能
     thinking_overload_threshold: int = 81920  # 80K bytes
+
+    # 空响应重试配置（事务#3105）：模型返回空响应（无content无tool_calls）时的重试策略。
+    # empty_response_max_retries: 最大重试次数，0=无限重试，超过则清空上下文重启事务。默认10次。
+    # empty_response_retry_interval: 每次重试的最小间隔秒数，防止高频空转烧token。默认10秒。
+    empty_response_max_retries: int = 10
+    empty_response_retry_interval: float = 10.0
 
     # 自动降级开关（当当前 provider 失败时，是否自动切换到下一个 provider）
     enable_fallback: bool = True
@@ -2672,6 +2684,12 @@ class LLMConfig(BaseModel):
                         "pua_threshold": prov_config.pua_threshold
                         if prov_config.pua_threshold is not None
                         else self.pua_threshold,
+                        "empty_response_max_retries": prov_config.empty_response_max_retries
+                        if prov_config.empty_response_max_retries is not None
+                        else self.empty_response_max_retries,
+                        "empty_response_retry_interval": prov_config.empty_response_retry_interval
+                        if prov_config.empty_response_retry_interval is not None
+                        else self.empty_response_retry_interval,
                     }
 
         forbidden_set = set(forbidden) if forbidden else set()
@@ -2773,6 +2791,12 @@ class LLMConfig(BaseModel):
                     "pua_threshold": prov_config.pua_threshold
                     if prov_config.pua_threshold is not None
                     else self.pua_threshold,
+                    "empty_response_max_retries": prov_config.empty_response_max_retries
+                    if prov_config.empty_response_max_retries is not None
+                    else self.empty_response_max_retries,
+                    "empty_response_retry_interval": prov_config.empty_response_retry_interval
+                    if prov_config.empty_response_retry_interval is not None
+                    else self.empty_response_retry_interval,
                 }
 
         # 清理过期的失败记录
@@ -2910,6 +2934,12 @@ class LLMConfig(BaseModel):
                             "pua_threshold": prov_config.pua_threshold
                             if prov_config.pua_threshold is not None
                             else self.pua_threshold,
+                            "empty_response_max_retries": prov_config.empty_response_max_retries
+                            if prov_config.empty_response_max_retries is not None
+                            else self.empty_response_max_retries,
+                            "empty_response_retry_interval": prov_config.empty_response_retry_interval
+                            if prov_config.empty_response_retry_interval is not None
+                            else self.empty_response_retry_interval,
                             "presence_penalty": prov_config.presence_penalty
                             if prov_config.presence_penalty is not None
                             else self.presence_penalty,
@@ -3181,6 +3211,12 @@ class LLMConfig(BaseModel):
             "pua_threshold": prov_config.pua_threshold
             if prov_config.pua_threshold is not None
             else self.pua_threshold,
+            "empty_response_max_retries": prov_config.empty_response_max_retries
+            if prov_config.empty_response_max_retries is not None
+            else self.empty_response_max_retries,
+            "empty_response_retry_interval": prov_config.empty_response_retry_interval
+            if prov_config.empty_response_retry_interval is not None
+            else self.empty_response_retry_interval,
         }
 
         return result  # 永不返回None

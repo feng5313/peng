@@ -81,9 +81,9 @@ class ReportHook(BaseHook):
                             return "block", "🪝✅ 系统检测到工作汇报成功，强制结束事务处理。"
 
             # === flow:complete before-hook ===
-            # 仅在history足够大（>16条）时强制要求使用report工具
+            # 仅在history足够大时强制要求使用report工具
             # 短对话（简单问答）无需强制report
-            if category == "flow" and name == "complete" and history and history.size() > 16:
+            if category == "flow" and name == "complete" and history and history.size() > 0:
                 messages = getattr(history, "_messages", [])
                 c = 0
                 for msg in reversed(messages):  # 从后往前找report工具调用
