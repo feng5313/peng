@@ -27,6 +27,7 @@ import httpx
 from abc import ABC
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, Protocol
 
 from peng.common.paths import get_working_directory
@@ -61,6 +62,15 @@ _COMPLETION_SIGNALS = frozenset({"ANALYSIS_DONE", "TASK_DONE", "ACCEPTANCE_DONE"
 # 退化循环检测安全验证行：用于检测pattern是否过于宽泛（会误报正常思考行）
 # 例如未转义的字符类 [STOP LOOP] 会匹配任意S/T/O/P/空格/L字符，导致几乎每行都命中
 _SAFE_THINKING_LINE = "This is a normal thinking line about the current task."
+
+
+# 🔧 事务#3166：中文短词组重复检测正则按threshold缓存预编译。
+# 原实现在_scan_repeated_phrases内每个thinking/content chunk重新compile
+# 同一pattern（仅靠re内部缓存兜底），思考流高频chunk下是纯重复开销
+@lru_cache(maxsize=32)
+def _cjk_phrase_repeat_pattern(threshold: int):
+    """编译"2-4字CJK短词组连续重复threshold次"检测正则（lru_cache缓存）"""
+    return re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf]{2,4})\1{" + str(threshold - 1) + "}")
 
 # 🔧 事务#1959 提取为模块级常量（原为HTTP 400处理分支内的局部变量，
 # 单元测试只能维护副本、无法感知真实代码漂移）。分类命中后接入逐级清除
@@ -1769,6 +1779,15 @@ class ToolExecutionEngine:
         # run_stream 每轮开始重置为当前文件行数以跳过历史内容）
         self._thinking_scan_line: int = 0
 
+        # 🔧 事务#3166：控制信号检测节流状态（_has_pending_interrupts每chunk调用，
+        # 0.5s节流窗口内复用DB查询结果，消除思考流每chunk一次全表查询的瓶颈）
+        self._last_pending_check_ts: float = 0.0
+        self._last_pending_interrupt_result: bool = False
+
+        # 🔧 事务#3166：退化循环pattern编译缓存（(patterns签名, 编译后列表)）。
+        # 编译+安全验证只在pattern列表变化时执行一次，thinking chunk循环内直接复用
+        self._deg_loop_compiled_cache: tuple[tuple[str, ...], list] | None = None
+
         # 🔧 事务#2114：compact精简提示的唯一4位数字ID分配器（1000-9999顺序分配，
         # 跳过已用ID；用尽后重新扫描复用最旧ID——由于compact只允许精简上一轮迭代的
         # 内容，相隔9000次分配的同ID提示不可能同处一个窗口，无冲突风险）。
@@ -1956,17 +1975,13 @@ class ToolExecutionEngine:
         # 小chunk流式（如2字符/chunk）时每轮buf最多约3个汉字，凑不齐
         # threshold次词组重复所需长度（如6次×2字=12字）→ 永远漏检。
         if not detected and threshold >= 4:
-            import re as _re
-
             # 跨chunk原始尾部缓冲：threshold次×4字 + 分隔/标点余量
             keep_len = threshold * 4 + 16
             raw_tail = (state.get("raw_tail", "") + text)[-keep_len:]
 
             # 匹配：同一2-4字CJK序列连续出现threshold次（无分隔或仅标点分隔）
-            pattern = _re.compile(
-                r"([\u4e00-\u9fff\u3400-\u4dbf]{2,4})\1{" + str(threshold - 1) + r"}"
-            )
-            if pattern.search(raw_tail):
+            # 🔧 事务#3166：正则按threshold缓存预编译（原实现每chunk重新compile）
+            if _cjk_phrase_repeat_pattern(threshold).search(raw_tail):
                 detected = True
             raw_tail_cleared = False
         else:
@@ -2274,6 +2289,49 @@ class ToolExecutionEngine:
             thinking_buffer,
             wait_hit_count,
         )
+
+    # ==================== 退化循环pattern编译缓存（事务#3166） ====================
+
+    def _get_compiled_deg_loop_patterns(self, patterns: list[str]) -> list:
+        """退化循环pattern编译+安全验证（签名缓存，thinking chunk循环内复用）
+
+        原实现在thinking chunk循环内**每个chunk**重新_compile_全部pattern，并对每条
+        pattern重复执行一次_SAFE_THINKING_LINE安全验证search——纯重复CPU开销。
+        patterns签名（tuple）不变时直接返回缓存结果；变化时重新编译：
+        1. 无效正则跳过并警告
+        2. 安全验证：匹配_SAFE_THINKING_LINE说明pattern过于宽泛（如未转义的字符类
+           [STOP LOOP]会匹配任意S/T/O/P/空格/L），会误报正常思考行，跳过并警告
+
+        Args:
+            patterns: 配置中的退化循环正则字符串列表
+
+        Returns:
+            编译且通过安全验证的正则对象列表
+        """
+        sig = tuple(patterns)
+        cache = self._deg_loop_compiled_cache
+        if cache is not None and cache[0] == sig:
+            return cache[1]
+
+        compiled = []
+        for pat in patterns:
+            try:
+                _compiled = re.compile(pat, re.IGNORECASE)
+            except re.error:
+                logger.warning(f"⚠️ [ToolEngine] 退化循环检测pattern无效，已跳过: {pat!r}")
+                continue
+            # 安全验证：如果pattern匹配普通正常思考行，说明过于宽泛（如未转义的
+            # 字符类 [STOP LOOP] 会匹配任意S/T/O/P/空格/L），跳过并警告防误报
+            if _compiled.search(_SAFE_THINKING_LINE):
+                logger.warning(
+                    f"⚠️ [ToolEngine] 退化循环检测pattern过于宽泛，"
+                    f"会误报正常思考行，已跳过: {pat!r}"
+                )
+                continue
+            compiled.append(_compiled)
+
+        self._deg_loop_compiled_cache = (sig, compiled)
+        return compiled
 
     # ==================== 精神分裂式思考检测（wait/等等） ====================
 
@@ -3008,6 +3066,18 @@ class ToolExecutionEngine:
         if not task_id:
             return False
 
+        # 🔧 事务#3166：节流——思考流每个thinking chunk都会调用本方法，此前每chunk
+        # 一次 get_unprocessed_task_controls() 全表DB查询（实测1.6ms/次，多进程并发
+        # 写入时锁竞争会更慢），是思考阶段输出滞后于LLM实际生成速度的主要瓶颈之一。
+        # 0.5s节流窗口内复用缓存结果；检测到中断时立即复位节流（消费由迭代边界完成，
+        # 复位避免窗口内过期缓存导致重复跳迭代）。控制信号响应延迟≤0.5s，与
+        # _has_urgent_interrupts（1s节流）及工具批次watchdog（1s节流）同级，可接受。
+        now = time.monotonic()
+        if now - self._last_pending_check_ts < 0.5:
+            return self._last_pending_interrupt_result
+        self._last_pending_check_ts = now
+
+        result = False
         # 检查未处理的控制信号
         try:
             controls = self.task_manager.db.get_unprocessed_task_controls()
@@ -3019,11 +3089,16 @@ class ToolExecutionEngine:
                             logger.info(
                                 f"⚡ [ToolEngine] 事务#{task_id}检测到控制信号[{action}]，停止思考跳过本次迭代"
                             )
-                            return True
+                            result = True
+                            break
         except Exception as e:
             logger.debug(f"[ToolEngine] 检查控制信号失败: {e}")
 
-        return False
+        if result:
+            # 复位节流：中断将触发跳迭代，复位避免0.5s窗口内的过期缓存
+            self._last_pending_check_ts = 0.0
+        self._last_pending_interrupt_result = result
+        return result
 
     def _has_urgent_interrupts(self) -> str | None:
         """检测是否有以感叹号开头的**紧急**新回复消息/新info（事务#1860）
@@ -4692,6 +4767,16 @@ class ToolExecutionEngine:
             _repeated_phrase_maxlen = self.llm.config.repeated_phrase_maxlen  # <2=禁用
             thinking_phrase_state: dict = {}  # thinking流重复短语检测状态（跨chunk累积）
             content_phrase_state: dict = {}  # content流重复短语检测状态（跨chunk累积）
+            # 🔧 事务#3166：chunk循环内禁止访问self.llm.config——config是property，
+            # 每次访问都触发load_config()（缓存命中路径也需12次文件stat，实测0.56ms/次），
+            # 思考流每chunk访问4次≈2.2ms/chunk，是输出滞后于LLM实际生成速度的另一主瓶颈。
+            # 阈值与pattern在每次LLM调用开始时读取一次（与上方_symbol_threshold等同粒度），
+            # 热更新生效粒度从"每chunk"放宽为"每次LLM调用"——流处理中途改配置本就
+            # 不应对进行中的流生效。
+            _overthinking_threshold = self.llm.config.overthinking_threshold
+            _thinking_dead_loop_threshold = self.llm.config.thinking_dead_loop_threshold
+            _content_dead_loop_threshold = self.llm.config.content_dead_loop_threshold
+            _deg_loop_patterns = self.llm.config.degenerate_loop_patterns or []
             stream = None  # 🔧 事务#2178：本次LLM调用的流生成器引用（异常清理用）
             # 🔧 事务#2277：SSE流停滞事件记录 [(monotonic时间戳, 停滞时长)]，
             # 用于3分钟滚动窗口停滞占比判定（是否切换provider）
@@ -4826,7 +4911,7 @@ class ToolExecutionEngine:
                                 and not repeated_word_detected
                                 and not symbol_output_detected
                             ):
-                                _ph_thresh = self.llm.config.thinking_dead_loop_threshold
+                                _ph_thresh = _thinking_dead_loop_threshold
                                 if self._scan_repeated_phrases(
                                     chunk.thinking,
                                     thinking_phrase_state,
@@ -4854,54 +4939,34 @@ class ToolExecutionEngine:
                                 thinking_recent_lines,
                                 thinking_buffer,
                                 wait_hit_count=wait_hit_count,
-                                wait_threshold=self.llm.config.overthinking_threshold,
-                                dead_loop_threshold=self.llm.config.thinking_dead_loop_threshold,
+                                wait_threshold=_overthinking_threshold,
+                                dead_loop_threshold=_thinking_dead_loop_threshold,
                             )
                             # 思考退化循环检测：模型自行检测到degenerate loop但无法退出，强制停止思考
-                            if not degenerate_loop_detected:
-                                _deg_patterns = self.llm.config.degenerate_loop_patterns
-                                if _deg_patterns:
-                                    import re as _re
-
-                                    # 预编译所有pattern，跳过无效正则
-                                    _deg_compiled = []
-                                    for _pat in _deg_patterns:
-                                        try:
-                                            _compiled = _re.compile(_pat, _re.IGNORECASE)
-                                        except _re.error:
-                                            logger.warning(
-                                                f"⚠️ [ToolEngine] 退化循环检测pattern无效，已跳过: {_pat!r}"
+                            # 🔧 事务#3166：编译+安全验证走签名缓存（原实现每chunk重新
+                            # 编译全部pattern并重复安全验证search，纯重复CPU开销），
+                            # chunk内直接用编译好的pattern对象search（不再用字符串pattern
+                            # 触发re内部缓存查找）
+                            if not degenerate_loop_detected and _deg_loop_patterns:
+                                _deg_compiled = self._get_compiled_deg_loop_patterns(
+                                    _deg_loop_patterns
+                                )
+                                _deg_scan = chunk.thinking
+                                while "\n" in _deg_scan:
+                                    _line_end = _deg_scan.index("\n") + 1
+                                    _line = _deg_scan[:_line_end]
+                                    _deg_scan = _deg_scan[_line_end:]
+                                    for _pat in _deg_compiled:
+                                        if _pat.search(_line):
+                                            degenerate_loop_detected = True
+                                            should_skip_iteration = True
+                                            logger.info(
+                                                f"⚡ [ToolEngine] 事务#{task_id}检测到思考退化循环"
+                                                f"(pattern={_pat.pattern!r}): {_line.strip()[:80]}"
                                             )
-                                            continue
-                                        # 安全验证：如果pattern匹配普通正常思考行，说明过于宽泛（如未转义的
-                                        # 字符类 [STOP LOOP] 会匹配任意S/T/O/P/空格/L），跳过并警告防误报
-                                        if _compiled.search(_SAFE_THINKING_LINE):
-                                            logger.warning(
-                                                f"⚠️ [ToolEngine] 退化循环检测pattern过于宽泛，"
-                                                f"会误报正常思考行，已跳过: {_pat!r}"
-                                            )
-                                            continue
-                                        _deg_compiled.append(_pat)
-
-                                    _deg_scan = chunk.thinking
-                                    while "\n" in _deg_scan:
-                                        _line_end = _deg_scan.index("\n") + 1
-                                        _line = _deg_scan[:_line_end]
-                                        _deg_scan = _deg_scan[_line_end:]
-                                        for _pat in _deg_compiled:
-                                            try:
-                                                if _re.search(_pat, _line, _re.IGNORECASE):
-                                                    degenerate_loop_detected = True
-                                                    should_skip_iteration = True
-                                                    logger.info(
-                                                        f"⚡ [ToolEngine] 事务#{task_id}检测到思考退化循环"
-                                                        f"(pattern={_pat!r}): {_line.strip()[:80]}"
-                                                    )
-                                                    break
-                                            except _re.error:
-                                                pass  # 无效正则跳过
-                                        if degenerate_loop_detected:
                                             break
+                                    if degenerate_loop_detected:
+                                        break
                             # thinking阶段：每个chunk检测控制信号中断（仅pause/cancel等控制信号），
                             # 以及感叹号开头的紧急新回复消息/info（打断思考立刻处理，事务#1860）。
                             # 普通新回复消息/info不打断思考，由迭代边界自然处理
@@ -4962,7 +5027,7 @@ class ToolExecutionEngine:
                                 and not repeated_word_detected
                                 and not symbol_output_detected
                             ):
-                                _ph_thresh = self.llm.config.content_dead_loop_threshold
+                                _ph_thresh = _content_dead_loop_threshold
                                 if self._scan_repeated_phrases(
                                     chunk.content,
                                     content_phrase_state,
@@ -4993,7 +5058,7 @@ class ToolExecutionEngine:
                                 content_dup_count,
                                 content_recent_lines,
                                 content_buffer,
-                                dead_loop_threshold=self.llm.config.content_dead_loop_threshold,
+                                dead_loop_threshold=_content_dead_loop_threshold,
                                 similarity_threshold=0.75,
                                 label="content",
                             )
