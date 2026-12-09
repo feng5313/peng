@@ -569,8 +569,9 @@ async def _nest_file_exists(nest_conn, file_path: str) -> dict:
     is_file = data.get("is_file", False)
     is_dir = data.get("is_dir", False)
     
-    # 判断是否图片
-    IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.ico', '.tiff', '.tif', '.avif', '.heic', '.heif'}
+    # 判断是否图片（🔧 事务#3157：SVG 是文本文件，不算图片——风主指示
+    # "从图片扩展列表删除svg"）
+    IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tiff', '.tif', '.avif', '.heic', '.heif'}
     file_ext = Path(file_path).suffix.lower()
     is_image = file_ext in IMAGE_EXTENSIONS
     

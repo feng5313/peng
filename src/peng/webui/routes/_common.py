@@ -243,8 +243,9 @@ ALLOWED_EXTENSIONS = {
     ".zip", ".tar", ".gz",
 }
 
-# 支持的图片扩展名
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
+# 支持的图片扩展名（🔧 事务#3157：SVG 是文本文件，不算图片——风主指示
+# "从图片扩展列表删除svg"）
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
 # 上传重试配置
 MAX_RETRY_COUNT = 3

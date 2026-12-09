@@ -679,10 +679,11 @@ def channel_message_to_message_record(channel_msg: ChannelMessage) -> dict[str, 
 
 # ==================== @get/@getall 附件功能 ====================
 
-# 图片文件扩展名集合
+# 图片文件扩展名集合（🔧 事务#3157：SVG 是文本文件，不算图片——风主指示
+# "从图片扩展列表删除svg"）
 IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico",
-    ".tiff", ".tif", ".avif", ".heic", ".heif", ".svg",
+    ".tiff", ".tif", ".avif", ".heic", ".heif",
 }
 
 

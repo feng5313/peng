@@ -413,6 +413,84 @@ class TestSvgIsText:
         assert isinstance(data, dict) and data.get("type") != "binary", data
         assert any("<svg" in line for line in data.get("lines", []))
 
+    def test_via_nest_old_nest_svg_binary_returns_text(self):
+        """🔧 事务#3157：远端旧版 nest 把 .svg 按二进制图片返回时，客户端
+        必须兜底按文本读取（风主指示：.svg 应直接以 txt 读取，而不是报错）"""
+        from peng.tools.file import ReadTool
+
+        class _OldNestClient:
+            def __init__(self, result):
+                self._result = result
+
+            async def read(self, file_path, offset, limit):
+                return self._result
+
+        svg_b64 = base64.b64encode(_SVG_BYTES).decode()
+        out = asyncio.run(
+            ReadTool()._execute_via_nest(
+                _OldNestClient(
+                    {"type": "binary", "data": svg_b64, "mime": "image/svg+xml"}
+                ),
+                "D:/downloads/t/ride.svg",
+                1,
+                2000,
+            )
+        )
+        assert not out.attachments, out.summary
+        assert "<svg" in out.summary and "<content>" in out.summary
+        assert "1: " in out.summary  # 带行号的文本输出格式
+        assert "读取失败" not in out.summary
+        assert "位图" not in out.summary
+
+    def test_via_nest_old_nest_png_binary_still_attachment(self):
+        """正常位图二进制仍走附件路径（兜底不影响图片附件）"""
+        from peng.tools.file import ReadTool
+
+        class _OldNestClient:
+            def __init__(self, result):
+                self._result = result
+
+            async def read(self, file_path, offset, limit):
+                return self._result
+
+        png_b64 = base64.b64encode(_img_bytes("PNG")).decode()
+        out = asyncio.run(
+            ReadTool()._execute_via_nest(
+                _OldNestClient({"type": "binary", "data": png_b64, "mime": "image/png"}),
+                "D:/shot.png",
+                1,
+                2000,
+            )
+        )
+        assert out.attachments and out.attachments[0]["url"].startswith("data:image/png;base64,")
+
+    def test_via_nest_old_nest_pdf_binary_still_attachment(self):
+        from peng.tools.file import ReadTool
+
+        class _OldNestClient:
+            def __init__(self, result):
+                self._result = result
+
+            async def read(self, file_path, offset, limit):
+                return self._result
+
+        pdf = b"%PDF-1.4 " + b"%fake-pdf-body%" * 200
+        out = asyncio.run(
+            ReadTool()._execute_via_nest(
+                _OldNestClient(
+                    {
+                        "type": "binary",
+                        "data": base64.b64encode(pdf).decode(),
+                        "mime": "application/pdf",
+                    }
+                ),
+                "D:/doc.pdf",
+                1,
+                2000,
+            )
+        )
+        assert out.attachments and out.attachments[0]["url"].startswith("data:application/pdf")
+
     def test_build_content_part_rejects_svg_mime(self):
         from peng.llm.multimodal import build_content_part
 

@@ -612,11 +612,11 @@ class FeishuChannel(ChannelBase):
             return None
 
     def _is_image_file(self, file_path: str) -> bool:
-        """判断文件是否为图片类型"""
+        """判断文件是否为图片类型（🔧 事务#3157：SVG 是文本文件，不算图片）"""
         ext = os.path.splitext(file_path)[1].lower()
         image_extensions = {
             ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico",
-            ".tiff", ".tif", ".avif", ".heic", ".heif", ".svg",
+            ".tiff", ".tif", ".avif", ".heic", ".heif",
         }
         return ext in image_extensions
 

@@ -1352,6 +1352,57 @@ class ReadTool(Tool):
         except Exception:
             return None
 
+    async def _binary_as_text_output(
+        self, file_path: str, b64_data: str, offset: int, limit: int
+    ) -> DualOutput:
+        """把 nest 端误按二进制返回的**文本文件**（SVG 等矢量/文本格式）按文本读取
+
+        🔧 事务#3157：远端 nest 运行旧版本代码时，``.svg``（image/svg+xml）等
+        文本格式会被 ``mime.startswith("image/")`` 误判为图片二进制返回；客户端
+        必须兜底把内容按文本解码输出（风主指示：.svg 应直接以 txt 读取，而不是
+        报错）。输出格式与 read 的文本分支完全一致（带行号与分页提示）。
+        """
+        import base64
+
+        try:
+            raw = base64.b64decode(b64_data)
+        except Exception as e:
+            return DualOutput(
+                summary=f"读取文件失败: {e}",
+                display=f"❌ 读取文件失败: {file_path}\n{e}",
+            )
+        text = raw.decode("utf-8", errors="replace")
+        all_lines = text.splitlines(keepends=True)
+        total_lines = len(all_lines)
+        start_idx = offset - 1
+        end_idx = min(start_idx + limit, total_lines)
+        selected = all_lines[start_idx:end_idx] if start_idx < total_lines else []
+        numbered_lines = []
+        for i, line in enumerate(selected):
+            clean = line.rstrip("\n").rstrip("\r")
+            if len(clean) > MAX_LINE_LENGTH:
+                clean = clean[:MAX_LINE_LENGTH] + MAX_LINE_SUFFIX
+            numbered_lines.append(f"{start_idx + i + 1}: {clean}")
+        start = offset
+        end = offset + len(numbered_lines) - 1
+        output_parts = [
+            f"<path>{file_path}</path>",
+            "<type>file</type>",
+            "<content>",
+        ]
+        output_parts.extend(numbered_lines)
+        if end < total_lines:
+            output_parts.append(
+                f"\n\n(显示 {total_lines} 行中的第 {start}-{end} 行。使用 offset={end + 1} 继续。)"
+            )
+        else:
+            output_parts.append(f"\n\n(文件结束 - 共 {total_lines} 行)")
+        output_parts.append("</content>")
+        return DualOutput(
+            summary="\n".join(output_parts),
+            display=f"📄 文件读取 {file_path} (行 {start}-{end}, 共 {total_lines} 行):\n",
+        )
+
     async def _execute_via_nest(
         self, client, file_path: str, offset: int, limit: int
     ) -> DualOutput:
@@ -1376,6 +1427,13 @@ class ReadTool(Tool):
                 # 二进制文件（图片/PDF）；图片缩放到 1M 像素以内（不修改原图）
                 data = result.get("data", "")
                 mime = result.get("mime", "application/octet-stream")
+                # 🔧 事务#3157：远端 nest 旧版本把 SVG 等矢量/文本格式按
+                # mime.startswith("image/") 误判为图片二进制返回——此处客户端
+                # 兜底：非位图图片且非 PDF 的"二进制"实际是文本文件
+                # （SVG=XML 源码），直接按文本读取返回（风主指示：.svg 应
+                # 直接以 txt 读取，而不是报错）
+                if mime != "application/pdf" and not is_raster_image_mime(mime):
+                    return await self._binary_as_text_output(file_path, data, offset, limit)
                 return _build_binary_attachment(file_path, data, mime)
 
             # 文本文件
