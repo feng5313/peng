@@ -155,6 +155,12 @@ _QUOTA_DURATION_UNITS: dict[str, int] = {
 #: 额度耗尽声明要在本进程即时生效，长驻事务否则只会按自己内存的状态行事。
 FAILED_PROVIDERS_RELOAD_TTL = 2.0
 
+#: 锁定/选定provider冷却·额度硬阻塞的等待上限（秒，事务#3145，消息#15931）：
+#: 旧逻辑死等到恢复时刻（实测常见59秒~几十分钟），事务在 WebUI 上长时间停滞。
+#: 改为最多等10秒即放行试探一次——失败会再进冷却→再等10秒，形成"≤10秒粒度"
+#: 的试探循环，兼顾额度事实与事务流动性（短暂冷却<10秒本来就不值得挂起）。
+LOCKED_PROVIDER_WAIT_CAP = 10.0
+
 
 class AllProvidersBlockedError(Exception):
     """所有 provider 均处于确定性硬阻塞（配额耗尽等）——任何请求都必然失败
@@ -2125,7 +2131,7 @@ class LLMConfig(BaseModel):
         """等待 provider 可用（启发式冷却与确定性硬阻塞均计入），期间刷新心跳
 
         🔧 事务#2666：显式指定/锁定的provider处于额度硬阻塞时，尊重用户意图仍
-        用它，但必须等到恢复时刻再发请求——立即返回只会发起注定失败的429请求。
+        用它，先等一等再发请求——立即返回只会发起注定失败的429请求。
 
         🔧 事务#3009：等待改为1秒小步循环，并具备三项能力（旧实现是一次性长睡，
         在 WebUI 上与"卡死"无法区分且完全不可打断）：
@@ -2133,15 +2139,22 @@ class LLMConfig(BaseModel):
         - 每2秒检测事务状态/进程身份/未读紧急info，暂停·重启·紧急指示可立刻中断；
         - 向事务输出写一条可见的"⏳ 锁定provider额度冷却，等到HH:MM:SS"提示。
 
+        🔧 事务#3145（消息#15931）：等待上限 LOCKED_PROVIDER_WAIT_CAP=10 秒——
+        不再死等恢复时刻（实测常见59秒~几十分钟，事务在 WebUI 上停滞）。10秒
+        预算耗尽即放行试探：若额度确未恢复，失败会再进冷却→再等10秒，形成
+        "≤10秒粒度"的试探循环；若已提前恢复则立即正常发请求。
+
         Returns:
             实际等待秒数（0=立即可用）
         """
-        wait_needed = self._usable_remaining(provider)
-        if wait_needed <= 0:
+        remaining = self._usable_remaining(provider)
+        if remaining <= 0:
             return 0.0
+        wait_needed = min(remaining, LOCKED_PROVIDER_WAIT_CAP)
         blocked_detail = self.provider_blocked(provider)
         logger.warning(
-            f"[LLMConfig] {provider} 不可用（冷却/额度硬阻塞），等待 {wait_needed:.1f} 秒后返回"
+            f"[LLMConfig] {provider} 不可用（冷却/额度硬阻塞，剩余 {remaining:.1f} 秒），"
+            f"等待 {wait_needed:.1f} 秒后返回（上限 {LOCKED_PROVIDER_WAIT_CAP:.0f} 秒，事务#3145）"
             + (
                 f"（额度恢复时刻 "
                 f"{time.strftime('%m-%d %H:%M:%S', time.localtime(blocked_detail[0]))}"
@@ -2172,12 +2185,20 @@ class LLMConfig(BaseModel):
             since_heartbeat += sleep_time
             if task_id is None:
                 continue
-            # 跨进程复查：以落盘状态为准（其他事务的额度声明可能提前或推后恢复时刻）
-            wait_needed = self._usable_remaining(provider)
-            if wait_needed <= 0:
+            # 跨进程复查：以落盘状态为准（其他事务的额度声明可能提前或推后恢复时刻）。
+            # 同时受10秒总预算约束（事务#3145）：预算耗尽即放行试探，不死等恢复时刻。
+            fresh = self._usable_remaining(provider)
+            if fresh <= 0:
                 logger.info(
                     f"[LLMConfig] {provider} 阻塞已解除（跨进程状态更新），"
                     f"已等待 {waited:.1f} 秒后返回"
+                )
+                break
+            wait_needed = min(fresh, LOCKED_PROVIDER_WAIT_CAP - waited)
+            if wait_needed <= 0:
+                logger.info(
+                    f"[LLMConfig] {provider} 仍不可用（剩余 {fresh:.1f} 秒），"
+                    f"10秒等待预算耗尽，放行试探（事务#3145）"
                 )
                 break
             if since_interrupt >= interrupt_interval:
@@ -2209,8 +2230,10 @@ class LLMConfig(BaseModel):
         """
         if task_id is None:
             return
-        # 短暂冷却（<10秒）不值得占用事务输出，避免刷屏
-        if wait_needed < 10:
+        # 短暂冷却不值得占用事务输出，避免刷屏。阈值与 LOCKED_PROVIDER_WAIT_CAP
+        # 联动（事务#3145）：被10秒上限截断的等待恰好等于上限，仍会写这条提示，
+        # 风主看到的"等待约X后继续"不会超过10秒。
+        if wait_needed < LOCKED_PROVIDER_WAIT_CAP:
             return
         try:
             from peng.common.colors import ANSI_COLORS
@@ -2552,7 +2575,7 @@ class LLMConfig(BaseModel):
 
         Returns:
             provider 配置字典（锁定/单provider模式尊重显式意图；显式指定的
-            provider处于硬阻塞时在本函数内等待到恢复时刻再返回）
+            provider处于硬阻塞时在本函数内最多等10秒后返回，事务#3145）
         """
         import time
 
@@ -2608,8 +2631,8 @@ class LLMConfig(BaseModel):
                             f"请求可能上下文超限400（事务#1807）"
                         )
                     # 🔧 事务#2666：锁定provider额度耗尽（确定性硬阻塞）时仍尊重
-                    # 用户显式意图用它，但等待到恢复时刻再返回——立即返回只会让
-                    # 调用方发起注定再次429的请求，白白浪费时间与token。
+                    # 用户显式意图用它，先小步等待避免立即撞429——等待上限10秒
+                    # （事务#3145，LOCKED_PROVIDER_WAIT_CAP），预算耗尽放行试探。
                     # 信息型调用（wait_for_usable=False）不等待，避免被挂住。
                     if wait_for_usable:
                         self._wait_provider_usable(locked_provider, task_id)
@@ -2976,7 +2999,7 @@ class LLMConfig(BaseModel):
             if valid_favorites:
                 # 🔧 事务#2666：显式@指定的favorites中优先选未处于硬阻塞者——
                 # 全部favorites都硬阻塞时保留用户显式意图（不擅自换provider），
-                # 由下方等待逻辑等到恢复时刻，绝不发起注定失败的请求。
+                # 由下方等待逻辑最多等10秒后放行试探（事务#3145）。
                 usable_favs = [
                     fav
                     for fav in valid_favorites
@@ -3072,9 +3095,10 @@ class LLMConfig(BaseModel):
                         logger.warning(f"[LLMConfig] {target_provider}在冷却中，切换到: {fallback}")
                         target_provider = fallback
 
-        # 🔧 事务#2666：target仍不可用（冷却/确定性硬阻塞）时等待到可用再返回，
-        # 避免立即返回导致报错循环——显式指定provider时用户意图是"就用它"，
-        # 等到额度恢复时刻再发请求（等待统一走 _wait_provider_usable）。
+        # 🔧 事务#2666：target仍不可用（冷却/确定性硬阻塞）时先小步等待，
+        # 避免立即返回导致报错循环——显式指定provider时用户意图是"就用它"。
+        # 等待上限10秒（事务#3145）：预算耗尽放行试探，失败再冷却→再等10秒
+        # （等待统一走 _wait_provider_usable）。
 
         # 上下文能力最终guard（事务#1807）：favorites匹配/target无效时的兜底列表
         # 等路径可能选中能力不足的provider（_get_best_available_provider全被过滤

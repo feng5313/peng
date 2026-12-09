@@ -228,7 +228,11 @@ class TestSelectionSkipsBlocked:
         assert time.monotonic() - t0 < 1.0, "有可用provider时不应等待"
 
     def test_locked_provider_waits_until_reset(self, monkeypatch):
-        """@provider!锁定：尊重显式意图，但等待到恢复时刻（不发起注定失败请求）"""
+        """@provider!锁定：尊重显式意图先等待，但等待受10秒上限约束（事务#3145）
+        ——旧语义死等到恢复时刻（600秒），风主实测"等待约59秒后继续"让事务停滞；
+        新语义10秒预算耗尽即放行试探，失败再冷却→再等10秒。"""
+        from peng.config.loader import LOCKED_PROVIDER_WAIT_CAP
+
         cfg = _make_cfg()
         cfg.mark_provider_blocked("z-glm5.3", time.time() + 600, "额度耗尽(429)")
         slept: list[float] = []
@@ -236,7 +240,10 @@ class TestSelectionSkipsBlocked:
         # loader 内部用模块级 time 模块，patch time.sleep 生效
         r = cfg.get_provider(current="z-glm5.3", favorites=["z-glm5.3"], locked=True)
         assert r["provider"] == "z-glm5.3"
-        assert sum(slept) >= 590, f"锁定provider未等待到恢复时刻: {slept}"
+        cap = LOCKED_PROVIDER_WAIT_CAP
+        assert cap - 1 <= sum(slept) <= cap + 1, (
+            f"锁定provider等待未按10秒上限截断（死等恢复时刻了）: sum={sum(slept)}"
+        )
 
     def test_info_query_never_blocks_caller(self):
         """信息型查询（UI显示/单价/compact阈值/预热）传wait_for_usable=False，
@@ -279,8 +286,10 @@ class TestSelectionSkipsBlocked:
         assert best == "swift-qwen3.8"
 
     def test_capacity_guard_prefers_unblocked_or_waits(self, monkeypatch):
-        """事务#1807与#2666叠加：能力足够者耗尽时等待其恢复时刻，
-        绝不切到能力不足者发起注定400超限的请求"""
+        """事务#1807与#2666叠加：能力足够者耗尽时保留它并等待（受10秒上限约束，
+        事务#3145），绝不切到能力不足者发起注定400超限的请求"""
+        from peng.config.loader import LOCKED_PROVIDER_WAIT_CAP
+
         cfg = _make_cfg()
         cfg.compact_threshold = 300000
         cfg.providers["swift-qwen3.8"].compact_threshold = 500000
@@ -290,7 +299,10 @@ class TestSelectionSkipsBlocked:
         monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
         r = cfg.get_provider(current="z-glm5.3", failed=True, min_context_tokens=400000)
         assert r["provider"] == "swift-qwen3.8", "应保留能力足够的provider并等待额度恢复"
-        assert sum(slept) >= 590, f"未等待到额度恢复时刻: {slept}"
+        cap = LOCKED_PROVIDER_WAIT_CAP
+        assert cap - 1 <= sum(slept) <= cap + 1, (
+            f"额度等待未按10秒上限截断（死等恢复时刻了）: sum={sum(slept)}"
+        )
 
     def test_capacity_guard_switches_to_unblocked_capable(self):
         """能力足够且未阻塞者存在时直接切换（不等待）"""
@@ -428,6 +440,61 @@ class TestCooldownAndBlockSemantics:
         monkeypatch.setattr(cfg, "_wait_interrupted", lambda tid, p: False)
         waited = cfg._wait_provider_usable("z-glm5.3", task_id=999)
         assert waited <= 5.0, f"未采纳更早的恢复时刻: waited={waited}"
+
+    def test_wait_capped_at_10_seconds_hard_block(self, monkeypatch):
+        """🔧 事务#3145（消息#15931）：硬阻塞剩余600秒也最多等10秒即放行试探
+
+        旧逻辑死等到恢复时刻（风主实测"等待约59秒后继续"），事务在 WebUI 上
+        长时间停滞；现改为10秒预算耗尽即放行，失败再冷却→再等10秒。
+        """
+        from peng.config.loader import LOCKED_PROVIDER_WAIT_CAP
+
+        cfg = _make_cfg()
+        cfg.mark_provider_blocked("z-glm5.3", time.time() + 600, "额度耗尽(429)")
+        slept: list[float] = []
+        monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
+        written: list[str] = []
+
+        class _FakeOutputManager:
+            def write_output(self, task_id, content, source="system"):
+                written.append(content)
+
+        monkeypatch.setattr(
+            "peng.task.output_manager.get_output_manager", lambda: _FakeOutputManager()
+        )
+        monkeypatch.setattr(cfg, "_wait_interrupted", lambda tid, p: False)
+
+        waited = cfg._wait_provider_usable("z-glm5.3", task_id=999)
+        assert LOCKED_PROVIDER_WAIT_CAP - 1 <= waited <= LOCKED_PROVIDER_WAIT_CAP + 0.5, (
+            f"等待未受10秒上限约束: waited={waited}"
+        )
+        # 事务输出提示同样不超过10秒（此前显示"等待约59秒/10分钟后继续"）
+        assert written, "额度等待未写入事务输出（WebUI看起来就是卡死）"
+        assert "约10秒" in written[0], f"提示等待时长未按10秒上限截断: {written[0]}"
+
+    def test_wait_capped_at_10_seconds_cooldown(self, monkeypatch):
+        """🔧 事务#3145：纯启发式冷却（无硬阻塞）剩余59秒同样最多等10秒"""
+        from peng.config.loader import FailureInfo, LOCKED_PROVIDER_WAIT_CAP
+
+        cfg = _make_cfg()
+        # 冷却60秒（30s起倍增的第2档）刚失败，剩余约59秒——风主现场数字
+        cfg._set_failure_info(
+            "z-glm5.3",
+            FailureInfo(failure_count=2, last_failure_time=time.time(), cooldown=60),
+        )
+        slept: list[float] = []
+        monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(cfg, "_wait_interrupted", lambda tid, p: False)
+
+        waited = cfg._wait_provider_usable("z-glm5.3", task_id=999)
+        assert LOCKED_PROVIDER_WAIT_CAP - 1 <= waited <= LOCKED_PROVIDER_WAIT_CAP + 0.5, (
+            f"冷却等待未受10秒上限约束: waited={waited}"
+        )
+        # 无 task_id 场景（不复查跨进程状态）：纯睡满预算后返回
+        waited_no_task = cfg._wait_provider_usable("z-glm5.3", task_id=None)
+        assert waited_no_task <= LOCKED_PROVIDER_WAIT_CAP + 0.5, (
+            f"无task_id等待未受10秒上限约束: waited={waited_no_task}"
+        )
 
 
 class TestPersistenceAcrossProcesses:
