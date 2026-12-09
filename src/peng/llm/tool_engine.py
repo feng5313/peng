@@ -1788,6 +1788,14 @@ class ToolExecutionEngine:
         # 编译+安全验证只在pattern列表变化时执行一次，thinking chunk循环内直接复用
         self._deg_loop_compiled_cache: tuple[tuple[str, ...], list] | None = None
 
+        # 🔧 事务#3166：chunk循环内心跳/任务状态检查节流游标。此前每chunk执行
+        # update_heartbeat（实测10.4ms：2次DB写+2次DB读）+ exit_on_unexpected_status
+        # （实测12.5ms：2次get_task读），合计≈22.9ms/chunk，content/tool阶段消费
+        # 吞吐仅~44 chunk/s，远慢于大模型实际生成速度。心跳超时300s（executor亦60s
+        # 更新一次），30s节流完全安全；任务停止/重复进程检测响应延迟≤1s。
+        self._last_chunk_heartbeat_ts: float = 0.0
+        self._last_chunk_status_ts: float = 0.0
+
         # 🔧 事务#2114：compact精简提示的唯一4位数字ID分配器（1000-9999顺序分配，
         # 跳过已用ID；用尽后重新扫描复用最旧ID——由于compact只允许精简上一轮迭代的
         # 内容，相隔9000次分配的同ID提示不可能同处一个窗口，无冲突风险）。
@@ -5073,8 +5081,22 @@ class ToolExecutionEngine:
                         # 4.1 收集API返回的真实token用量
                         if chunk.usage:
                             history.update_usage(chunk.usage)
-                        self.task_manager.update_heartbeat(task_id)
-                        self.exit_on_unexpected_status()
+                        # 🔧 事务#3166：心跳与任务状态检查节流——此前每chunk执行，
+                        # 实测 update_heartbeat 10.4ms/次（2次DB写+2次DB读+新建
+                        # MessageDatabase）、exit_on_unexpected_status 12.5ms/次
+                        # （task_stopped+duplicated_process 各1次get_task读），合计
+                        # ≈22.9ms/chunk，是content/tool阶段输出远慢于大模型实际
+                        # 生成速度的主瓶颈。心跳超时300s（executor亦每60s更新），
+                        # 30s节流完全安全；任务停止/重复进程检测响应延迟≤1s，
+                        # 与其他中断检测节流同级。中断点（下方%32及兜底检测）仍
+                        # 即时调用exit_on_unexpected_status，不受此节流影响。
+                        _now = time.monotonic()
+                        if _now - self._last_chunk_status_ts >= 1.0:
+                            self._last_chunk_status_ts = _now
+                            self.exit_on_unexpected_status()
+                        if _now - self._last_chunk_heartbeat_ts >= 30.0:
+                            self._last_chunk_heartbeat_ts = _now
+                            self.task_manager.update_heartbeat(task_id)
 
                         # 5. 中断检测：每隔32个chunk检查一次控制信号（仅pause/cancel等），
                         # 以及感叹号开头的紧急新回复消息/info（打断思考立刻处理，事务#1860）。
