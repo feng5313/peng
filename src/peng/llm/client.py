@@ -1628,6 +1628,9 @@ class GLMClient:
 
                 # 🔧 记录请求开始时间（用于计算真实响应时间）
                 request_start_time = time.time()
+                # 🔧 事务#3162：首token到达时刻——用于计算decode时长（首token→结束），
+                # 使吞吐率校准速率=真实生成速率，避免长上下文prefill污染钳制上限
+                _first_token_time = None
                 try:
                     from peng.llm.throughput_tracker import get_throughput_tracker
 
@@ -1703,6 +1706,8 @@ class GLMClient:
                     line_count += 1
                     _stall_deadline = time.monotonic() + _effective_stall_timeout()
                     if line_count == 1:
+                        # 🔧 事务#3162：记录首token时刻（decode时长起点，与prefill结束语义一致）
+                        _first_token_time = time.time()
                         # 🔧 事务#1864：SSE流首个数据行到达，prefill阶段结束，
                         # 停止prefill追踪（心跳恢复正常chunk驱动语义）
                         try:
@@ -2006,11 +2011,16 @@ class GLMClient:
                             completion_tokens = (
                                 current_usage.get("completion_tokens", 0) if current_usage else 0
                             )
-                            duration_seconds = (
-                                time.time() - request_start_time
-                                if "request_start_time" in dir()
-                                else 0
-                            )
+                            # 🔧 事务#3162：优先用decode时长（首token→结束），使校准速率
+                            # =真实生成速率；无首token时刻时回退总时长（含prefill）
+                            if _first_token_time is not None:
+                                duration_seconds = time.time() - _first_token_time
+                            else:
+                                duration_seconds = (
+                                    time.time() - request_start_time
+                                    if "request_start_time" in dir()
+                                    else 0
+                                )
                             from peng.llm.throughput_tracker import get_throughput_tracker
 
                             get_throughput_tracker().record_usage(

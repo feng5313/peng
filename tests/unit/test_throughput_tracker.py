@@ -269,6 +269,74 @@ def test_replay_real_burst():
     print(f"PASS 生产尖峰回放: peak={peak:.1f} (旧算法同场景=5663.5)")
 
 
+def test_adaptive_ratio_chinese_accuracy():
+    """事务#3162：中文场景自适应比值校准——修正固定2.0的系统性低估
+
+    真实生成 100 tok/s，中文 ~1.5 字符/token（150 字符/s）。
+    请求1校准出 chars_per_token=1.5；请求2流式估算应接近真实 100 tok/s。
+    （旧算法固定 2.0 → 估算仅 ~75 tok/s，明显低于实际）
+    """
+    clock = FakeClock()
+    tr = make_tracker(clock)
+
+    # 请求1：10s 匀速生成，每0.1s一个15字符chunk（cum_chars=1500）
+    tr.start_request("qwen")
+    for _ in range(100):
+        clock.advance(0.1)
+        tr.record("qwen", 15)
+    # usage：真实生成1000 tokens / 10s = 100 tok/s；校准比值=1500/1000=1.5
+    tr.record_usage("qwen", 1000, 10.0)
+    tr.end_request("qwen")
+    assert abs(tr._provider_state["qwen"]["chars_per_token"] - 1.5) < 1e-6, (
+        f"比值未校准到1.5: {tr._provider_state['qwen']['chars_per_token']}"
+    )
+
+    # 请求2：同样真实 100 tok/s（每0.1s一个15字符chunk），估算应≈100
+    tr.start_request("qwen")
+    for _ in range(300):
+        clock.advance(0.1)
+        tr.record("qwen", 15)
+    rate = tr._provider_state["qwen"]["rate"]
+    # cap=max(150, 2.5×100)=250，不钳制；估算应接近真实100（而非旧算法的~75）
+    assert 85 <= rate <= 120, f"中文估算未贴近真实速率: {rate} (期望~100)"
+    print(f"PASS 中文自适应校准: 校准比值=1.5, 请求2估算={rate:.1f} tok/s (真实100)")
+
+
+def test_ratio_clamp_bounds():
+    """事务#3162：字符/token比钳制到[1.0,6.0]防异常数据污染"""
+    clock = FakeClock()
+    tr = make_tracker(clock)
+
+    # 上界：巨量字符 / 极少token → 比值应钳到 CHARS_PER_TOKEN_MAX=6.0
+    for _ in range(50):
+        tr.record("p", 1000)  # cum_chars=50000
+    tr.record_usage("p", 20, 1.0)  # cum_tokens=20 >= MIN_TOKENS
+    assert tr._provider_state["p"]["chars_per_token"] == tt.CHARS_PER_TOKEN_MAX, (
+        f"上界钳制失败: {tr._provider_state['p']['chars_per_token']}"
+    )
+
+    # 下界：极少字符 / 巨量token → 比值应钳到 CHARS_PER_TOKEN_MIN=1.0
+    tr2 = make_tracker(clock)
+    for _ in range(10):
+        tr2.record("q", 2)  # cum_chars=20
+    tr2.record_usage("q", 100, 1.0)  # cum_tokens=100, 比值=0.2 → 钳到1.0
+    assert tr2._provider_state["q"]["chars_per_token"] == tt.CHARS_PER_TOKEN_MIN, (
+        f"下界钳制失败: {tr2._provider_state['q']['chars_per_token']}"
+    )
+    print(f"PASS 比值钳制: 上界={tt.CHARS_PER_TOKEN_MAX}, 下界={tt.CHARS_PER_TOKEN_MIN}")
+
+
+def test_ratio_not_updated_without_chars():
+    """事务#3162：record_usage时cum_chars=0（无流式记录）不更新比值，保持默认"""
+    clock = FakeClock()
+    tr = make_tracker(clock)
+    tr.record_usage("glm", 3600, 60.0)  # cum_chars=0 → 比值保持默认2.0
+    assert tr._provider_state["glm"]["chars_per_token"] == tt.CHARS_PER_TOKEN, (
+        f"无比字符时不应更新比值: {tr._provider_state['glm']['chars_per_token']}"
+    )
+    print("PASS 无字符不更新比值: 保持默认2.0")
+
+
 if __name__ == "__main__":
     test_uniform_stream()
     test_burst_immunity()
@@ -281,4 +349,7 @@ if __name__ == "__main__":
     test_min_elapsed_damping()
     test_snapshot_merge_and_filter_zero()
     test_replay_real_burst()
-    print("\n✅ 全部 11 项测试通过")
+    test_adaptive_ratio_chinese_accuracy()
+    test_ratio_clamp_bounds()
+    test_ratio_not_updated_without_chars()
+    print("\n✅ 全部 14 项测试通过")

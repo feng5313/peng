@@ -4,6 +4,7 @@ Provider 吞吐率追踪器（跨进程方案）
 实时统计每个 Provider 的**模型生成速率**（tokens/s），用于前端显示和动画帧率调节。
 
 算法：指数加权速率估计 + usage 校准钳制（事务#1941 重构）
+     + 自适应字符/token比校准 + decode时长校准（事务#3162 修复吞吐率偏低）
 
 背景（旧算法缺陷）：旧实现按"区间采样"计算 interval_rate = accumulated/dt 并用 EWMA 平滑。
 GLM 等 thinking 模型的输出到达客户端并非匀速——思考停顿/服务器缓冲后会在 ~1s 内
@@ -24,6 +25,16 @@ GLM 等 thinking 模型的输出到达客户端并非匀速——思考停顿/�
    冷启动（无校准数据）时使用硬上限 HARD_CAP。
    - 效果：glm 校准 ~60 tok/s → burst 显示 ≤150，~8 秒回落到真值
 4. 请求结束（active 归零）时速率清 0：无活跃请求不显示，消除幽灵残留
+
+事务#3162 修复（吞吐率显示明显低于实际）：
+5. 自适应字符/token比校准：固定 CHARS_PER_TOKEN=2.0 对中文（实际~1.3-1.6字符/token）
+   系统性高估字符/token比 → token数被低估25-40% → 显示偏低。改为按 provider 用真实
+   usage 聚合比值（cum_chars/cum_tokens）学习实际 chars_per_token（钳制[1.0,6.0]），
+   record() 用该比值估算 token，使流式估计贴近真实速率（中文场景 ~75→~100 tok/s）。
+6. decode时长校准：record_usage 的 duration 原为总时长（含 prefill/TTFT）。本系统上下文
+   常达20万+ token，prefill 极长 → 校准速率 completion_tokens/总时长 严重偏低 → 钳制上限
+   cap 被压到 MIN_CAP=150 下限，对较快模型进一步削低显示。改为优先用 decode 时长
+   （首token→结束，client.py 捕获 first_token_time），使校准速率=真实生成速率、cap 准确。
 
 跨进程共享：
 - runner 进程通过 record()/record_usage() 写入速率到文件
@@ -50,10 +61,19 @@ logger = logging.getLogger(__name__)
 
 # ============ 核心算法参数 ============
 
-# 字符到 token 的估算比例
+# 字符到 token 的估算比例（默认值/冷启动初值）
 # LLM tokenization 规则：中文约 1.5 字符/token，英文约 4 字符/token
 # 混合文本取约 2 字符/token 作为合理估算
 CHARS_PER_TOKEN = 2.0
+
+# 🔧 事务#3162：自适应字符/token比校准的钳制范围与最小样本
+# 固定 CHARS_PER_TOKEN=2.0 对中文（实际~1.3-1.6字符/token）系统性高估字符/token比，
+# 导致 token 数被低估、吞吐率显示偏低。改为按 provider 用真实 usage
+# （cum_chars/cum_tokens）学习实际比值，并钳制到合理范围防异常数据污染。
+CHARS_PER_TOKEN_MIN = 1.0
+CHARS_PER_TOKEN_MAX = 6.0
+# 累计 token 达到此阈值后才信任校准比值（避免冷启动小样本噪声）
+CHARS_PER_TOKEN_MIN_TOKENS = 20
 
 # 指数加权时间常数（秒）：速率估计器的滑动窗口尺度
 # rate = 指数加权和 / min(τ, max(自首chunk起的墙钟时间, 1s))
@@ -133,17 +153,6 @@ def _get_all_provider_files(data_dir: Path = None) -> list[Path]:
     if not data_dir.exists():
         return []
     return list(data_dir.glob(f"{_THROUGHPUT_PREFIX}*.json"))
-
-
-def _estimate_tokens(char_count: int) -> float:
-    """将字符数估算为 token 数
-
-    基于主流 LLM tokenizer 的统计规律：
-    - 纯英文：约 4 字符/token
-    - 纯中文：约 1.5 字符/token
-    - 混合文本：约 2 字符/token（保守估计）
-    """
-    return char_count / CHARS_PER_TOKEN
 
 
 def _calc_animation_duration(throughput: float) -> float:
@@ -226,6 +235,13 @@ class ThroughputTracker:
                 "calibrated": None,
                 "last_calib_time": None,
                 "last_record_time": None,
+                # 🔧 事务#3162：自适应字符/token比校准（跨请求聚合，并发安全）：
+                #   cum_chars: 累计 record() 字符数
+                #   cum_tokens: 累计 usage completion_tokens
+                #   chars_per_token: 学习到的字符/token比（初始用默认 CHARS_PER_TOKEN）
+                "cum_chars": 0,
+                "cum_tokens": 0,
+                "chars_per_token": CHARS_PER_TOKEN,
             }
 
             self._provider_state[provider] = state
@@ -292,10 +308,14 @@ class ThroughputTracker:
         用精确速率（completion_tokens/duration）更新跨请求校准 EWMA，
         并将当前显示速率设置为该精确值。
 
+        🔧 事务#3162：duration_seconds 应传 **decode 时长**（首token→结束），而非含
+        prefill 的总时长——长上下文 prefill 会严重拉低校准速率、把钳制上限压到下限。
+        同时用 cum_chars/cum_tokens 聚合比值校准 chars_per_token（供后续 record() 估算）。
+
         Args:
             provider: Provider 名称
             completion_tokens: 模型实际生成的token数
-            duration_seconds: 接口响应时间（秒）
+            duration_seconds: decode 时长（秒，首token→结束；缺失时调用方回退总时长）
         """
         if not provider or completion_tokens <= 0 or duration_seconds <= 0:
             return
@@ -315,6 +335,18 @@ class ThroughputTracker:
                 alpha = 1.0 - math.exp(-dt / CALIB_EWMA_TAU)
                 state["calibrated"] = alpha * tps + (1.0 - alpha) * prev
             state["last_calib_time"] = now
+
+            # 🔧 事务#3162：用真实 usage 校准字符/token比（修正流式估算的系统性偏差）。
+            # cum_chars/cum_tokens 为跨请求聚合比值，并发安全且稳定；达到最小样本后
+            # 才信任，并钳制到合理范围防异常数据污染。后续 record() 用此比值估算 token。
+            state["cum_tokens"] = state.get("cum_tokens", 0) + completion_tokens
+            cum_chars = state.get("cum_chars", 0)
+            cum_tokens = state["cum_tokens"]
+            if cum_chars > 0 and cum_tokens >= CHARS_PER_TOKEN_MIN_TOKENS:
+                measured = cum_chars / cum_tokens
+                state["chars_per_token"] = max(
+                    CHARS_PER_TOKEN_MIN, min(CHARS_PER_TOKEN_MAX, measured)
+                )
 
             # 真实 usage 速率直接作为显示值（不钳制，它是精确测量值）
             state["rate"] = round(tps, 1)
@@ -352,10 +384,15 @@ class ThroughputTracker:
             return
 
         now = time.time()
-        tokens = _estimate_tokens(char_count)
 
         with self._data_lock:
             state = self._get_state(provider, now)
+
+            # 🔧 事务#3162：用该 provider 学习到的字符/token比估算 token 数
+            # （替代固定 CHARS_PER_TOKEN=2.0，修正中文等 token 密集内容被系统性低估）
+            cpt = state.get("chars_per_token") or CHARS_PER_TOKEN
+            tokens = char_count / cpt
+            state["cum_chars"] = state.get("cum_chars", 0) + char_count
 
             # 窗口空闲自愈：距上次 record 超过 WINDOW_RESET_GAP 视为新请求开始。
             # 即使 start/end_request 未严格配对（异常路径/旧版调用方），
