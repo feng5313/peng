@@ -121,6 +121,33 @@ CONTENT_PARSE_ERROR_KEYWORDS = [
     "file_id",
     "file_url",
     "file_data",
+    # 🔧 事务#3152：provider 只接受 PNG/JPEG/WebP/GIF/BMP 位图，收到 SVG 等
+    # 其他格式（read 曾把 .svg 当图片附件注入）直接 400：
+    #   messages[44].content[1]: image is not a supported PNG, JPEG, WebP,
+    #   GIF or BMP file
+    # 此前不匹配任何关键词 → 按普通 4xx 重试2次后跳出重试循环（事务#3151
+    # 反复失败）。归入内容解析类：不冷却不切换provider，定向移除出错附件、
+    # 把 provider 报错返回给大模型后立即重试。
+    "image is not a supported",
+    "not a supported png",
+    "supported png, jpeg",
+    "supported png/jpeg",
+    "supported image format",
+    "unsupported image format",
+    "unsupported image type",
+    "image format is not supported",
+    "invalid image format",
+    "not a supported image",
+    "not a valid image",
+    "unsupported media type",
+    "media type is not supported",
+    "could not process image",
+    "cannot process image",
+    "unable to process image",
+    "图片格式不支持",
+    "不支持的图片格式",
+    "图片格式错误",
+    "无法识别图片格式",
 ]
 # 🔧 事务#2002：上下文长度超标类关键词 —— 请求token数超过provider模型
 # 最大上下文长度时，换provider必然同样失败（上下文是provider无关的），
@@ -241,6 +268,49 @@ def is_rate_limit_message(err_msg: str) -> bool:
     """
     low = (err_msg or "").lower()
     return any(k in low for k in RATE_LIMIT_KEYWORDS)
+
+
+def compute_http_error_max_retry(
+    *,
+    status_code: int,
+    is_rate_limited: bool = False,
+    provider_blocked: bool = False,
+    is_context_overflow: bool = False,
+    is_content_filtered: bool = False,
+    is_content_parse_error: bool = False,
+) -> int:
+    """HTTP 错误的重试次数上限（纯函数，便于单元测试锁死语义）
+
+    🔧 事务#3152：内容解析/格式类 400（如 provider 只支持 PNG/JPEG/WebP/GIF/BMP，
+    请求里却有 SVG 图片）是**确定性**失败——重发同一请求必然再次 400。风主指示
+    "此类格式错误不应该反复重试或终止"，故上限=0：首次失败立即跳出内层重试
+    循环，由外层执行定向移除出错附件 + 把 provider 报错返回给大模型后重试。
+
+    Args:
+        status_code: HTTP 状态码
+        is_rate_limited: 429 临时限流（走限流域退避轮数）
+        provider_blocked: 该 provider 已持久化额度/限流硬阻塞
+        is_context_overflow: 400 上下文长度超标（确定性，只能compact）
+        is_content_filtered: 400 内容类错误（审核拦截/解析失败）
+        is_content_parse_error: 内容解析/格式类错误（附件损坏/格式不支持）
+
+    Returns:
+        内层重试循环的重试次数上限
+    """
+    if status_code == 429 and is_rate_limited:
+        return RATE_LIMIT_RETRY_ROUNDS
+    if status_code == 429:
+        # 额度状态已落盘为确定性硬阻塞：立即跳出内层循环转公共路径切换/等待
+        return 0 if provider_blocked else 2
+    if status_code == 400 and is_context_overflow:
+        # 确定性超标：首次即跳出，由外层 compact 压缩上下文
+        return 0
+    if status_code == 400 and is_content_filtered:
+        # 解析/格式类：确定性失败，不重复重试，直接进入清除+错误反馈自愈
+        return 0 if is_content_parse_error else 2
+    if 400 <= status_code < 500:
+        return 2
+    return 5
 
 
 def fmt_wait_duration(seconds: float) -> str:
@@ -1097,6 +1167,24 @@ class MessageHistory:
     def attachment_rejected_notice(cls, error: str = "") -> str:
         """构建"附件被 provider 拒绝读取"的说明（把报错返回给大模型）"""
         return cls._ATTACHMENT_REJECTED_NOTICE_TEMPLATE.format(error=error or "未知错误")
+
+    # 🔧 事务#3152：**定向**移除出错附件时的占位说明（区别于上方全量清除）。
+    # 只移除 provider 明确拒绝的附件（本地验证无法解码），其余有效附件保留，
+    # 因此说明必须写清"被移除的是哪几个/其余保留"并附 provider 报错原文，
+    # 把错误返回给大模型（风主指示），避免模型臆测丢失的附件内容。
+    _ATTACHMENT_PART_REJECTED_NOTICE_TEMPLATE = (
+        "[系统提示：本消息中 {count} 个多模态附件无法被大模型 provider 读取"
+        "（provider 报错：{error}），已从上下文中移除；其余有效附件保留。"
+        "你尚未看到被移除附件的内容，禁止臆测其内容。如需该信息，请重新调用 read "
+        "工具读取该文件（必要时先转换为 PNG/JPEG 等通用格式再读取），或改用文字方式获取。]"
+    )
+
+    @classmethod
+    def attachment_part_rejected_notice(cls, error: str = "", count: int = 1) -> str:
+        """构建"部分附件被 provider 拒绝读取"的说明（把报错返回给大模型）"""
+        return cls._ATTACHMENT_PART_REJECTED_NOTICE_TEMPLATE.format(
+            count=count, error=error or "未知错误"
+        )
 
     def strip_sent_attachments(self, notice: str | None = None) -> int:
         """清除history中已发送的多模态附件part（只发送一次机制）
@@ -2413,6 +2501,124 @@ class ToolExecutionEngine:
     # 兜底救援时统一转码 JPEG（所有vision provider支持度最高且体积最小）
     _REENCODE_SAFE_IMAGE_MIMES = frozenset({"image/jpeg", "image/png"})
 
+    # 🔧 事务#3152：provider vision 能解码的图片格式（PIL识别名）。
+    # 精确对应 provider 报错列举的支持集合：
+    #   "image is not a supported PNG, JPEG, WebP, GIF or BMP file"
+    # 不在此集合的（SVG/AVIF/TIFF/损坏数据等）必须定向移除，否则每轮 400。
+    _PROVIDER_VISION_IMAGE_FORMATS = frozenset(
+        {"PNG", "JPEG", "JPG", "MPO", "WEBP", "GIF", "BMP", "DIB"}
+    )
+
+    # 图片附件 part 类型（OpenAI/qwen 兼容：image_url嵌套/平铺、input_image）
+    _IMAGE_ATTACHMENT_PART_TYPES = frozenset({"image_url", "input_image"})
+
+    @staticmethod
+    def _image_part_url(part: dict) -> str | None:
+        """提取图片附件part的url（image_url嵌套dict/平铺str/part顶层三种格式）"""
+        holder = part.get("image_url")
+        if isinstance(holder, dict):
+            url = holder.get("url")
+        elif isinstance(holder, str):
+            url = holder
+        else:
+            url = part.get("url")
+        return url if isinstance(url, str) else None
+
+    def _image_part_provider_decodable(self, part: dict) -> bool:
+        """图片附件能否被 provider vision 解码（按**实际字节内容**本地判定）
+
+        判定项：
+        1. data:image/* base64 URL 可解析且非空
+        2. PIL 能全量解码（load）——SVG/缺插件格式/损坏数据在此失败
+        3. 实际格式属于 provider 支持的位图格式（PNG/JPEG/WebP/GIF/BMP）
+        4. 声明 mime 也是位图 mime（provider 可能按声明选择解码器）
+
+        http(s) 等外部URL无法本地验证，保守视为可解码（保留），由全量清除兜底。
+        """
+        import base64 as _b64
+        import io as _io
+
+        url = self._image_part_url(part)
+        if not url:
+            return False
+        if not url.startswith("data:image/"):
+            return True
+        header, sep, payload = url.partition(";base64,")
+        if not sep or not payload:
+            return False
+        from peng.common.media import is_raster_image_mime
+
+        if not is_raster_image_mime(header.removeprefix("data:").split(";", 1)[0]):
+            return False
+        try:
+            raw = _b64.b64decode(payload, validate=False)
+        except Exception:
+            return False
+        if not raw:
+            return False
+        try:
+            from PIL import Image
+
+            with Image.open(_io.BytesIO(raw)) as img:
+                img.load()  # Image.open 懒加载，必须全量解码才能暴露截断/损坏
+                fmt = (img.format or "").upper()
+        except Exception:
+            return False
+        return fmt in self._PROVIDER_VISION_IMAGE_FORMATS
+
+    def _strip_rejected_attachments(self, history) -> int:
+        """定向移除 provider 无法解码的**图片附件**（就地修改history）。
+
+        🔧 事务#3152（风主指示"从上下文history中删除出错的多模态数据"）：
+        provider 拒绝某个图片附件（400 格式不支持/无法解码）时，只删除
+        **本地验证确实无法解码**的图片part，其余有效附件保留——避免单个
+        坏附件（如 read 误注入的 SVG）丢掉全部视觉信息。被移除的part替换为
+        含 provider 报错原文的占位说明（错误反馈闭环，模型可见）。
+
+        非图片附件（视频/音频/PDF）与外部URL图片不在此处理，交由调用方在
+        无可移除附件时回退到全量清除（strip_sent_attachments）。
+
+        Returns:
+            移除的图片part数（0=没有可定向移除的坏附件）
+        """
+        removed_total = 0
+        for msg in getattr(history, "_messages", []):
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            bad_ids = {
+                id(p)
+                for p in content
+                if isinstance(p, dict)
+                and p.get("type") in self._IMAGE_ATTACHMENT_PART_TYPES
+                and not self._image_part_provider_decodable(p)
+            }
+            if not bad_ids:
+                continue
+            removed_total += len(bad_ids)
+            kept: list = []
+            texts: list[str] = []
+            for p in content:
+                if id(p) in bad_ids:
+                    continue
+                if isinstance(p, dict) and p.get("type") == "text":
+                    texts.append(p.get("text", ""))
+                else:
+                    kept.append(p)
+            text = "\n".join(t for t in texts if t)
+            # 替换注入时的"已直接注入"提示：被拒附件已移除，原提示会诱导臆测
+            if MessageHistory._INJECT_NOTICE_PREFIX in text:
+                text = text.split(MessageHistory._INJECT_NOTICE_PREFIX, 1)[0].rstrip()
+            notice = MessageHistory.attachment_part_rejected_notice(
+                self.llm.error or "", len(bad_ids)
+            )
+            text = (text + "\n" if text else "") + notice
+            # 有效附件保留：文本在前（与原注入顺序一致），其余part保持原相对顺序
+            msg["content"] = [{"type": "text", "text": text}, *kept] if kept else text
+        return removed_total
+
     def _reencode_history_images(self, history) -> int:
         """将history中非绝对安全格式的图片附件转码为JPEG（就地修改）。
 
@@ -2519,7 +2725,12 @@ class ToolExecutionEngine:
                先尝试转码救援：将history中非安全格式图片附件转码JPEG后重试，
                完整保留视觉信息（级1清除附件会永久丢失视觉，导致模型反复
                read反复失败的死循环）。救援不递增级别编号，转码后仍失败则
-               无可转附件（返回0）自然落入级1。
+               无可转附件（返回0）自然进入下一步。
+               🔧 事务#3152：转码救援后，再**定向移除**本地验证无法解码的
+               图片附件（SVG/损坏数据等，provider 必 400），仅删坏附件、
+               其余有效附件保留，并把 provider 报错原文返回给大模型。该动作
+               同样不递增级别编号（可逐轮移除剩余的坏附件），直到没有可
+               移除的坏附件才落入级1全量清除。
           级1: 清除history中所有消息的多模态附件part（复用只发送一次机制
                的strip_sent_attachments，覆盖user/tool消息）
           级2: 删除最后一条user消息（可能是触发审核的文本输入）
@@ -2540,18 +2751,29 @@ class ToolExecutionEngine:
         """
         messages = getattr(history, "_messages", [])
         stage = self._content_filter_deletions
+        _is_parse_kind = "内容解析失败" in (getattr(self, "_content_filter_kind", "") or "")
 
         # 🔧 事务#1834：内容解析失败类错误（图片输入格式/解析错误）优先
         # 转码救援（仅首次，deletions==0）：history中存有provider不支持
         # 的图片格式（如修复前入库的BMP，事务#1822）时，转码为通用JPEG
         # 后重试可完整保留视觉信息。转码后再失败则无可转附件（返回0），
         # 自然落入下方级1清除逻辑，级别序列保持不变。
-        if self._content_filter_deletions == 0 and "内容解析失败" in (
-            getattr(self, "_content_filter_kind", "") or ""
-        ):
+        if self._content_filter_deletions == 0 and _is_parse_kind:
             reencoded = self._reencode_history_images(history)
             if reencoded > 0:
                 return f"转码 {reencoded} 个图片附件为JPEG（provider通用格式）"
+
+        # 🔧 事务#3152：转码后仍失败（或本来就无药可救的附件，如 read 误注入
+        # 的 SVG）——**定向移除**provider无法解码的图片附件，只删坏附件、
+        # 其余有效附件保留；占位说明带 provider 报错原文（错误返回给大模型）。
+        # 可重复执行：每轮至少移除1个坏附件，全部移除后自然落入级1。
+        if self._content_filter_deletions == 0 and _is_parse_kind:
+            rejected = self._strip_rejected_attachments(history)
+            if rejected > 0:
+                return (
+                    f"定向移除出错的多模态附件 {rejected} 个"
+                    f"（provider无法解码，其余有效附件保留）"
+                )
 
         while True:
             if stage == 0:
@@ -4974,6 +5196,10 @@ class ToolExecutionEngine:
                     is_content_filtered = False  # 非内容审核错误，重置标志（下方按状态码重新判断）
                     is_transient_error = False  # 非网络瞬时错误，重置标志
                     is_service_unavailable = False  # 非服务不可用错误，重置标志(事务#2474)
+                    # 🔧 事务#3152：内容类错误分类标志（429等分支不赋值，后续
+                    # compute_http_error_max_retry 统一读取，必须先初始化）
+                    _matched_filter = False
+                    _matched_parse = False
                     icon = self.llm.config.get_icon(self.llm.provider)
                     # 提取详细的HTTP错误信息：状态码、响应体、请求URL
                     status_code = e.response.status_code
@@ -5262,41 +5488,52 @@ class ToolExecutionEngine:
                                 f"{icon} {self.llm.provider} 事务#{task_id}大模型API调用失败。"
                                 f"HTTP {status_code} URL={url} 响应={resp_text[:200]}\n"
                             )
-                    # 不可恢复的客户端错误(4xx)不应无限重试，最多重试2次后跳出
-                    # 可恢复的服务端错误(5xx)最多重试5次
-                    # 429临时限流：按限流域退避重试（🔧 事务#2689：轮数上限取代旧30次
-                    # 高频抢流量，耗尽后走公共路径切换其他账户provider/等待窗口恢复）
-                    if status_code == 429 and is_rate_limited:
-                        _max_retry = RATE_LIMIT_RETRY_ROUNDS
-                    elif status_code == 429 and not is_rate_limited:
-                        # 🔧 事务#2666：额度状态已落盘为确定性硬阻塞时，立即跳出内层
-                        # 重试循环——转公共路径按持久化状态切换其他可用provider，或
-                        # 全阻塞时等待最早恢复时刻；绝不重试注定失败的provider。
-                        _blocked_now = bool(
+                    # 不可恢复的客户端错误(4xx)不应无限重试，最多重试2次后跳出；
+                    # 可恢复的服务端错误(5xx)最多重试5次。
+                    # 🔧 事务#3152：重试上限统一由 compute_http_error_max_retry
+                    # 决定（纯函数，单测锁死）——内容解析/格式类 400 是确定性失败，
+                    # 上限=0，首次即跳出转"定向移除出错附件+错误反馈大模型"自愈。
+                    _blocked_now = (
+                        status_code == 429
+                        and not is_rate_limited
+                        and bool(
                             self.llm.config
                             and self.llm.config.blocked_remaining(self.llm.provider or "") > 0
                         )
-                        _max_retry = 0 if _blocked_now else 2
-                    elif status_code == 400 and is_context_overflow:
-                        # 上下文长度超标：错误是确定性的（非瞬时），重试必然同样
-                        # 失败，只有compact压缩上下文才能解决。_max_retry=0使首次
-                        # 超标即跳出内层循环（retry=0>=0），由外层执行compact
-                        # （外层每轮压缩一次，连续3轮compact后仍超标则拒绝处理
-                        # 重启事务），避免浪费无效重试调用。
-                        _max_retry = 0
-                    elif status_code == 400 and is_content_filtered:
-                        _max_retry = 2  # 内容审核：重试1次，之后删user输入
-                    elif 400 <= status_code < 500:
-                        _max_retry = 2
-                    else:
-                        _max_retry = 5
+                    )
+                    _max_retry = compute_http_error_max_retry(
+                        status_code=status_code,
+                        is_rate_limited=is_rate_limited,
+                        provider_blocked=_blocked_now,
+                        is_context_overflow=is_context_overflow,
+                        is_content_filtered=is_content_filtered,
+                        # 审核拦截优先（kind 取内容审核），其重试语义保持不变；
+                        # 仅纯解析/格式类错误零重试（确定性，直接自愈）
+                        is_content_parse_error=bool(_matched_parse and not _matched_filter),
+                    )
                     if retry >= _max_retry:
-                        logger.error(
-                            f"{icon} {self.llm.provider} 事务#{task_id}大模型API调用"
-                            f"已重试{retry}次仍失败(HTTP {status_code})，跳出重试循环。"
-                            f"最后错误: {detail}"
-                        )
-                        _sys_err = f"❌  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]{ANSI_COLORS.get('bright_red')}大模型API调用失败({detail})，已重试{retry}次，跳出重试循环。{ANSI_COLORS.get('reset')}\n"
+                        if _matched_parse and not _matched_filter:
+                            # 🔧 事务#3152：附件格式/解析类错误是确定性失败，零重试
+                            # 直接进入"定向移除出错附件+错误反馈大模型"自愈，不报失败
+                            logger.warning(
+                                f"{icon} {self.llm.provider} 事务#{task_id}大模型API"
+                                f"返回内容解析/格式类400，不重复重试，立即清除出错附件"
+                                f"后重试。详情: {detail}"
+                            )
+                            _sys_err = (
+                                f"🩹  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
+                                f"{ANSI_COLORS.get('bright_yellow')}"
+                                f"附件格式不被provider支持({detail})，不重复重试："
+                                f"将移除出错的附件并把该报错返回给大模型后继续。"
+                                f"{ANSI_COLORS.get('reset')}\n"
+                            )
+                        else:
+                            logger.error(
+                                f"{icon} {self.llm.provider} 事务#{task_id}大模型API调用"
+                                f"已重试{retry}次仍失败(HTTP {status_code})，跳出重试循环。"
+                                f"最后错误: {detail}"
+                            )
+                            _sys_err = f"❌  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]{ANSI_COLORS.get('bright_red')}大模型API调用失败({detail})，已重试{retry}次，跳出重试循环。{ANSI_COLORS.get('reset')}\n"
                         if self._should_report_system_error(_sys_err):
                             get_output_manager().write_output(
                                 task_id=task_id,
@@ -6526,14 +6763,23 @@ class ToolExecutionEngine:
                 if result_attachments and (
                     self._is_multimodal_provider() or self._has_vision_provider_available()
                 ):
+                    # 🔧 事务#3152：只有**位图**图片才能作为 vision 附件（SVG 等
+                    # 矢量/文本格式会被 provider 400 拒绝："image is not a
+                    # supported PNG, JPEG, WebP, GIF or BMP file"）
+                    from peng.common.media import is_raster_image_mime
+
                     parts: list[dict] = [{"type": "text", "text": str(summary_content)}]
                     for att in result_attachments:
                         if isinstance(att, dict) and att.get("url"):
                             att_type = att.get("type", "file")
                             mime = att.get("mime", "")
-                            if mime.startswith("image/"):
+                            if mime.startswith("image/") and is_raster_image_mime(mime):
                                 parts.append(
                                     {"type": "image_url", "image_url": {"url": att["url"]}}
+                                )
+                            elif mime.startswith("image/"):
+                                logger.debug(
+                                    f"[ToolEngine] 跳过多模态附件: 非位图格式 mime={mime}"
                                 )
                             elif mime.startswith("video/"):
                                 parts.append(

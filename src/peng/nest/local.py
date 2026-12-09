@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from peng.common.paths import chown_to_project_owner, ensure_dir_with_owner
+from peng.common.media import is_raster_image_path
 from peng.nest.protocol import NestResponse, ResponseType
 
 logger = logging.getLogger(__name__)
@@ -934,12 +935,11 @@ class LocalExecutor:
         if path.is_dir():
             return self._read_directory(path, params)
 
-        # 检查是否为图片/PDF（🔧 补充 mimetypes 不识别的格式如 webp）
+        # 检查是否为图片/PDF（🔧 事务#3152：用位图判定，SVG 等矢量/文本格式
+        # 必须按文本返回源码，不能作为二进制图片附件——vision provider 只认
+        # PNG/JPEG/WebP/GIF/BMP，收到 image/svg+xml 会 400）
         mime, _ = mimetypes.guess_type(str(path))
-        _extra_image_extensions = {".webp", ".ico", ".tiff", ".tif", ".avif", ".heic", ".heif"}
-        is_image = (
-            mime and mime.startswith("image/")
-        ) or path.suffix.lower() in _extra_image_extensions
+        is_image = is_raster_image_path(str(path))
         if is_image or mime == "application/pdf":
             return self._read_binary(path, params)
 

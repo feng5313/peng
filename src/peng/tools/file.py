@@ -28,6 +28,7 @@ from typing import Any
 
 from peng.common.utils import generate_colored_diff
 from peng.common.colors import get_file_colors
+from peng.common.media import is_raster_image_mime, is_raster_image_path
 from peng.tools.base import DualOutput, Tool, ToolError
 
 logger = logging.getLogger(__name__)
@@ -776,13 +777,14 @@ def get_mime_type(file_path: str) -> str:
 
 def is_image_file(file_path: str) -> bool:
     """
-    检测是否为图片文件（排除 SVG）
-    照搬 opencode: mime.startsWith("image/") && mime !== "image/svg+xml" && mime !== "image/vnd.fastbidsheet"
+    检测是否为**位图**图片文件（排除 SVG 等矢量格式）
+
+    照搬 opencode 语义（排除 image/svg+xml、image/vnd.fastbidsheet），并统一
+    委托 ``peng.common.media.is_raster_image_path``（白名单位图 MIME），
+    避免 ``mime.startswith("image/")`` 把 SVG 等文本格式误判为图片。
+    🔧 事务#3152：风主指示 SVG 必须按文本文件读取，不能作为图片附件发送。
     """
-    mime = get_mime_type(file_path)
-    return (
-        mime.startswith("image/") and mime != "image/svg+xml" and mime != "image/vnd.fastbidsheet"
-    )
+    return is_raster_image_path(file_path)
 
 
 def is_pdf_file(file_path: str) -> bool:
@@ -801,8 +803,8 @@ def is_pdf_file(file_path: str) -> bool:
 MAX_IMAGE_PIXELS = 1024 * 1024
 MAX_IMAGE_PIXELS_LABEL = f"{MAX_IMAGE_PIXELS // (1024 * 1024)}M 像素"
 
-# 本地 fallback 时补充 mimetypes 不识别的图片扩展名（与 nest local.py 保持一致）
-_EXTRA_IMAGE_EXTENSIONS = {".webp", ".ico", ".tiff", ".tif", ".avif", ".heic", ".heif"}
+# 位图扩展名/MIME 判定统一由 peng.common.media 提供（单一事实源，含 read 工具
+# 本地路径与 nest/local.py）：🔧 事务#3152 起 SVG 等矢量格式不属于图片。
 
 # 主流大模型 vision API（OpenAI/Anthropic/Gemini/GLM/DeepSeek 等）普遍支持的
 # 图片 MIME 白名单。BMP/TIFF/ICO/AVIF/HEIC 等不在其中——GLM 对 BMP 返回
@@ -986,8 +988,10 @@ def _build_binary_attachment(file_path: str, b64_data: str, mime: str) -> DualOu
     file_data至少之一"，且该错误不匹配内容解析关键词、无法自愈，只能
     人工回滚清除上下文。PDF 同样校验非空与 %PDF 魔数。
 
-    例外：heic/avif 等依赖可选插件的格式（PIL_BUILTIN_IMAGE_MIMES 之外）
-    无法本地验证，保留原始数据交由 vision provider 判断。
+    例外：heic/heif/avif 等依赖可选插件的**位图**格式无法本地验证，保留原始
+    数据交由 vision provider 判断。🔧 事务#3152：SVG 等非位图 MIME
+    （image/svg+xml）一律拒绝作为图片附件——它们是文本，vision provider 只认
+    PNG/JPEG/WebP/GIF/BMP，发送必被 400 拒绝（风主指示：SVG 按文本文件读取）。
     """
     import base64
 
@@ -1049,7 +1053,22 @@ def _build_binary_attachment(file_path: str, b64_data: str, mime: str) -> DualOu
                     summary=msg,
                     display=f"❌ {msg}: {file_path}\n识别错误: {e}",
                 )
-            # 依赖可选插件的格式（heic/avif等）：无法本地验证内容，
+            # 🔧 事务#3152：非位图 MIME（image/svg+xml 等矢量/文本格式）绝不能
+            # 作为图片附件发送——vision provider 只认 PNG/JPEG/WebP/GIF/BMP，
+            # 收到 SVG 直接 400 "image is not a supported PNG, JPEG, WebP, GIF
+            # or BMP file"（事务#3151 实测）。这里拒绝入库并明确提示模型改用
+            # 文本方式读取（风主指示：SVG 应该作为文本文件）。
+            if not is_raster_image_mime(mime):
+                logger.warning(
+                    f"read 非位图格式({mime})不能作为图片附件，拒绝返回: {file_path}"
+                )
+                msg = (
+                    f"{kind} 读取失败: {mime} 不是大模型 vision 支持的位图图片格式"
+                    f"（SVG 等矢量/文本格式请直接按文本文件读取），"
+                    f"如需视觉理解请先转换为 PNG/JPEG 后再读取"
+                )
+                return DualOutput(summary=msg, display=f"❌ {msg}: {file_path}\n识别错误: {e}")
+            # 依赖可选插件的位图格式（heic/heif/avif）：无法本地验证内容，
             # 至少执行非文本格式体积下限（<1KB必然是空壳/截断/未完成），
             # 达标才保留原始数据（provider端可能支持）
             if len(raw) < MIN_BINARY_ATTACHMENT_BYTES:
@@ -1421,8 +1440,12 @@ class ReadTool(Tool):
             return DualOutput(summary=output, display=None)
 
         # 图片/PDF：作为附件返回（图片缩放到 1M 像素以内，不修改原图）
+        # 🔧 事务#3152：用**位图**判定（is_raster_image_path）而非
+        # mime.startswith("image/")——SVG 等矢量格式是 XML 文本，必须按文本
+        # 读取（风主指示）。此前 SVG 被当图片附件注入 `data:image/svg+xml`
+        # 导致 vision provider 400 "image is not a supported PNG, JPEG, ..."。
         mime = get_mime_type(str(path))
-        is_image = mime.startswith("image/") or path.suffix.lower() in _EXTRA_IMAGE_EXTENSIONS
+        is_image = is_raster_image_path(str(path))
         if is_image or is_pdf_file(str(path)):
             import base64
 

@@ -53,6 +53,10 @@ MAX_MULTIMODAL_FILE_SIZE = 20 * 1024 * 1024
 # 单一事实源在 peng.tools.file.MIN_BINARY_ATTACHMENT_BYTES。
 from peng.tools.file import MIN_BINARY_ATTACHMENT_BYTES as MIN_MEDIA_FILE_BYTES  # noqa: E402
 
+# 🔧 事务#3152：位图图片判定（单一事实源 peng.common.media）——SVG 等矢量
+# 格式是文本，禁止作为 vision 图片附件（provider 只认 PNG/JPEG/WebP/GIF/BMP）
+from peng.common.media import is_raster_image_mime  # noqa: E402
+
 # @file=<path> 提取正则（路径不含空白）
 _FILE_REF_PATTERN = re.compile(r"@file=([^\s\n，。,;；)）\]}】\"']+)")
 # webui 附件行提取正则："[附件]" 块内的 "name: path" 行
@@ -235,6 +239,14 @@ def build_content_part(
                 # 内建格式无法识别 = 空数据/损坏/非图片，拒绝（0字节png漏洞）
                 logger.warning(
                     f"[Multimodal] 图片数据无效(内建格式{mime}无法识别)，拒绝构建附件part: {path}: {e}"
+                )
+                return None
+            # 🔧 事务#3152：非位图 MIME（SVG 等矢量/文本格式）不能作为图片
+            # 附件——vision provider 只认 PNG/JPEG/WebP/GIF/BMP，否则 400
+            # "image is not a supported ... file"（风主指示：SVG 按文本读取）
+            if not is_raster_image_mime(mime):
+                logger.warning(
+                    f"[Multimodal] 非位图格式({mime})拒绝构建附件part: {path}: {e}"
                 )
                 return None
             # 降级：无法本地解码验证的非内建格式（heic/avif等缺插件），
