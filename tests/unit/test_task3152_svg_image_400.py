@@ -20,6 +20,13 @@
       build_content_part 拒绝非位图 mime 作为图片附件
   层2 错误分类（tool_engine）：该 400 归入"内容解析失败"，且
       compute_http_error_max_retry 对解析类 400 返回 0（不再反复重试）
+      🔧 Fix2（事务#3154回归）：零重试只作用于附件**内容/格式**类
+      （CONTENT_ATTACHMENT_FORMAT_ERROR_KEYWORDS）；content.type 等
+      **协议/能力**类错误（provider 后端不支持多模态 content 结构，正常
+      附件也被拒）保留原有2次重试——重试期 disable_provider_vision 生效
+      后 get_provider(prefer_vision) 切换到真正的 vision provider，正常
+      PNG 得以送达（z-glm5.3 实测对正常 PNG 报 "messages.content.type
+      参数非法，取值范围 ['text']"，零重试曾误清有效附件）
   层3 定向移除（tool_engine._strip_rejected_attachments）：只删本地验证
       无法解码的图片附件（其余有效附件保留），占位说明带 provider 报错原文
       （错误返回给大模型），随后立即重试
@@ -41,6 +48,7 @@ from PIL import Image
 from peng.common.media import is_raster_image_mime, is_raster_image_path
 from peng.llm.multimodal import classify_file
 from peng.llm.tool_engine import (
+    CONTENT_ATTACHMENT_FORMAT_ERROR_KEYWORDS,
     CONTENT_PARSE_ERROR_KEYWORDS,
     CONTEXT_LENGTH_KEYWORDS,
     MessageHistory,
@@ -193,6 +201,52 @@ class TestErrorClassification:
         )
         assert compute_http_error_max_retry(status_code=429) == 2
         assert compute_http_error_max_retry(status_code=429, provider_blocked=True) == 0
+
+
+# ==================== 层2b：能力/协议类错误保留重试（事务#3154回归） ====================
+
+
+class TestCapabilityErrorKeepsRetry:
+    """content.type 类错误是 provider 能力问题（正常附件也被拒），换 provider
+    可能成功：必须保留原有2次重试，让 disable_provider_vision 后 get_provider
+    切换到真正支持 vision 的 provider（正常 PNG 得以送达，不被清除）。
+    事务#3154 实测：z-glm5.3 对正常 PNG 报
+    "messages.content.type 参数非法，取值范围 ['text']"，零重试误清有效附件。
+    """
+
+    CAPABILITY_ERROR = (
+        "HTTP 400 请求参数错误 - messages.content.type 参数非法，取值范围 ['text']"
+    )
+
+    def test_capability_error_still_matches_parse_keywords(self):
+        """分类不变（仍归入内容解析类：不冷却不切换provider走清除级联）"""
+        low = self.CAPABILITY_ERROR.lower()
+        assert any(kw in low for kw in CONTENT_PARSE_ERROR_KEYWORDS)
+
+    def test_capability_error_not_in_format_keywords(self):
+        """能力类错误不属于附件格式类（不触发零重试）"""
+        low = self.CAPABILITY_ERROR.lower()
+        assert not any(kw in low for kw in CONTENT_ATTACHMENT_FORMAT_ERROR_KEYWORDS)
+
+    def test_capability_error_keeps_two_retries(self):
+        assert (
+            compute_http_error_max_retry(
+                status_code=400, is_content_filtered=True, is_content_parse_error=False
+            )
+            == 2
+        )
+
+    def test_protocol_keywords_are_not_format_keywords(self):
+        for kw in ("image_url", "base64", "b64_", "content.type", "file_id", "file_url", "file_data"):
+            assert kw not in CONTENT_ATTACHMENT_FORMAT_ERROR_KEYWORDS, kw
+            assert kw in CONTENT_PARSE_ERROR_KEYWORDS, kw
+
+    def test_valid_png_survives_capability_retry_cycle(self):
+        """级联兜底语义：本地可解码的 PNG 不被定向移除（能力类错误重试期间保留）"""
+        h = make_history([], tool_parts=[{"type": "image_url", "image_url": {"url": _png_url()}}])
+        engine = make_engine()
+        assert engine._strip_rejected_attachments(h) == 0
+        assert _image_urls(h) and _image_urls(h)[0].startswith("data:image/png;base64,")
 
 
 # ==================== 层3：定向移除出错附件 + 错误返回给大模型 ====================

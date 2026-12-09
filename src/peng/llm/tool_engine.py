@@ -79,12 +79,23 @@ CONTENT_FILTER_KEYWORDS = [
 # 内容解析失败类关键词 —— 上下文中的图片/附件损坏或provider不支持该内容
 # 类型时，换provider必然同样失败（事务#1818：损坏BMP导致3个provider全部
 # 400无限轮换2.5小时），正确做法：接入逐级清除策略（级1清附件）。
-CONTENT_PARSE_ERROR_KEYWORDS = [
+#
+# 🔧 事务#3152 Fix2：拆分为两个子类（零重试语义只作用于"附件内容类"）：
+#   a) CONTENT_ATTACHMENT_FORMAT_ERROR_KEYWORDS 附件**内容/格式**类：
+#      图片字节损坏/格式不在 PNG/JPEG/WebP/GIF/BMP 内（"image is not a
+#      supported ..."、decode 失败族）。**确定性失败**：任何 provider 收到同样
+#      字节都失败 → 零重试，立即定向移除出错附件 + 报错返回给大模型。
+#   b) CONTENT_PROTOCOL_CAPABILITY_KEYWORDS 协议/能力类：该 provider 后端
+#      不支持多模态 content 结构（"content.type 参数非法，取值范围 ['text']"，
+#      事务#3154：z-glm5.3 对**正常PNG**返回此错）。**换 provider 可能成功**
+#      → 保留原有2次重试：#1819 已对该类错误 disable_provider_vision(provider,
+#      600s)，重试时 get_provider(prefer_vision) 会切换到真正支持vision的
+#      provider，正常图片得以送达（若零重试会直接清掉有效附件丢失视觉信息）。
+CONTENT_ATTACHMENT_FORMAT_ERROR_KEYWORDS = [
     "could not decode image",
     "loading image",
     "imagedata",
     "image data",
-    "image_url",
     "invalid image",
     "image parse",
     "failed to load image",
@@ -111,23 +122,13 @@ CONTENT_PARSE_ERROR_KEYWORDS = [
     "图片格式",
     "图片解析",
     "图片输入格式",
-    "base64",
-    "b64_",
-    "content.type",
-    # 🔧 事务#1959：GLM对空payload附件的报错"messages[0].content[0].file
-    # 必须传入file_id、file_url、file_data至少之一"——0字节图片透传触发，
-    # 此前不匹配任何关键词被当普通4xx无限重试（事务#1955），必须接入
-    # 逐级清除自愈
-    "file_id",
-    "file_url",
-    "file_data",
     # 🔧 事务#3152：provider 只接受 PNG/JPEG/WebP/GIF/BMP 位图，收到 SVG 等
     # 其他格式（read 曾把 .svg 当图片附件注入）直接 400：
     #   messages[44].content[1]: image is not a supported PNG, JPEG, WebP,
     #   GIF or BMP file
     # 此前不匹配任何关键词 → 按普通 4xx 重试2次后跳出重试循环（事务#3151
-    # 反复失败）。归入内容解析类：不冷却不切换provider，定向移除出错附件、
-    # 把 provider 报错返回给大模型后立即重试。
+    # 反复失败）。归入内容解析类：零重试，定向移除出错附件、把 provider
+    # 报错返回给大模型后立即重试。
     "image is not a supported",
     "not a supported png",
     "supported png, jpeg",
@@ -149,6 +150,27 @@ CONTENT_PARSE_ERROR_KEYWORDS = [
     "图片格式错误",
     "无法识别图片格式",
 ]
+# 协议/能力类关键词（换 provider 可能成功，保留重试让 provider 切换生效）：
+# - image_url/base64/b64_：请求字段/编码校验类报错（部分 provider 严格校验，
+#   其他 provider 可接受同样附件）
+# - content.type：provider 后端不支持多模态 content 结构（#1819/#3154）
+# - file_id/file_url/file_data：GLM 对 file part 的专有要求（#1959）
+CONTENT_PROTOCOL_CAPABILITY_KEYWORDS = [
+    "image_url",
+    "base64",
+    "b64_",
+    "content.type",
+    # 🔧 事务#1959：GLM对空payload附件的报错"messages[0].content[0].file
+    # 必须传入file_id、file_url、file_data至少之一"——0字节图片透传触发，
+    # 此前不匹配任何关键词被当普通4xx无限重试（事务#1955），必须接入
+    # 逐级清除自愈
+    "file_id",
+    "file_url",
+    "file_data",
+]
+CONTENT_PARSE_ERROR_KEYWORDS = (
+    CONTENT_ATTACHMENT_FORMAT_ERROR_KEYWORDS + CONTENT_PROTOCOL_CAPABILITY_KEYWORDS
+)
 # 🔧 事务#2002：上下文长度超标类关键词 —— 请求token数超过provider模型
 # 最大上下文长度时，换provider必然同样失败（上下文是provider无关的），
 # 正确做法：compact压缩上下文后重试，而非切换provider。
@@ -281,10 +303,13 @@ def compute_http_error_max_retry(
 ) -> int:
     """HTTP 错误的重试次数上限（纯函数，便于单元测试锁死语义）
 
-    🔧 事务#3152：内容解析/格式类 400（如 provider 只支持 PNG/JPEG/WebP/GIF/BMP，
-    请求里却有 SVG 图片）是**确定性**失败——重发同一请求必然再次 400。风主指示
-    "此类格式错误不应该反复重试或终止"，故上限=0：首次失败立即跳出内层重试
-    循环，由外层执行定向移除出错附件 + 把 provider 报错返回给大模型后重试。
+    🔧 事务#3152：附件**内容/格式**类 400（如 provider 只支持 PNG/JPEG/WebP/
+    GIF/BMP，请求里却有 SVG 图片）是**确定性**失败——重发同一请求必然再次 400。
+    风主指示"此类格式错误不应该反复重试或终止"，故上限=0：首次失败立即跳出
+    内层重试循环，由外层执行定向移除出错附件 + 把 provider 报错返回给大模型
+    后重试。注意：协议/能力类错误（content.type 等该 provider 不支持多模态
+    content 结构，正常附件也会被拒）**不适用零重试**——换 provider 可能成功，
+    保留2次重试让 disable_provider_vision 后的 provider 切换生效（事务#3154）。
 
     Args:
         status_code: HTTP 状态码
@@ -292,7 +317,7 @@ def compute_http_error_max_retry(
         provider_blocked: 该 provider 已持久化额度/限流硬阻塞
         is_context_overflow: 400 上下文长度超标（确定性，只能compact）
         is_content_filtered: 400 内容类错误（审核拦截/解析失败）
-        is_content_parse_error: 内容解析/格式类错误（附件损坏/格式不支持）
+        is_content_parse_error: 附件内容/格式类错误（确定性，非provider能力问题）
 
     Returns:
         内层重试循环的重试次数上限
@@ -5200,6 +5225,7 @@ class ToolExecutionEngine:
                     # compute_http_error_max_retry 统一读取，必须先初始化）
                     _matched_filter = False
                     _matched_parse = False
+                    _matched_attachment_format = False
                     icon = self.llm.config.get_icon(self.llm.provider)
                     # 提取详细的HTTP错误信息：状态码、响应体、请求URL
                     status_code = e.response.status_code
@@ -5449,6 +5475,18 @@ class ToolExecutionEngine:
                         _matched_parse = status_code == 400 and any(
                             kw.lower() in err_msg.lower() for kw in CONTENT_PARSE_ERROR_KEYWORDS
                         )
+                        # 🔧 事务#3152 Fix2：附件**内容/格式**类错误（图片字节损坏/
+                        # 格式不被任何 provider 支持）——确定性失败，零重试直接自愈。
+                        # 协议/能力类（content.type 等：该 provider 后端不支持多模态
+                        # content 结构，正常附件也会被拒）不在此列：换 provider 可能
+                        # 成功，必须保留重试让 disable_provider_vision 后的 provider
+                        # 切换生效（事务#3154：z-glm5.3 对正常 PNG 报
+                        # "messages.content.type 参数非法，取值范围 ['text']"，
+                        # 零重试会直接清掉有效附件丢失视觉信息）。
+                        _matched_attachment_format = status_code == 400 and any(
+                            kw.lower() in err_msg.lower()
+                            for kw in CONTENT_ATTACHMENT_FORMAT_ERROR_KEYWORDS
+                        )
                         if _matched_filter or _matched_parse:
                             is_content_filtered = True
                             # 记录内容错误类型，用于外层清除重试时的系统消息文案
@@ -5508,11 +5546,14 @@ class ToolExecutionEngine:
                         is_context_overflow=is_context_overflow,
                         is_content_filtered=is_content_filtered,
                         # 审核拦截优先（kind 取内容审核），其重试语义保持不变；
-                        # 仅纯解析/格式类错误零重试（确定性，直接自愈）
-                        is_content_parse_error=bool(_matched_parse and not _matched_filter),
+                        # 协议/能力类（content.type 等）保留原有2次重试（事务#3154：
+                        # 重试期 disable_provider_vision 生效后 get_provider 会切到
+                        # 真正的vision provider，正常附件得以送达）；仅附件**内容/
+                        # 格式**类错误零重试（确定性失败，直接自愈）
+                        is_content_parse_error=bool(_matched_attachment_format),
                     )
                     if retry >= _max_retry:
-                        if _matched_parse and not _matched_filter:
+                        if _matched_attachment_format:
                             # 🔧 事务#3152：附件格式/解析类错误是确定性失败，零重试
                             # 直接进入"定向移除出错附件+错误反馈大模型"自愈，不报失败
                             logger.warning(
