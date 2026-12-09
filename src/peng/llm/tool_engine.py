@@ -19,7 +19,9 @@ import asyncio
 import hashlib
 import logging
 import posixpath
+import queue
 import re
+import threading
 import time
 import traceback
 
@@ -1705,6 +1707,267 @@ class MessageHistory:
 
         compacted = self.get_token_count()
         return original, compacted
+
+
+# ==================== 输出内容异步检查器（事务#3166） ====================
+
+
+class _StreamContentChecker:
+    """🔧 事务#3166：输出内容异步检查器（后台daemon线程）。
+
+    风主指示"各种对输出内容的检查，应该异步执行避免拖慢速度"。thinking/content流的
+    有效性检查（纯符号/重复词/重复短语/死循环相似行/ wait精神分裂/退化循环）此前在
+    chunk输出关键路径内同步执行，阻塞后续chunk消费拖慢输出。本检查器将这些检查剥离
+    到后台daemon线程：主循环yield输出后立即feed入队并轮询stop标志（O(1)），后台线程
+    执行检查，检测到问题置位stop，主循环下个chunk边界break跳过迭代。
+
+    设计要点：
+    - 检查逻辑完全复用ToolExecutionEngine既有方法（_scan_*/_detect_duplicate_lines/
+      _process_thinking_chunk），检测语义与同步版本一致（仅检测时机延迟≤1个chunk）
+    - 检查状态（缓冲/计数/窗口行）由本检查器独占持有，仅后台线程读写，无竞态
+    - stop标志为布尔，主线程读/后台线程写，GIL下原子安全
+    - 每次LLM流调用创建独立实例（fresh状态，无跨调用竞态），调用方finally中stop()清理
+    - cfg（阈值+预编译退化pattern）创建时固化，运行期只读
+    """
+
+    def __init__(self, engine, task_id: int, cfg: dict):
+        self.engine = engine
+        self.task_id = task_id
+        self._cfg = cfg  # 阈值 + deg_compiled（预编译退化pattern列表），只读
+        self._q: queue.Queue = queue.Queue()
+        self._stop = False
+        self._stop_reason = ""
+        self._thread: threading.Thread | None = None
+        # 检测标志（后台线程写，主线程在流结束后读取用于迭代后干预处理）
+        self.symbol_detected = False
+        self.repeated_word_detected = False
+        self.degenerate_detected = False
+        self.content_loop_detected = False
+        self.wait_hit_count = 0
+        self.thinking_duplicate_count = 0
+        # 检查状态（仅后台线程读写）
+        self.thinking_symbol_run = 0
+        self.content_symbol_run = 0
+        self.thinking_repeated_state: dict = {}
+        self.content_repeated_state: dict = {}
+        self.thinking_phrase_state: dict = {}
+        self.content_phrase_state: dict = {}
+        self.thinking_recent_lines: list = []
+        self.thinking_buffer = ""
+        self.content_dup_count = 0
+        self.content_recent_lines: list = []
+        self.content_buffer = ""
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._worker, daemon=True, name=f"content-checker-{self.task_id}"
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """停止后台线程（幂等）。发送哨兵并join，确保流结束后线程退出无泄漏。"""
+        if self._thread is not None:
+            self._q.put(None)
+            try:
+                self._thread.join(timeout=2.0)
+            except Exception:
+                pass
+            self._thread = None
+
+    def feed(self, kind: str, text: str) -> None:
+        """入队一个chunk文本（kind: thinking/content），不阻塞主循环。"""
+        self._q.put((kind, text))
+
+    def stop_requested(self) -> bool:
+        return self._stop
+
+    def stop_reason(self) -> str:
+        return self._stop_reason
+
+    def _mark_stop(self, reason: str) -> None:
+        if not self._stop:
+            self._stop = True
+            self._stop_reason = reason
+
+    def _worker(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                break
+            # 🔧 事务#3166：已检测到问题（stop置位）后跳过后续检查——主循环即将break，
+            # 避免残余队列chunk设置额外检测标志改变循环后干预选择（与同步版本"首个
+            # 检测即break"语义对齐）
+            if self._stop:
+                continue
+            kind, text = item
+            try:
+                if kind == "thinking":
+                    self._check_thinking(text)
+                else:
+                    self._check_content(text)
+            except Exception as e:
+                logger.debug(f"[StreamContentChecker] 事务#{self.task_id}检查异常(忽略): {e}")
+
+    def _check_thinking(self, text: str) -> None:
+        cfg = self._cfg
+        # 1. 纯符号无效输出
+        if cfg["symbol_threshold"] > 0 and not self.symbol_detected:
+            self.thinking_symbol_run = self.engine._scan_consecutive_symbols(
+                text, self.thinking_symbol_run, cfg["symbol_threshold"]
+            )
+            if self.thinking_symbol_run >= cfg["symbol_threshold"]:
+                self.symbol_detected = True
+                logger.warning(
+                    f"⚡ [ToolEngine] 事务#{self.task_id}检测到思考纯符号无效输出"
+                    f"(连续{self.thinking_symbol_run}个非字母字符)，丢弃最后2行"
+                )
+                self._mark_stop("symbol")
+                return
+        # 2. 重复词语无效输出
+        if (
+            cfg["repeated_word_threshold"] > 0
+            and not self.repeated_word_detected
+            and not self.symbol_detected
+        ):
+            if self.engine._scan_repeated_words(
+                text, self.thinking_repeated_state, cfg["repeated_word_threshold"]
+            ):
+                self.repeated_word_detected = True
+                logger.warning(
+                    f"⚡ [ToolEngine] 事务#{self.task_id}检测到思考重复词语无效输出"
+                    f"(连续{cfg['repeated_word_threshold']}个相同词语)，丢弃最后2行"
+                )
+                self._mark_stop("repeated_word")
+                return
+        # 3. 重复短语无效输出
+        if (
+            cfg["repeated_phrase_maxlen"] >= 2
+            and not self.repeated_word_detected
+            and not self.symbol_detected
+        ):
+            if self.engine._scan_repeated_phrases(
+                text,
+                self.thinking_phrase_state,
+                cfg["thinking_dead_loop_threshold"],
+                cfg["repeated_phrase_maxlen"],
+            ):
+                self.repeated_word_detected = True
+                logger.warning(
+                    f"⚡ [ToolEngine] 事务#{self.task_id}检测到思考重复短语无效输出"
+                    f"(连续{cfg['thinking_dead_loop_threshold']}个相同短语，"
+                    f"≤{cfg['repeated_phrase_maxlen']}字符)，丢弃最后2行"
+                )
+                self._mark_stop("repeated_phrase")
+                return
+        # 4. 死循环相似行 + wait精神分裂（复用_process_thinking_chunk）
+        (
+            skip,
+            self.thinking_duplicate_count,
+            self.thinking_recent_lines,
+            self.thinking_buffer,
+            self.wait_hit_count,
+        ) = self.engine._process_thinking_chunk(
+            text,
+            self.task_id,
+            False,
+            self.thinking_duplicate_count,
+            self.thinking_recent_lines,
+            self.thinking_buffer,
+            wait_hit_count=self.wait_hit_count,
+            wait_threshold=cfg["overthinking_threshold"],
+            dead_loop_threshold=cfg["thinking_dead_loop_threshold"],
+        )
+        if skip:
+            self._mark_stop("dead_loop_or_wait")
+            return
+        # 5. 退化循环（预编译pattern逐完整行search）
+        deg_compiled = cfg["deg_compiled"]
+        if deg_compiled:
+            scan = text
+            while "\n" in scan:
+                line_end = scan.index("\n") + 1
+                line = scan[:line_end]
+                scan = scan[line_end:]
+                for pat in deg_compiled:
+                    if pat.search(line):
+                        self.degenerate_detected = True
+                        logger.info(
+                            f"⚡ [ToolEngine] 事务#{self.task_id}检测到思考退化循环"
+                            f"(pattern={pat.pattern!r}): {line.strip()[:80]}"
+                        )
+                        self._mark_stop("degenerate")
+                        return
+
+    def _check_content(self, text: str) -> None:
+        cfg = self._cfg
+        # 1. 纯符号无效输出
+        if cfg["symbol_threshold"] > 0 and not self.symbol_detected:
+            self.content_symbol_run = self.engine._scan_consecutive_symbols(
+                text, self.content_symbol_run, cfg["symbol_threshold"]
+            )
+            if self.content_symbol_run >= cfg["symbol_threshold"]:
+                self.symbol_detected = True
+                logger.warning(
+                    f"⚡ [ToolEngine] 事务#{self.task_id}检测到content纯符号无效输出"
+                    f"(连续{self.content_symbol_run}个非字母字符)，丢弃最后2行"
+                )
+                self._mark_stop("symbol")
+                return
+        # 2. 重复词语无效输出
+        if (
+            cfg["repeated_word_threshold"] > 0
+            and not self.repeated_word_detected
+            and not self.symbol_detected
+        ):
+            if self.engine._scan_repeated_words(
+                text, self.content_repeated_state, cfg["repeated_word_threshold"]
+            ):
+                self.repeated_word_detected = True
+                logger.warning(
+                    f"⚡ [ToolEngine] 事务#{self.task_id}检测到content重复词语无效输出"
+                    f"(连续{cfg['repeated_word_threshold']}个相同词语)，丢弃最后2行"
+                )
+                self._mark_stop("repeated_word")
+                return
+        # 3. 重复短语无效输出（阈值用content_dead_loop_threshold，更保守防误报）
+        if (
+            cfg["repeated_phrase_maxlen"] >= 2
+            and not self.repeated_word_detected
+            and not self.symbol_detected
+        ):
+            if self.engine._scan_repeated_phrases(
+                text,
+                self.content_phrase_state,
+                cfg["content_dead_loop_threshold"],
+                cfg["repeated_phrase_maxlen"],
+            ):
+                self.repeated_word_detected = True
+                logger.warning(
+                    f"⚡ [ToolEngine] 事务#{self.task_id}检测到content重复短语无效输出"
+                    f"(连续{cfg['content_dead_loop_threshold']}个相同短语，"
+                    f"≤{cfg['repeated_phrase_maxlen']}字符)，丢弃最后2行"
+                )
+                self._mark_stop("repeated_phrase")
+                return
+        # 4. content死循环相似行（相似度阈值0.75，复用_detect_duplicate_lines）
+        (
+            self.content_dup_count,
+            self.content_recent_lines,
+            self.content_buffer,
+            content_loop,
+        ) = self.engine._detect_duplicate_lines(
+            text,
+            self.task_id,
+            self.content_dup_count,
+            self.content_recent_lines,
+            self.content_buffer,
+            dead_loop_threshold=cfg["content_dead_loop_threshold"],
+            similarity_threshold=0.75,
+            label="content",
+        )
+        if content_loop:
+            self.content_loop_detected = True
+            self._mark_stop("content_dead_loop")
 
 
 # ==================== 工具执行引擎 ====================
@@ -4752,29 +5015,21 @@ class ToolExecutionEngine:
                 # compact压缩上下文后重试（上下文是provider无关的，换provider必然同样失败）
             )
             should_skip_iteration = False  # 中断标志：检测到新消息/info/控制信号时跳过本次迭代
-            thinking_duplicate_count = 0  # 重复计数
-            thinking_recent_lines = []  # 最近N行
-            thinking_buffer = ""  # 缓存thinking流式输出，拼接成完整行后判断重复
-            wait_hit_count = 0  # wait/等等 精神分裂式思考命中计数
-            content_dup_count = 0  # content窗口内相似行重复计数
-            content_recent_lines = []  # content窗口
-            content_buffer = ""  # content行缓冲
-            content_loop_detected = False  # content死循环检测标志
-            degenerate_loop_detected = False  # 思考退化循环检测标志（模型自行输出degenerate loop）
+            # 🔧 事务#3166：内容有效性检查状态（行缓冲/重复计数/窗口行/符号计数等）已移交
+            # 后台 _StreamContentChecker 持有；以下检测标志由checker在流结束后同步回来，
+            # 供循环后干预处理（丢弃末2行/注入提醒）使用
+            thinking_duplicate_count = 0  # 重复计数（checker同步）
+            wait_hit_count = 0  # wait/等等 精神分裂式思考命中计数（checker同步）
+            content_loop_detected = False  # content死循环检测标志（checker同步）
+            degenerate_loop_detected = False  # 思考退化循环检测标志（checker同步）
             # 纯符号无效输出检测：thinking/content连续N个纯符号字符（无字母无中文）判定无效输出
             _symbol_threshold = self.llm.config.symbol_output_threshold  # 0=禁用
-            thinking_symbol_run = 0  # thinking流连续符号计数（跨chunk累积）
-            content_symbol_run = 0  # content流连续符号计数（跨chunk累积）
-            symbol_output_detected = False  # 纯符号无效输出检测标志
-            # 重复词语无效输出检测：thinking/content连续N个相同英文单词或中文词语判定无效输出
+            symbol_output_detected = False  # 纯符号无效输出检测标志（checker同步）
+            # 重复词语无效输出检测：thinking/content连续N个相同英文单词或中文词语判定无效
             _repeated_word_threshold = self.llm.config.repeated_word_threshold  # 0=禁用
-            thinking_repeated_state: dict = {}  # thinking流重复词检测状态（跨chunk累积）
-            content_repeated_state: dict = {}  # content流重复词检测状态（跨chunk累积）
-            repeated_word_detected = False  # 重复词语无效输出检测标志
+            repeated_word_detected = False  # 重复词语无效输出检测标志（checker同步）
             # 重复短语无效输出检测（单词级/行级检测的兜底，事务#1599漏检场景）
             _repeated_phrase_maxlen = self.llm.config.repeated_phrase_maxlen  # <2=禁用
-            thinking_phrase_state: dict = {}  # thinking流重复短语检测状态（跨chunk累积）
-            content_phrase_state: dict = {}  # content流重复短语检测状态（跨chunk累积）
             # 🔧 事务#3166：chunk循环内禁止访问self.llm.config——config是property，
             # 每次访问都触发load_config()（缓存命中路径也需12次文件stat，实测0.56ms/次），
             # 思考流每chunk访问4次≈2.2ms/chunk，是输出滞后于LLM实际生成速度的另一主瓶颈。
@@ -4870,7 +5125,35 @@ class ToolExecutionEngine:
                         },
                         provider_name=self.llm.provider or "unknown",
                     )
-                    async for chunk in stream:
+                    # 🔧 事务#3166：输出内容检查异步化——创建后台检查器（daemon线程），
+                    # 用async generator包装器管理其生命周期（finally保证正常耗尽/break/
+                    # 异常所有退出路径都stop清理线程，无泄漏）。chunk循环yield输出后立即
+                    # feed入队并轮询stop标志（O(1)），内容有效性检查（纯符号/重复词/重复
+                    # 短语/死循环相似行/wait精神分裂/退化循环）不再阻塞后续chunk消费。
+                    _checker_cfg = {
+                        "symbol_threshold": _symbol_threshold,
+                        "repeated_word_threshold": _repeated_word_threshold,
+                        "repeated_phrase_maxlen": _repeated_phrase_maxlen,
+                        "overthinking_threshold": _overthinking_threshold,
+                        "thinking_dead_loop_threshold": _thinking_dead_loop_threshold,
+                        "content_dead_loop_threshold": _content_dead_loop_threshold,
+                        "deg_compiled": (
+                            self._get_compiled_deg_loop_patterns(_deg_loop_patterns)
+                            if _deg_loop_patterns
+                            else []
+                        ),
+                    }
+                    checker = _StreamContentChecker(self, task_id, _checker_cfg)
+
+                    async def _stream_with_checker():
+                        checker.start()
+                        try:
+                            async for chunk in stream:
+                                yield chunk
+                        finally:
+                            checker.stop()
+
+                    async for chunk in _stream_with_checker():
                         chunk_count += 1
                         if chunk_count == 1:
                             logger.debug(
@@ -4880,101 +5163,14 @@ class ToolExecutionEngine:
                         if chunk.thinking:
                             thinking += chunk.thinking
                             yield ThinkingEvent(content=chunk.thinking)
-                            # 纯符号无效输出检测：连续threshold个非字母字符判定无效
-                            if _symbol_threshold > 0 and not symbol_output_detected:
-                                thinking_symbol_run = self._scan_consecutive_symbols(
-                                    chunk.thinking, thinking_symbol_run, _symbol_threshold
-                                )
-                                if thinking_symbol_run >= _symbol_threshold:
-                                    symbol_output_detected = True
-                                    should_skip_iteration = True
-                                    logger.warning(
-                                        f"⚡ [ToolEngine] 事务#{task_id}检测到思考纯符号无效输出"
-                                        f"(连续{thinking_symbol_run}个非字母字符)，丢弃最后2行"
-                                    )
-                                    break
-                            # 重复词语无效输出检测：连续threshold个相同英文单词或中文词语判定无效
-                            if (
-                                _repeated_word_threshold > 0
-                                and not repeated_word_detected
-                                and not symbol_output_detected
-                            ):
-                                if self._scan_repeated_words(
-                                    chunk.thinking,
-                                    thinking_repeated_state,
-                                    _repeated_word_threshold,
-                                ):
-                                    repeated_word_detected = True
-                                    should_skip_iteration = True
-                                    logger.warning(
-                                        f"⚡ [ToolEngine] 事务#{task_id}检测到思考重复词语无效输出"
-                                        f"(连续{_repeated_word_threshold}个相同词语)，丢弃最后2行"
-                                    )
-                                    break
-                            # 重复短语无效输出检测：连续N个相同字符串(≤repeated_phrase_maxlen字符)
-                            # 阈值用thinking_dead_loop_threshold（事务#1599漏检场景：单行内
-                            # 复读"these are all independent..."×19，单词级/行级检测均漏掉）
-                            if (
-                                _repeated_phrase_maxlen >= 2
-                                and not repeated_word_detected
-                                and not symbol_output_detected
-                            ):
-                                _ph_thresh = _thinking_dead_loop_threshold
-                                if self._scan_repeated_phrases(
-                                    chunk.thinking,
-                                    thinking_phrase_state,
-                                    _ph_thresh,
-                                    _repeated_phrase_maxlen,
-                                ):
-                                    repeated_word_detected = True
-                                    should_skip_iteration = True
-                                    logger.warning(
-                                        f"⚡ [ToolEngine] 事务#{task_id}检测到思考重复短语无效输出"
-                                        f"(连续{_ph_thresh}个相同短语，≤{_repeated_phrase_maxlen}字符)，丢弃最后2行"
-                                    )
-                                    break
-                            (
-                                should_skip_iteration,
-                                thinking_duplicate_count,
-                                thinking_recent_lines,
-                                thinking_buffer,
-                                wait_hit_count,
-                            ) = self._process_thinking_chunk(
-                                chunk.thinking,
-                                task_id,
-                                should_skip_iteration,
-                                thinking_duplicate_count,
-                                thinking_recent_lines,
-                                thinking_buffer,
-                                wait_hit_count=wait_hit_count,
-                                wait_threshold=_overthinking_threshold,
-                                dead_loop_threshold=_thinking_dead_loop_threshold,
-                            )
-                            # 思考退化循环检测：模型自行检测到degenerate loop但无法退出，强制停止思考
-                            # 🔧 事务#3166：编译+安全验证走签名缓存（原实现每chunk重新
-                            # 编译全部pattern并重复安全验证search，纯重复CPU开销），
-                            # chunk内直接用编译好的pattern对象search（不再用字符串pattern
-                            # 触发re内部缓存查找）
-                            if not degenerate_loop_detected and _deg_loop_patterns:
-                                _deg_compiled = self._get_compiled_deg_loop_patterns(
-                                    _deg_loop_patterns
-                                )
-                                _deg_scan = chunk.thinking
-                                while "\n" in _deg_scan:
-                                    _line_end = _deg_scan.index("\n") + 1
-                                    _line = _deg_scan[:_line_end]
-                                    _deg_scan = _deg_scan[_line_end:]
-                                    for _pat in _deg_compiled:
-                                        if _pat.search(_line):
-                                            degenerate_loop_detected = True
-                                            should_skip_iteration = True
-                                            logger.info(
-                                                f"⚡ [ToolEngine] 事务#{task_id}检测到思考退化循环"
-                                                f"(pattern={_pat.pattern!r}): {_line.strip()[:80]}"
-                                            )
-                                            break
-                                    if degenerate_loop_detected:
-                                        break
+                            # 🔧 事务#3166：内容有效性检查异步化——纯符号/重复词/重复短语/
+                            # 死循环相似行/wait精神分裂/退化循环检测剥离到后台检查器线程，
+                            # 主循环yield输出后立即feed入队并轮询stop标志（O(1)），不阻塞
+                            # 后续chunk消费。检测语义与同步版本一致（时机延迟≤1chunk）。
+                            checker.feed("thinking", chunk.thinking)
+                            if checker.stop_requested():
+                                should_skip_iteration = True
+                                break
                             # thinking阶段：每个chunk检测控制信号中断（仅pause/cancel等控制信号），
                             # 以及感叹号开头的紧急新回复消息/info（打断思考立刻处理，事务#1860）。
                             # 普通新回复消息/info不打断思考，由迭代边界自然处理
@@ -4998,79 +5194,11 @@ class ToolExecutionEngine:
                         if chunk.content:
                             content += chunk.content
                             yield ContentEvent(content=chunk.content)
-                            # 纯符号无效输出检测：连续threshold个非字母字符判定无效
-                            if _symbol_threshold > 0 and not symbol_output_detected:
-                                content_symbol_run = self._scan_consecutive_symbols(
-                                    chunk.content, content_symbol_run, _symbol_threshold
-                                )
-                                if content_symbol_run >= _symbol_threshold:
-                                    symbol_output_detected = True
-                                    should_skip_iteration = True
-                                    logger.warning(
-                                        f"⚡ [ToolEngine] 事务#{task_id}检测到content纯符号无效输出"
-                                        f"(连续{content_symbol_run}个非字母字符)，丢弃最后2行"
-                                    )
-                                    break
-                            # 重复词语无效输出检测：连续threshold个相同英文单词或中文词语判定无效
-                            if (
-                                _repeated_word_threshold > 0
-                                and not repeated_word_detected
-                                and not symbol_output_detected
-                            ):
-                                if self._scan_repeated_words(
-                                    chunk.content, content_repeated_state, _repeated_word_threshold
-                                ):
-                                    repeated_word_detected = True
-                                    should_skip_iteration = True
-                                    logger.warning(
-                                        f"⚡ [ToolEngine] 事务#{task_id}检测到content重复词语无效输出"
-                                        f"(连续{_repeated_word_threshold}个相同词语)，丢弃最后2行"
-                                    )
-                                    break
-                            # 重复短语无效输出检测：连续N个相同字符串(≤repeated_phrase_maxlen字符)
-                            # 阈值用content_dead_loop_threshold（正常content是给用户的最终输出，
-                            # 阈值8次更保守防误报；thinking退化复读是主要漏检场景）
-                            if (
-                                _repeated_phrase_maxlen >= 2
-                                and not repeated_word_detected
-                                and not symbol_output_detected
-                            ):
-                                _ph_thresh = _content_dead_loop_threshold
-                                if self._scan_repeated_phrases(
-                                    chunk.content,
-                                    content_phrase_state,
-                                    _ph_thresh,
-                                    _repeated_phrase_maxlen,
-                                ):
-                                    repeated_word_detected = True
-                                    should_skip_iteration = True
-                                    logger.warning(
-                                        f"⚡ [ToolEngine] 事务#{task_id}检测到content重复短语无效输出"
-                                        f"(连续{_ph_thresh}个相同短语，≤{_repeated_phrase_maxlen}字符)，丢弃最后2行"
-                                    )
-                                    break
-                            # content死循环检测：复用公共_detect_duplicate_lines
-                            # 相似度阈值0.75：模型死循环时输出高度相似的变体句子（如
-                            # "让我搜索X" vs "让我用grep搜索X" 相似度≈0.80），
-                            # 0.95太严会导致这类死循环完全检测不到。
-                            # 安全性：需要content_dead_loop_threshold（默认8）次连续命中才触发，
-                            # 正常编码中连续8行0.75+相似几乎不可能。
-                            (
-                                content_dup_count,
-                                content_recent_lines,
-                                content_buffer,
-                                content_loop_detected,
-                            ) = self._detect_duplicate_lines(
-                                chunk.content,
-                                task_id,
-                                content_dup_count,
-                                content_recent_lines,
-                                content_buffer,
-                                dead_loop_threshold=_content_dead_loop_threshold,
-                                similarity_threshold=0.75,
-                                label="content",
-                            )
-                            if content_loop_detected:
+                            # 🔧 事务#3166：内容有效性检查异步化（同thinking，纯符号/重复词/
+                            # 重复短语/content死循环相似行检测剥离到后台检查器线程），主循环
+                            # yield后立即feed入队并轮询stop标志（O(1)），不阻塞后续chunk消费。
+                            checker.feed("content", chunk.content)
+                            if checker.stop_requested():
                                 should_skip_iteration = True
                                 break
 
@@ -5137,6 +5265,15 @@ class ToolExecutionEngine:
                                     )
                                 should_skip_iteration = True
                                 break
+                    # 🔧 事务#3166：同步后台检查器的检测标志到局部变量，供循环后干预处理
+                    # （丢弃末2行/注入提醒/degenerate与死循环干预）使用。checker已由包装器
+                    # finally停止（线程退出），标志读取稳定无竞态。
+                    symbol_output_detected = checker.symbol_detected
+                    repeated_word_detected = checker.repeated_word_detected
+                    degenerate_loop_detected = checker.degenerate_detected
+                    content_loop_detected = checker.content_loop_detected
+                    wait_hit_count = checker.wait_hit_count
+                    thinking_duplicate_count = checker.thinking_duplicate_count
                     # 🔧 事务#2178：显式关闭本次LLM调用的流生成器（紧急中断/无效输出
                     # 等break跳出async for时Python不会关闭生成器：client侧finally不执行、
                     # httpx连接池与信号量槽位被僵尸请求占用，直到下一轮chat_stream重赋值
