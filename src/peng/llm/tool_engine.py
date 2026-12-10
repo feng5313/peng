@@ -791,11 +791,14 @@ class MessageHistory:
             if _is_compactable_target(msg) and marker in self._content_text(msg.get("content")):
                 # 🔧 事务#2521：错误消息中id写作"id#XXXX"（不带空格），避免构成
                 # marker"id XXXX"子串——错误消息入历史后污染下一轮的同id精简匹配
+                # 🔧 事务#3214：记录目标结果字符数与实际迭代偏移量（供统计展示）
+                target_len = len(self._content_text(msg.get("content")))
+                offset = sum(1 for m in self._iteration_marks if m > i)
                 return (
                     False,
-                    f"错误：id#{compact_id} 对应的工具结果不在最近{self._compact_window_iterations()}"
-                    f"次迭代精简窗口内（消息#{i}），禁止跨迭代清理。"
-                    f"只能精简最近{self._compact_window_iterations()}次迭代中带compact提示的工具结果。",
+                    f"错误：id#{compact_id} 对应的工具结果（{target_len}字符，偏移{offset}次迭代）"
+                    f"不在最近{self._compact_window_iterations()}次迭代精简窗口内（消息#{i}），"
+                    f"禁止跨迭代清理。只能精简最近{self._compact_window_iterations()}次迭代中带compact提示的工具结果。",
                 )
         return (
             False,

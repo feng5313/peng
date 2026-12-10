@@ -1069,7 +1069,8 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
         按消息流顺序的统计列表，每项：
         {"id": str, "ok": bool, "orig": int, "new": int, "message": str}
         - ok=True: 成功精简，orig/new 为精简前/后字符数，message 为工具返回原文
-        - ok=False: 失败调用，message 为错误原文；结果消息缺失时 message 为空串
+        - ok=False: 失败调用，message 为错误原文；结果消息缺失时 message 为空串；
+          另含 reason/offset/chars（事务#3214：失败原因、迭代偏移量、未compact字符数）
     """
     import json
 
@@ -1116,12 +1117,47 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
         else:
             em = _COMPACT_ERR_ID_RE.search(content)
             cid = call_ids.get(tcid, "") or (em.group(1) if em else "")
-            stats.append({"id": cid, "ok": False, "orig": 0, "new": 0, "message": content})
+            stats.append(
+                {"id": cid, "ok": False, "orig": 0, "new": 0, "message": content, **_classify_compact_failure(content)}
+            )
     # 有调用但结果消息缺失（如上下文消息被删除）时兜底列出
     for tcid in call_order:
         if tcid not in seen:
-            stats.append({"id": call_ids.get(tcid, ""), "ok": False, "orig": 0, "new": 0, "message": ""})
+            stats.append(
+                {"id": call_ids.get(tcid, ""), "ok": False, "orig": 0, "new": 0, "message": "", **_classify_compact_failure("")}
+            )
     return stats
+
+
+# compact失败原因分类正则（事务#3214）：从错误消息文本提取原因/偏移/未compact字符数
+_COMPACT_FAIL_WINDOW_RE = re.compile(r"不在最近\d+次迭代精简窗口内")
+_COMPACT_FAIL_OFFSET_RE = re.compile(r"偏移(\d+)次迭代")
+_COMPACT_FAIL_CHARS_RE = re.compile(r"（(\d+)字符")
+
+
+def _classify_compact_failure(content: str) -> dict:
+    """分类compact工具失败原因并提取迭代偏移量/未compact字符数（事务#3214）
+
+    Returns:
+        {"reason": str, "offset": int, "chars": int}
+    """
+    if not content:
+        return {"reason": "结果缺失", "offset": 0, "chars": 0}
+    if _COMPACT_FAIL_WINDOW_RE.search(content):
+        off_m = _COMPACT_FAIL_OFFSET_RE.search(content)
+        ch_m = _COMPACT_FAIL_CHARS_RE.search(content)
+        return {
+            "reason": "超出迭代窗口",
+            "offset": int(off_m.group(1)) if off_m else 0,
+            "chars": int(ch_m.group(1)) if ch_m else 0,
+        }
+    if "未找到" in content:
+        return {"reason": "id未找到", "offset": 0, "chars": 0}
+    if "id必须为4位数字" in content:
+        return {"reason": "id格式错误", "offset": 0, "chars": 0}
+    if "compact工具不可用" in content:
+        return {"reason": "工具不可用", "offset": 0, "chars": 0}
+    return {"reason": "其他失败", "offset": 0, "chars": 0}
 
 
 def render_task_detail_html(task_id: int, task_agents_md_override: str | None = None) -> str | None:
@@ -1631,7 +1667,29 @@ def render_task_detail_html(task_id: int, task_agents_md_override: str | None = 
             summary = f"共{len(compact_stats)}次调用：成功{ok_count}次，失败{fail_count}次"
             if ok_count:
                 summary += f"；累计从{total_orig:,}字符精简到{total_new:,}字符，节省{total_orig - total_new:,}字符"
-            parts.append(_section_html(f"🧹 compact使用统计 ({summary})", ""))
+            # 🔧 事务#3214：按失败原因分组列出次数/未compact字符数/最大偏移
+            fail_html = ""
+            if fail_count:
+                groups: dict[str, dict] = {}
+                for s in compact_stats:
+                    if s["ok"]:
+                        continue
+                    g = groups.setdefault(
+                        s.get("reason", "其他失败"), {"count": 0, "chars": 0, "max_offset": 0}
+                    )
+                    g["count"] += 1
+                    g["chars"] += s.get("chars", 0)
+                    g["max_offset"] = max(g["max_offset"], s.get("offset", 0))
+                rows = "".join(
+                    f"<tr><th>{_h(reason)}</th><td>{g['count']}次</td>"
+                    f"<td>{g['chars']:,}字符</td><td>{g['max_offset']}</td></tr>"
+                    for reason, g in groups.items()
+                )
+                fail_html = (
+                    '<table class="kv-table"><tr><th>失败原因</th><th>次数</th>'
+                    "<th>未compact字符数</th><th>最大偏移(迭代)</th></tr>" + rows + "</table>"
+                )
+            parts.append(_section_html(f"🧹 compact使用统计 ({summary})", fail_html))
 
     # ── Info ──
     if task.get("info") and task.get("info") != "[]":
