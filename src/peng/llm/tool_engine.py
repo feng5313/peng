@@ -5796,6 +5796,25 @@ class ToolExecutionEngine:
                                 f"将移除出错的附件并把该报错返回给大模型后继续。"
                                 f"{ANSI_COLORS.get('reset')}\n"
                             )
+                        elif is_context_overflow:
+                            # 🔧 事务#3202：上下文超标必须给出**明确**的"上下文超标"
+                            # 报错——旧实现落通用分支只报"大模型API调用失败(HTTP 400
+                            # ...)"，风主看到一长串英文原始响应根本不知道发生了什么、
+                            # 该怎么办。必须写明：什么问题（上下文超标）、为什么
+                            # （prompt超provider窗口）、下一步（compact压缩后重试）。
+                            logger.error(
+                                f"{icon} {self.llm.provider} 事务#{task_id}上下文超标"
+                                f"(HTTP 400)：prompt超出provider上下文窗口，无法容纳回答，"
+                                f"跳出重试循环转compact压缩。详情: {detail}"
+                            )
+                            _sys_err = (
+                                f"⛔  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
+                                f"{ANSI_COLORS.get('bright_red')}"
+                                f"上下文超标(HTTP 400)：本次请求prompt超出provider"
+                                f"{self.llm.provider}的上下文窗口，装不下回答"
+                                f"（详情: {detail}）。准备压缩上下文(compact)后重试。"
+                                f"{ANSI_COLORS.get('reset')}\n"
+                            )
                         else:
                             logger.error(
                                 f"{icon} {self.llm.provider} 事务#{task_id}大模型API调用"
