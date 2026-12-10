@@ -1868,6 +1868,96 @@ class LLMConfig(BaseModel):
         )
         return self._note_auto_assignment(best_candidate, task_id)
 
+    def _load_rebalance_target(
+        self,
+        current: str,
+        *,
+        prefer_vision: bool = False,
+        min_context_tokens: int | None = None,
+        forbidden: set[str] | None = None,
+    ) -> str | None:
+        """粘性路径负载再平衡目标探测（事务#3183）
+
+        需求（消息#16091，风主）：负载均衡有严重问题。实测根因：粘性原则
+        （"没有出错就不切换"）只保证不出错时不换provider，但历史原因（流停滞
+        冷却、上下文容量、旧负载分布）迁到某provider的任务即使该provider已
+        **过载**（活跃事务数超过其 max_concurrent，新请求必然排队等并发槽位，
+        实测单事务等待190s+）、其他provider空闲，也永远不回流——失衡单调恶化
+        （实测6任务挤qwen4-35b并发3而z-glm5.3-flash并发8近乎空闲）。
+
+        判据（与 rank 同源，DB tasks 聚合活跃事务数）：
+        - current 活跃事务数 > 其 max_concurrent（无上限=永不触发）
+        - 候选有空余容量：活跃数 < max_concurrent（无上限视为有空余）
+        - 候选可用：非硬阻塞、非冷却、非forbidden、上下文装得下、vision匹配
+
+        遍历顺序 = get_shifts（priority降序，tier内rank空闲优先）——天然偏好
+        高优先级且最空闲的provider；全部候选都满载时返回None保持粘性（避免
+        无意义churn，此时排队不可避免）。
+
+        反抖动：切换后本事务计入目标provider的活跃数，current回到"未过载"侧，
+        条件天然不对称，不会来回振荡。
+
+        Returns:
+            切换目标provider名；不满足条件返回None（保持粘性）。
+        """
+        if not self.provider_rotation:
+            return None
+        cur_cfg = self.providers.get(current)
+        cur_cap = getattr(cur_cfg, "max_concurrent", None) if cur_cfg else None
+        if not cur_cap or int(cur_cap) <= 0:
+            return None  # current 无并发上限，不会因排队过载
+
+        try:
+            from peng.llm.provider_balance import get_provider_balance
+
+            counts = get_provider_balance().active_counts()
+        except Exception as e:
+            logger.debug(f"[LLMConfig] 负载再平衡探测失败(保持粘性): {e}")
+            return None
+
+        cur_active = counts.get(current, 0)
+        if cur_active <= int(cur_cap):
+            return None  # 未过载，保持粘性
+
+        forbidden_set = forbidden or set()
+        for cand in self.get_shifts():
+            if cand == current or cand in forbidden_set:
+                continue
+            cfg = self.providers.get(cand)
+            if not cfg or not cfg.enable or cfg.is_vision_only():
+                continue
+            if self.blocked_remaining(cand) > 0:
+                continue
+            failure_info = self._get_failure_info(cand)
+            if failure_info and (
+                time.time() - failure_info.last_failure_time <= failure_info.cooldown
+            ):
+                continue
+            if min_context_tokens is not None and not self._context_capacity_ok(
+                cand, min_context_tokens
+            ):
+                continue
+            if prefer_vision and (
+                not cfg.is_vision_enabled()
+                or cfg.is_vision_only()
+                or is_provider_vision_runtime_disabled(cand)
+            ):
+                continue
+            cand_cap = getattr(cfg, "max_concurrent", None)
+            if cand_cap and int(cand_cap) > 0 and counts.get(cand, 0) >= int(cand_cap):
+                continue  # 候选也满载，切过去照样排队
+            logger.warning(
+                f"[LLMConfig] 负载均衡再平衡：{current} 活跃{cur_active}超并发上限"
+                f"{int(cur_cap)}，切换到有空余容量的 {cand}（活跃{counts.get(cand, 0)}"
+                f"/{'∞' if not cand_cap else int(cand_cap)}）（事务#3183）"
+            )
+            return cand
+        logger.debug(
+            f"[LLMConfig] 负载均衡再平衡：{current} 活跃{cur_active}超并发上限"
+            f"{int(cur_cap)}，但无有空余容量的可用provider，保持粘性（事务#3183）"
+        )
+        return None
+
     def get_min_cooldown_remaining(self) -> float:
         """获取所有provider中"最早可用"还需等待的秒数（冷却+硬阻塞合并，事务#2666）
 
@@ -2841,6 +2931,7 @@ class LLMConfig(BaseModel):
         # 5. favorites（事务content显式@指定的provider）存在且 current 不在其中
         forbidden_set = set(forbidden) if forbidden else set()
         favorites_set = set(favorites) if favorites else set()
+        _rebalance_target: str | None = None  # 事务#3183：粘性过载再平衡目标
         if not failed and current and current in self.providers and current not in forbidden_set:
             prov_config = self.providers[current]
             # 用户在事务content中显式@指定的provider（favorites）优先级最高：
@@ -2893,81 +2984,103 @@ class LLMConfig(BaseModel):
                     if not failure_info or (
                         time.time() - failure_info.last_failure_time > failure_info.cooldown
                     ):
-                        # current provider 可用，直接使用它，不切换
-                        self.current_provider = current
-                        result = {
-                            "provider": current,
-                            "api_key": prov_config.api_key,
-                            "base_url": prov_config.base_url,
-                            "model": prov_config.model,
-                            "small_model": prov_config.small_model,
-                            # 🔧 事务#1819：运行期vision禁用时返回disabled（附件将降级发送）
-                            "vision": prov_config.vision
-                            if not is_provider_vision_runtime_disabled(current)
-                            else "disabled",
-                            "thinking_mode": prov_config.thinking_mode
-                            if prov_config.thinking_mode != "auto"
-                            else self.thinking_mode,
-                            "thinking_type": prov_config.thinking_type,
-                            "reasoning_effort": prov_config.reasoning_effort,
-                            "reasoning_disabled_fallback": prov_config.reasoning_disabled_fallback,
-                            "thinking_persistence": prov_config.thinking_persistence,
-                            "preserve_thinking": prov_config.preserve_thinking,
-                            "timeout": self.timeout,
-                            "max_tokens": prov_config.max_tokens
-                            if prov_config.max_tokens is not None
-                            else self.max_tokens,
-                            "temperature": self.temperature,
-                            "sampling_params": prov_config.sampling_params,
-                            "icon": prov_config.icon,
-                            "compact_threshold": prov_config.compact_threshold
-                            if prov_config.compact_threshold is not None
-                            else self.compact_threshold,
-                            "compact_hint_threshold": prov_config.compact_hint_threshold
-                            if prov_config.compact_hint_threshold is not None
-                            else self.compact_hint_threshold,
-                            "price_input_hit": prov_config.price_input_hit
-                            if prov_config.price_input_hit is not None
-                            else self.price_input_hit,
-                            "price_input_miss": prov_config.price_input_miss
-                            if prov_config.price_input_miss is not None
-                            else self.price_input_miss,
-                            "price_output": prov_config.price_output
-                            if prov_config.price_output is not None
-                            else self.price_output,
-                            "thinking_budget": self.thinking_budget,
-                            "frequency_penalty": prov_config.frequency_penalty
-                            if prov_config.frequency_penalty is not None
-                            else self.frequency_penalty,
-                            "overthinking_threshold": prov_config.overthinking_threshold
-                            if prov_config.overthinking_threshold is not None
-                            else self.overthinking_threshold,
-                            "degenerate_loop_patterns": prov_config.degenerate_loop_patterns
-                            if prov_config.degenerate_loop_patterns is not None
-                            else self.degenerate_loop_patterns,
-                            "symbol_output_threshold": prov_config.symbol_output_threshold
-                            if prov_config.symbol_output_threshold is not None
-                            else self.symbol_output_threshold,
-                            "repeated_word_threshold": prov_config.repeated_word_threshold
-                            if prov_config.repeated_word_threshold is not None
-                            else self.repeated_word_threshold,
-                            "repeated_phrase_maxlen": prov_config.repeated_phrase_maxlen
-                            if prov_config.repeated_phrase_maxlen is not None
-                            else self.repeated_phrase_maxlen,
-                            "pua_threshold": prov_config.pua_threshold
-                            if prov_config.pua_threshold is not None
-                            else self.pua_threshold,
-                            "empty_response_max_retries": prov_config.empty_response_max_retries
-                            if prov_config.empty_response_max_retries is not None
-                            else self.empty_response_max_retries,
-                            "empty_response_retry_interval": prov_config.empty_response_retry_interval
-                            if prov_config.empty_response_retry_interval is not None
-                            else self.empty_response_retry_interval,
-                            "presence_penalty": prov_config.presence_penalty
-                            if prov_config.presence_penalty is not None
-                            else self.presence_penalty,
-                        }
-                        return result
+                        # 🔧 事务#3183：粘性复用前的负载再平衡检查——current过载
+                        # （活跃事务数超其max_concurrent，请求必然排队等槽位）且存在
+                        # 有空余容量的可用provider时切换，否则保持粘性。这是"没有
+                        # 出错就不切换"原则的必要例外：过载排队是实打实的卡顿
+                        # （实测事务等待并发槽位190s+），且因流停滞冷却/上下文容量
+                        # 等历史原因迁出的任务在原provider恢复后无法回流，失衡单调
+                        # 恶化。用户显式@指定的provider（current∈favorites）尊重
+                        # 显式意图，不再平衡。
+                        _rebalance_target = (
+                            None
+                            if (favorites_set and current in favorites_set)
+                            else self._load_rebalance_target(
+                                current,
+                                prefer_vision=prefer_vision,
+                                min_context_tokens=min_context_tokens,
+                                forbidden=forbidden_set,
+                            )
+                        )
+                        if _rebalance_target is None:
+                            # current provider 可用，直接使用它，不切换
+                            self.current_provider = current
+                            result = {
+                                "provider": current,
+                                "api_key": prov_config.api_key,
+                                "base_url": prov_config.base_url,
+                                "model": prov_config.model,
+                                "small_model": prov_config.small_model,
+                                # 🔧 事务#1819：运行期vision禁用时返回disabled（附件将降级发送）
+                                "vision": prov_config.vision
+                                if not is_provider_vision_runtime_disabled(current)
+                                else "disabled",
+                                "thinking_mode": prov_config.thinking_mode
+                                if prov_config.thinking_mode != "auto"
+                                else self.thinking_mode,
+                                "thinking_type": prov_config.thinking_type,
+                                "reasoning_effort": prov_config.reasoning_effort,
+                                "reasoning_disabled_fallback": prov_config.reasoning_disabled_fallback,
+                                "thinking_persistence": prov_config.thinking_persistence,
+                                "preserve_thinking": prov_config.preserve_thinking,
+                                "timeout": self.timeout,
+                                "max_tokens": prov_config.max_tokens
+                                if prov_config.max_tokens is not None
+                                else self.max_tokens,
+                                "temperature": self.temperature,
+                                "sampling_params": prov_config.sampling_params,
+                                "icon": prov_config.icon,
+                                "compact_threshold": prov_config.compact_threshold
+                                if prov_config.compact_threshold is not None
+                                else self.compact_threshold,
+                                "compact_hint_threshold": prov_config.compact_hint_threshold
+                                if prov_config.compact_hint_threshold is not None
+                                else self.compact_hint_threshold,
+                                "price_input_hit": prov_config.price_input_hit
+                                if prov_config.price_input_hit is not None
+                                else self.price_input_hit,
+                                "price_input_miss": prov_config.price_input_miss
+                                if prov_config.price_input_miss is not None
+                                else self.price_input_miss,
+                                "price_output": prov_config.price_output
+                                if prov_config.price_output is not None
+                                else self.price_output,
+                                "thinking_budget": self.thinking_budget,
+                                "frequency_penalty": prov_config.frequency_penalty
+                                if prov_config.frequency_penalty is not None
+                                else self.frequency_penalty,
+                                "overthinking_threshold": prov_config.overthinking_threshold
+                                if prov_config.overthinking_threshold is not None
+                                else self.overthinking_threshold,
+                                "degenerate_loop_patterns": prov_config.degenerate_loop_patterns
+                                if prov_config.degenerate_loop_patterns is not None
+                                else self.degenerate_loop_patterns,
+                                "symbol_output_threshold": prov_config.symbol_output_threshold
+                                if prov_config.symbol_output_threshold is not None
+                                else self.symbol_output_threshold,
+                                "repeated_word_threshold": prov_config.repeated_word_threshold
+                                if prov_config.repeated_word_threshold is not None
+                                else self.repeated_word_threshold,
+                                "repeated_phrase_maxlen": prov_config.repeated_phrase_maxlen
+                                if prov_config.repeated_phrase_maxlen is not None
+                                else self.repeated_phrase_maxlen,
+                                "pua_threshold": prov_config.pua_threshold
+                                if prov_config.pua_threshold is not None
+                                else self.pua_threshold,
+                                "empty_response_max_retries": prov_config.empty_response_max_retries
+                                if prov_config.empty_response_max_retries is not None
+                                else self.empty_response_max_retries,
+                                "empty_response_retry_interval": prov_config.empty_response_retry_interval
+                                if prov_config.empty_response_retry_interval is not None
+                                else self.empty_response_retry_interval,
+                                "presence_penalty": prov_config.presence_penalty
+                                if prov_config.presence_penalty is not None
+                                else self.presence_penalty,
+                            }
+                            return result
+                        logger.warning(
+                            f"[LLMConfig] 粘性provider {current} 已过载，负载均衡切换到: {_rebalance_target}"
+                        )
                     else:
                         logger.warning(f"[LLMConfig] {current}在冷却中，需要切换到其他provider")
                 else:
@@ -2978,10 +3091,17 @@ class LLMConfig(BaseModel):
                     else:
                         logger.warning(f"[LLMConfig] {current}未启用，需要切换到其他provider")
 
-        # 以下是需要切换 provider 的逻辑（failed=True 或 current 不可用或需要vision切换）
+        # 以下是需要切换 provider 的逻辑（failed=True/current不可用/需要vision切换/
+        # 粘性过载再平衡——事务#3183）
         # 确定要获取的 provider
         auto_selected = False  # 标记是否通过自动选择确定（已考虑冷却）
-        if not favorites:
+        if _rebalance_target is not None:
+            # 事务#3183：粘性过载再平衡已确定目标（有空余容量的provider），直接使用；
+            # 下方 enable/冷却/上下文guard 公共检查继续生效。再平衡是主动"新分配"，
+            # 与自动选择路径一致推进LRU（record_assignment），rank下轮立即感知。
+            target_provider = _rebalance_target
+            self._note_auto_assignment(target_provider, task_id)
+        elif not favorites:
             # 优先使用 shifts 中第一个不在冷却中的 provider（即 priority 最高的可用 provider）
             # prefer_vision=True 时在vision provider中选最优
             # min_context_tokens过滤掉上下文能力不足的provider（事务#1807）
