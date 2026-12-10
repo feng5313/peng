@@ -226,6 +226,20 @@ _STREAM_KEPT_BREAKER_THRESHOLD = 3
 # 限频等待上限（秒），线性退避 30s×超限轮数
 _STREAM_KEPT_WAIT_MAX_SECONDS = 300
 
+# 🔧 事务#3280：空参数工具调用重试熔断上限（连续 pop+hint 重试的最大轮数）。
+# #3279 实测根因：window 工具 required=[]（query 可选，不传=列出全部窗口），
+# window{} 是**合法**调用，却被空参数检测一律驳回——pop 抹除 assistant 消息
+# （模型看不到自己调了什么）+ 注入与 schema 矛盾的泛泛提示（"包含所有必填
+# 字段的有效值"，而 window 根本没有必填字段），模型无从自纠、按原意图再调
+# window{}；且该 continue 路径在工具执行之前，完全绕过 _check_cross_
+# iteration_loop（工具执行后才检测），流内容检测也不命中（thinking 是正常
+# 英文思考），max_iterations 默认 65536 形同虚设 → "参数为空重试"↔window{}
+# 无限循环（R77~R95 连续19+轮、5~6秒/轮持续烧钱）。
+# 熔断策略：连续重试达到上限后放弃 pop+hint 循环，放行执行——让工具自身的
+# 参数校验报错作为**确切报错**返回大模型（错误反馈闭环，与#2119 附件拒绝
+# 同哲学），走正常迭代流程让跨迭代死循环检测自然接管。
+_EMPTY_ARGS_RETRY_MAX = 3
+
 
 def _stream_kept_breaker_wait(rounds: int) -> int:
     """断流保留响应熔断：按连续保留轮数计算限频等待秒数（0=不等待）
@@ -2677,6 +2691,45 @@ class ToolExecutionEngine:
                 parts.append(f"{name} {json.dumps(args, ensure_ascii=False)} => {result_str}")
         return "\n".join(parts)
 
+    def _tool_required_fields(self, tool_name: str) -> list[str]:
+        """获取工具 schema 的必填字段清单（🔧 事务#3280）
+
+        空参数检测的合法性判定依据：required 非空的工具，空参数调用才是
+        "无效响应"（缺必填参数，执行必然失败）；required=[] 的工具（如
+        window：query 可选、不传=列出全部窗口）空参数是**合法**调用，
+        必须放行正常执行，绝不能驳回（#3279 实测驳回合法空参数调用导致
+        无限重试循环）。
+
+        工具未注册/无 schema/查询异常时返回空表（按"无必填"处理放行执行，
+        由工具自身的参数校验给出确切报错反馈给大模型）。
+        """
+        try:
+            tool = self.tools.get(tool_name) if self.tools else None
+            if tool is None:
+                return []
+            required = (tool.parameters or {}).get("required") or []
+            return [str(r) for r in required if r]
+        except Exception:
+            return []
+
+    def _empty_args_required_map(self, tool_calls: list) -> dict[str, list[str]]:
+        """空参数调用中"存在必填参数"的工具→必填字段清单（🔧 事务#3280，纯函数便于测试锁死语义）
+
+        空参数检测的合法性判定核心：
+        - 返回非空 → 空参数是**无效**响应（至少一个被调工具缺必填参数，执行
+          必然失败）→ pop+hint 重试 / 达上限熔断放行；
+        - 返回空 → 所有被调工具均无必填参数（required=[]，如 window：query
+          可选、不传=列出全部窗口），空参数是**合法**调用 → 放行正常执行
+          （#3279 实测驳回合法空参数调用导致无限重试死循环）。
+        """
+        required_map: dict[str, list[str]] = {}
+        for tc in tool_calls:
+            name = tc.name if hasattr(tc, "name") else tc.get("function", {}).get("name", "")
+            fields = self._tool_required_fields(name)
+            if fields:
+                required_map[name] = fields
+        return required_map
+
     def _is_final_report_call(self, tool_calls: list) -> bool:
         """判断本轮迭代是否以 report progress=100 结束（事务即将正常收尾）
 
@@ -4715,6 +4768,9 @@ class ToolExecutionEngine:
         # 死循环检测
         self._iteration_strings: list[str] = []
         self._consecutive_dead_loops: int = 0
+        # 🔧 事务#3280：连续空参数重试轮数（pop+hint 路径熔断计数，
+        # 模型生成有效参数或合法空参数放行执行时重置为0）
+        self._empty_args_rounds: int = 0
         # 思考过载检测初始化
         self._thinking_overload_bytes: int = 0
         self._force_thinking_disabled: bool = False
@@ -6554,10 +6610,14 @@ class ToolExecutionEngine:
             # 去除被hooks阻止的工具
             tool_calls = keep_list
 
-            # === 工具调用参数为空检测：所有 tool_call 的 arguments 都为空时，视为无效响应，重试 ===
+            # === 工具调用参数为空检测（🔧 事务#3280 重构） ===
             # 当模型因上下文过长/截断等原因未能正确生成工具参数时，arguments 为 {} 或 None，
             # 此时执行工具必然失败（缺少必填参数），浪费一轮迭代。
-            # 正确做法：移除已添加的无效 assistant 消息，注入提示让 LLM 重新生成有效参数后重试。
+            # 🔧 事务#3280 合法性收紧：仅当"参数为空 **且至少一个被调工具存在必填参数**"
+            # 才视为无效响应。required=[] 的工具（如 window：query 可选、不传=列出全部
+            # 窗口）空参数是**合法**调用，必须放行正常执行——#3279 实测把合法空参数
+            # 调用一律驳回（pop抹除assistant+与schema矛盾的泛泛提示），模型无从自纠、
+            # 按原意图再调 window{}，且该重试路径绕过所有死循环检测，无限烧钱。
             if tool_calls:
                 _all_empty_args = True
                 for tc in tool_calls:
@@ -6573,21 +6633,64 @@ class ToolExecutionEngine:
                     if isinstance(_args, dict) and len(_args) > 0:
                         _all_empty_args = False
                         break
+                # 🔧 事务#3280：空参数合法性判定——收集空参数调用中存在必填
+                # 参数的工具（语义锁死在 _empty_args_required_map，单测覆盖）
+                _empty_required: dict[str, list[str]] = {}
                 if _all_empty_args:
+                    _empty_required = self._empty_args_required_map(tool_calls)
+                    if not _empty_required:
+                        # 所有被调工具均无必填参数：空参数是合法调用
+                        # （如 window{} 列出全部窗口），放行正常执行
+                        _all_empty_args = False
+                if not _all_empty_args:
+                    # 模型生成了有效参数（或合法空参数）：重置连续空参数重试计数
+                    self._empty_args_rounds = 0
+                elif self._empty_args_rounds >= _EMPTY_ARGS_RETRY_MAX:
+                    # 🔧 事务#3280熔断：连续 pop+hint 重试达上限后参数仍为空。
+                    # pop+hint 重试路径在工具执行前 continue，完全绕过
+                    # _check_cross_iteration_loop（工具执行后才调用），流内容检测
+                    # 也不命中（thinking是正常思考），max_iterations默认65536兜不住
+                    # （#3279 实测5~6秒/轮无限烧钱）。放弃"抹除+泛泛提示"，放行
+                    # 执行：保留 assistant 消息（模型能看到自己的调用），由工具
+                    # 自身的参数校验报错作为**确切报错**返回大模型（错误反馈闭环，
+                    # #2119 哲学），走正常迭代让跨迭代死循环检测自然接管。
+                    logger.warning(
+                        f"⚡ [ToolEngine] 事务#{task_id} 连续{self._empty_args_rounds}轮"
+                        f"工具调用参数为空，熔断重试：放行执行，由工具参数校验报错反馈大模型"
+                    )
+                    get_output_manager().write_output(
+                        task_id=task_id,
+                        content=(
+                            f"{ANSI_COLORS.get('bright_yellow')}⚠️ 工具调用参数连续"
+                            f"{self._empty_args_rounds}轮为空，熔断重试：保留调用，"
+                            f"由工具校验报错反馈{ANSI_COLORS.get('reset')}\n"
+                        ),
+                        source="system",
+                    )
+                else:
+                    self._empty_args_rounds += 1
                     # 移除刚添加的无效 assistant 消息（含空参数 tool_calls）
                     _msgs = getattr(history, "_messages", [])
                     if _msgs and _msgs[-1].get("role") == "assistant":
                         _msgs.pop()
-                    # 注入提示让 LLM 重新生成有效参数
+                    # 🔧 事务#3280：注入**确切报错**（工具名+必填字段清单），替代与
+                    # 工具 schema 矛盾的泛泛提示（原"确保包含所有必填字段的有效值"
+                    # ——模型查 schema 发现无必填字段时无从自纠，只会按原意图重复
+                    # 调用，#3279 死循环根因之一）
+                    _empty_tools_desc = "；".join(
+                        f"{_n}（必填字段：{'、'.join(_f)}）"
+                        for _n, _f in _empty_required.items()
+                    )
                     _empty_args_hint = (
-                        "⚠️ 你上次的工具调用参数为空，请重新生成完整的工具调用参数。"
-                        "确保每个工具调用的 arguments 包含所有必填字段的有效值。"
+                        f"⚠️ 你上次的工具调用参数为空，无法执行：{_empty_tools_desc}。"
+                        f"请重新生成包含上述必填字段有效值的完整工具调用。"
                     )
                     history.add_user(_empty_args_hint)
                     self._save_history(history)
                     logger.warning(
                         f"⚡ [ToolEngine] 事务#{task_id} 检测到所有工具调用参数为空"
-                        f"({len(tool_calls)}个tool_call)，跳过执行并重试。"
+                        f"({len(tool_calls)}个tool_call，必填工具：{list(_empty_required)}，"
+                        f"第{self._empty_args_rounds}/{_EMPTY_ARGS_RETRY_MAX}轮重试)，跳过执行并重试。"
                     )
                     get_output_manager().write_output(
                         task_id=task_id,
