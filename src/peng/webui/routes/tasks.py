@@ -188,6 +188,9 @@ async def get_task_detail_html(task_id: int) -> dict[str, Any]:
     事件循环**上 await load_task_agents_md 预取（实测 0.00s），经 override 注入渲染。
     """
     try:
+        import time as _time
+
+        _t0 = _time.monotonic()
         from peng.cli._task_impl import render_task_detail_html
 
         # 🔧 远程 nest：在主事件循环上预取工作目录 AGENTS.md（避免跨事件循环卡死）；
@@ -210,8 +213,10 @@ async def get_task_detail_html(task_id: int) -> dict[str, Any]:
                 )
             except Exception:
                 agents_md_override = None
+            logger.info(f"[detail-html {task_id}] 预取耗时 {_time.monotonic() - _t0:.2f}s")
 
         html = await asyncio.to_thread(render_task_detail_html, task_id, agents_md_override)
+        logger.info(f"[detail-html {task_id}] 渲染耗时 {_time.monotonic() - _t0:.2f}s")
         if html is None:
             raise HTTPException(status_code=404, detail="事务不存在")
         return {"success": True, "output": html}
