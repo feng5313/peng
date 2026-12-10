@@ -5086,18 +5086,16 @@ class ToolExecutionEngine:
                         _failed_arg: bool | None = True
                     else:
                         _failed_arg = (
-                            # 429限流/400内容审核/网络瞬时错误/服务不可用重试(#2474)/
-                            # 400上下文超标(#3202)：禁止标记provider失败，不切换不冷却。
-                            # 上下文超标是**请求侧**问题（prompt过大），provider本身在线，
-                            # 记失败冷却会让其他事务误判provider不可用而白等（事务#3202：
-                            # qwen4-35b明明在线却报"锁定provider不可用"）
+                            # 429限流/400内容审核/网络瞬时错误/服务不可用重试(#2474)：
+                            # 禁止标记provider失败，不切换不冷却。
+                            # 🔧 事务#3202：400上下文超标→failed=True触发get_provider
+                            # 切换到上下文能力足够的provider（风主指示：切换而非压缩）
                             False
                             if (
                                 is_rate_limited
                                 or is_content_filtered
                                 or is_transient_error
                                 or is_service_unavailable
-                                or is_context_overflow
                             )
                             else None
                         )
@@ -6079,88 +6077,25 @@ class ToolExecutionEngine:
                         await asyncio.sleep(5)
                         continue  # 回到外层 while True 循环，重试同一provider（未被标记失败）
                 if is_context_overflow:
-                    # 🔧 事务#2002：400上下文长度超标：上下文是provider无关的，
-                    # 换provider必然同样失败。正确做法：compact压缩上下文后重试。
-                    # 连续3轮compact后仍超标说明上下文无法压缩到provider能力内，
-                    # 拒绝处理（重启事务），绝不破坏上下文。
-                    self._context_overflow_rounds += 1
-                    # 用当前provider的compact_threshold作为compact目标
-                    _co_threshold = self.llm.compact_threshold
-                    # 每轮逐步收紧compact目标（0.6→0.48→0.36），加速压缩
-                    _co_ratio = max(0.36, 0.6 - (self._context_overflow_rounds - 1) * 0.12)
-                    _co_orig, _co_after = history.compact(_co_threshold * _co_ratio, 0.6)
-                    if _co_orig > _co_after:
-                        # compact改变了history，重置增量检测基线，避免误报
-                        history_list.clear()
-                        self._save_history(history)
-                    # 🔧 事务#2084 Fix2：矛盾判定（第二道防线，覆盖Fix1未解析出
-                    # context数值的错误格式）。compact毫无效果（orig==after）且
-                    # 当前上下文+输出预留仍在已知provider能力（compact_threshold）
-                    # 之内，服务端却报"超标"——数学上自相矛盾，说明服务端状态异常
-                    # （引擎未就绪/配置与实际不符），compact/restart都解决不了。
-                    # 走公共provider失败等待路径（事务保活、历史保留），服务恢复
-                    # 后自动继续。绝不restart（事务#2080曾因此陷入93次restart死循环）。
-                    # 注：max_tokens取全局配置（≥provider级值），使矛盾判定更保守。
-                    if (
-                        _co_orig == _co_after
-                        and _co_after + int(getattr(self.llm.config, "max_tokens", 0) or 0)
-                        < _co_threshold
-                    ):
-                        self._context_overflow_rounds = 0  # 非真实超标，重置轮次
-                        _co_msg = (
-                            f"⚠️  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
-                            f"{ANSI_COLORS.get('bright_yellow')}"
-                            f"事务#{task_id}报上下文超标，但compact后上下文({_co_after})远小于"
-                            f"provider能力({_co_threshold})——服务端声称的容量与已知配置矛盾，"
-                            f"判定为服务端引擎未就绪/状态异常。不重启不清历史，等待服务恢复后重试..."
-                            f"{ANSI_COLORS.get('reset')}\n"
-                        )
-                        logger.warning(f"⚠️ [ToolEngine] 事务#{task_id} {_co_msg}")
-                        get_output_manager().write_output(
-                            task_id=task_id,
-                            content=_co_msg,
-                            source="system",
-                        )
-                        # 落入下方公共provider失败等待路径（不continue不break）
-                    else:
-                        if self._context_overflow_rounds >= 3:
-                            # 连续3轮compact后仍超标：拒绝处理，重启事务
-                            # （🔧 事务#2084 Fix3：经熔断器防死循环——15分钟内
-                            # 第3次restart改为pause等待人工/服务恢复）
-                            _co_msg = (
-                                f"⛔  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
-                                f"{ANSI_COLORS.get('bright_red')}"
-                                f"事务#{task_id}上下文长度超标，连续{self._context_overflow_rounds}轮"
-                                f"compact后仍无法压缩到provider能力内"
-                                f"（compact: {_co_orig} → {_co_after}, 阈值{_co_threshold}）。"
-                                f"拒绝处理，重启事务。"
-                                f"{ANSI_COLORS.get('reset')}\n"
-                            )
-                            logger.error(f"⛔ [ToolEngine] {_co_msg}")
-                            get_output_manager().write_output(
-                                task_id=task_id,
-                                content=_co_msg,
-                                source="system",
-                            )
-                            self._engine_restart_with_breaker(
-                                task_id, detail=f"上下文超标compact无效({_co_orig}→{_co_after})"
-                            )
-                            should_complete = True
-                            break
-                        _co_msg = (
-                            f"⚠️  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
-                            f"{ANSI_COLORS.get('bright_yellow')}"
-                            f"事务#{task_id}上下文长度超标，compact: {_co_orig} → {_co_after}"
-                            f"（第{self._context_overflow_rounds}/3轮），继续重试..."
-                            f"{ANSI_COLORS.get('reset')}\n"
-                        )
-                        logger.warning(f"⚠️ [ToolEngine] {_co_msg}")
-                        get_output_manager().write_output(
-                            task_id=task_id,
-                            content=_co_msg,
-                            source="system",
-                        )
-                        continue  # 回到外层 while True 循环，重试（已执行compact）
+                    # 🔧 事务#3202（风主指示）：上下文超标→切换provider，绝不压缩！
+                    # failed=True已在重试时触发get_provider切换到上下文能力足够的
+                    # provider；若所有provider都装不下，落入公共等待路径（冷却到期
+                    # 后重试），不compact不restart。
+                    _co_msg = (
+                        f"⚠️  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
+                        f"{ANSI_COLORS.get('bright_yellow')}"
+                        f"事务#{task_id}上下文超标：切换上下文能力更大的provider"
+                        f"（无合适者则等待恢复后重试，不压缩上下文）。"
+                        f"{ANSI_COLORS.get('reset')}\n"
+                    )
+                    logger.warning(f"⚠️ [ToolEngine] 事务#{task_id} {_co_msg}")
+                    get_output_manager().write_output(
+                        task_id=task_id, content=_co_msg, source="system",
+                    )
+                    # 置位切换标志：外层retry已重置为0，需显式failed=True触发
+                    # get_provider切换到上下文能力足够的provider（事务#3202）
+                    self._provider_switch_pending = True
+                    continue  # 回到外层 while True 循环重试（get_provider已切换/等待）
                 if is_content_filtered:
                     # 400内容类错误（内容审核拦截/内容解析失败）：上下文中存在
                     # 触发错误的内容，重试相同内容必然再次失败。采用逐级升级
