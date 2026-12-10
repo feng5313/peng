@@ -5086,14 +5086,18 @@ class ToolExecutionEngine:
                         _failed_arg: bool | None = True
                     else:
                         _failed_arg = (
-                            # 429限流/400内容审核/网络瞬时错误/服务不可用重试(#2474)：
-                            # 禁止标记provider失败，不切换不冷却
+                            # 429限流/400内容审核/网络瞬时错误/服务不可用重试(#2474)/
+                            # 400上下文超标(#3202)：禁止标记provider失败，不切换不冷却。
+                            # 上下文超标是**请求侧**问题（prompt过大），provider本身在线，
+                            # 记失败冷却会让其他事务误判provider不可用而白等（事务#3202：
+                            # qwen4-35b明明在线却报"锁定provider不可用"）
                             False
                             if (
                                 is_rate_limited
                                 or is_content_filtered
                                 or is_transient_error
                                 or is_service_unavailable
+                                or is_context_overflow
                             )
                             else None
                         )
