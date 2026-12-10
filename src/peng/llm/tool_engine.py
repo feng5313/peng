@@ -660,6 +660,10 @@ class MessageHistory:
     # compact工具精简后replace为空时的回退占位文案（事务#2114，单一事实源）
     _COMPACTED_PLACEHOLDER = "内容已由compact工具精简。"
 
+    # 事务#3276：预期节省字符数超过该阈值时，精简窗口放宽到最多8次迭代
+    _COMPACT_BIG_SAVINGS_CHARS = 60_000
+    _COMPACT_BIG_SAVINGS_MAX_ITERATIONS = 8
+
     @staticmethod
     def _content_text(content) -> str:
         """提取消息content的纯文本（多模态列表取text part拼接）"""
@@ -685,7 +689,7 @@ class MessageHistory:
             n = 3
         return max(1, n)
 
-    def get_compact_window(self) -> tuple[int, int] | None:
+    def get_compact_window(self, n: int | None = None) -> tuple[int, int] | None:
         """获取compact可精简窗口的消息索引范围 [start, end)（事务#2114；事务#2521放宽为最近N批迭代）
 
         end = 最后一次mark（当前迭代的消息——含正在执行的工具批次——全部在其后，
@@ -707,7 +711,8 @@ class MessageHistory:
         end = min(self._iteration_marks[-1], len(self._messages))
         if end <= 0:
             return None
-        n = self._compact_window_iterations()
+        if n is None:
+            n = self._compact_window_iterations()
         # 定位最近第N条 tool 消息（=第N批工具结果中最早一行的下标；不足N条时
         # 循环自然结束，last_tool 停在历史中最早一条 tool 消息上）
         last_tool = -1
@@ -738,7 +743,7 @@ class MessageHistory:
         """按id精简最近N批迭代内的工具返回结果（事务#2114；事务#2521窗口放宽为N批）
 
         只允许精简最近N批工具结果所在迭代（N=llm.compact_window_iterations，
-        默认3，见get_compact_window）：
+        默认3，见get_compact_window；事务#3276：预期节省>60K字符时放宽到最多8批）：
         命中的 tool 消息 content 整体替换为精简文字（同时清除多模态附件part，
         节省视觉token），不改动 assistant 消息中的 tool_calls 与参数。
         更早批次的结果禁止精简（不得跨迭代compact，保护上下文前缀缓存）。
@@ -758,10 +763,6 @@ class MessageHistory:
         if not replace.strip():
             replace = self._COMPACTED_PLACEHOLDER
         marker = f"id {compact_id}"
-        window = self.get_compact_window()
-        if window is None:
-            return False, "错误：当前不存在可精简的上一轮迭代内容。"
-        start, end = window
 
         # 🔧 事务#2521防假目标：只匹配非compact工具的结果消息。compact自身的结果
         # （尤其是"未找到 id XXXX"错误消息文本）天然含有marker子串，若不排除会
@@ -770,40 +771,50 @@ class MessageHistory:
         def _is_compactable_target(msg: dict) -> bool:
             return msg.get("role") == "tool" and msg.get("name") != "compact"
 
-        for i in range(start, end):
-            msg = self._messages[i]
-            if not _is_compactable_target(msg):
-                continue
-            if marker in self._content_text(msg.get("content")):
-                original_len = len(self._content_text(msg.get("content")))
-                msg["content"] = replace
-                logger.info(
-                    f"[MessageHistory] compact工具已精简迭代窗口内工具结果 "
-                    f"id={compact_id} (消息#{i}, 原{original_len}字符)"
-                )
-                return (
-                    True,
-                    f"已精简：id {compact_id} 对应的工具返回结果，"
-                    f"从{original_len}字符精简到{len(replace)}字符。",
-                )
-        # 窗口内未命中：区分"id不存在"与"存在但不在精简窗口内"两种情况，给出精确报错
+        # 🔧 事务#3276：先全历史定位目标结果，按预期节省字符数决定窗口宽度：
+        # 预期节省 > 60K 字符时窗口放宽到最多8次迭代（默认N=3）
+        target_idx = -1
+        target_len = 0
         for i, msg in enumerate(self._messages):
             if _is_compactable_target(msg) and marker in self._content_text(msg.get("content")):
-                # 🔧 事务#2521：错误消息中id写作"id#XXXX"（不带空格），避免构成
-                # marker"id XXXX"子串——错误消息入历史后污染下一轮的同id精简匹配
-                # 🔧 事务#3214：记录目标结果字符数与实际迭代偏移量（供统计展示）
+                target_idx = i
                 target_len = len(self._content_text(msg.get("content")))
-                offset = sum(1 for m in self._iteration_marks if m > i)
-                return (
-                    False,
-                    f"错误：id#{compact_id} 对应的工具结果（{target_len}字符，偏移{offset}次迭代）"
-                    f"不在最近{self._compact_window_iterations()}次迭代精简窗口内（消息#{i}），"
-                    f"禁止跨迭代清理。只能精简最近{self._compact_window_iterations()}次迭代中带compact提示的工具结果。",
-                )
+                break
+        if target_idx < 0:
+            return (
+                False,
+                # 🔧 事务#2521：id#XXXX格式不构成marker
+                f"错误：未找到 id#{compact_id} 对应的工具结果。请核对工具结果末尾提示中的4位数字ID。",
+            )
+
+        n_eff = self._compact_window_iterations()
+        if target_len - len(replace) > self._COMPACT_BIG_SAVINGS_CHARS:
+            n_eff = max(n_eff, self._COMPACT_BIG_SAVINGS_MAX_ITERATIONS)
+        window = self.get_compact_window(n_eff)
+        if window is None:
+            return False, "错误：当前不存在可精简的上一轮迭代内容。"
+        start, end = window
+
+        if start <= target_idx < end:
+            msg = self._messages[target_idx]
+            msg["content"] = replace
+            logger.info(
+                f"[MessageHistory] compact工具已精简迭代窗口内工具结果 "
+                f"id={compact_id} (消息#{target_idx}, 原{target_len}字符)"
+            )
+            return (
+                True,
+                f"已精简：id {compact_id} 对应的工具返回结果，"
+                f"从{target_len}字符精简到{len(replace)}字符。",
+            )
+        # 窗口内未命中：区分"id不存在"与"存在但不在精简窗口内"两种情况，给出精确报错
+        # 🔧 事务#3214：记录目标结果字符数与实际迭代偏移量（供统计展示）
+        offset = sum(1 for m in self._iteration_marks if m > target_idx)
         return (
             False,
-            # 🔧 事务#2521：同上，id#XXXX格式不构成marker
-            f"错误：未找到 id#{compact_id} 对应的工具结果。请核对工具结果末尾提示中的4位数字ID。",
+            f"错误：id#{compact_id} 对应的工具结果（{target_len}字符，偏移{offset}次迭代）"
+            f"不在最近{n_eff}次迭代精简窗口内（消息#{target_idx}），"
+            f"禁止跨迭代清理。只能精简最近{n_eff}次迭代中带compact提示的工具结果。",
         )
 
     def from_api_format(self, messages):
