@@ -198,9 +198,18 @@ async def get_task_detail_html(task_id: int) -> dict[str, Any]:
         if task_row is not None and (task_row.get("nest") or "local") != "local":
             from peng.llm.client import load_task_agents_md
 
-            agents_md_override = await load_task_agents_md(
-                {"nest": task_row.get("nest"), "workdir": task_row.get("workdir")}
-            )
+            # 🔧 事务#3217：远程 nest AGENTS.md 预取加 10s 超时保护——远程 nest 连接
+            #     偶发卡顿时 stat/read 各等满 30s×2 重试 ≈60s，详情弹窗长时间"正在加载"。
+            #     超时则放弃 AGENTS.md（详情其余部分照常渲染），弹窗秒级响应。
+            try:
+                agents_md_override = await asyncio.wait_for(
+                    load_task_agents_md(
+                        {"nest": task_row.get("nest"), "workdir": task_row.get("workdir")}
+                    ),
+                    timeout=10.0,
+                )
+            except Exception:
+                agents_md_override = None
 
         html = await asyncio.to_thread(render_task_detail_html, task_id, agents_md_override)
         if html is None:
