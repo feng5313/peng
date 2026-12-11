@@ -1518,6 +1518,21 @@ def render_task_detail_html(
 
     system_prompt_content = _get_system_prompt()
 
+    # 🔧 事务#3328：system_prompt_as_user=on 时系统提示词完全作为用户提示词第一项
+    # 注入上下文（_system_message为空，无system消息），不再以系统提示词形式存在。
+    # WebUI此处显示为空提示，避免误以为仍有独立系统提示词。
+    try:
+        from peng.config import load_config
+
+        _spau_mode = load_config().llm.get_system_prompt_as_user_mode()
+    except Exception:
+        _spau_mode = "off"
+    if _spau_mode == "on":
+        system_prompt_content = (
+            "（system_prompt_as_user=on：系统提示词已完全作为用户提示词第一项注入上下文，"
+            "不再以系统提示词形式单独存在）"
+        )
+
     # 构建提示词 HTML：任务提示词 + 可点击展开的系统提示词超链接
     prompt_html = ""
     if prompt:

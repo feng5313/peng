@@ -75,6 +75,7 @@
   "llm": {
     "current_provider": "z-glm5",
     "enable_fallback": true,
+    "system_prompt_as_user": true,
     "thinking_mode": "auto",
     "temperature": 0.6,
     "max_tokens": 60000,

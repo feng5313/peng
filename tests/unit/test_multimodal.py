@@ -219,8 +219,23 @@ def test_to_api_format_non_vision_strips():
     assert api[0]["content"] == "分析图"
 
 
-def test_to_context_roundtrip_preserves_multimodal():
-    """to_context持久化 + from_str恢复 往返保留多模态 content"""
+def test_to_context_roundtrip_preserves_multimodal(monkeypatch):
+    """to_context持久化 + from_str恢复 往返保留多模态 content
+
+    🔧 事务#3328：monkeypatch off 模式隔离 system_prompt_as_user 转换，
+    保持本测试关注点（多模态往返）与系统提示词模式正交。
+    """
+    from types import SimpleNamespace
+
+    import peng.llm.tool_engine as te
+
+    monkeypatch.setattr(
+        te,
+        "load_config",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(get_system_prompt_as_user_mode=lambda: "off")
+        ),
+    )
     h = MessageHistory()
     h.add_system("sys")
     h.add_user(

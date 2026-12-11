@@ -12,12 +12,30 @@ LLM调用触发HTTP 400内容审核拦截；旧逻辑只删user消息文本，�
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 # 项目根目录加入 sys.path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import pytest
+
+import peng.llm.tool_engine as _te
 from peng.llm.tool_engine import MessageHistory, ToolExecutionEngine
+
+
+@pytest.fixture(autouse=True)
+def _isolate_system_prompt_as_user(monkeypatch):
+    """🔧 事务#3328：content filter逐级清除逻辑与system_prompt_as_user正交，
+    隔离为off模式（add_system保持_system_message原行为），避免on模式
+    add_system产生首条user消息改变测试计数断言。"""
+    monkeypatch.setattr(
+        _te,
+        "load_config",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(get_system_prompt_as_user_mode=lambda: "off")
+        ),
+    )
 
 
 def make_engine(stage: int = 0) -> ToolExecutionEngine:

@@ -1628,8 +1628,36 @@ class LLMConfig(BaseModel):
     # 允许锁定provider强制使用未启用的provider（不改变启用状态）
     allow_locked_disabled: bool = True
 
+    # 🔧 事务#3328：系统提示词转用户提示词模式（发送LLM请求时对系统提示词的处理方式）。
+    # 部分模型/后端对 system 消息支持不佳，系统提示词作为用户提示词第一项效果更好：
+    # - "off"/"false"/"no": 不改动（系统提示词保持 system role 消息，原行为）
+    # - "on"/"true"/"yes": 系统提示词改为上下文用户提示词第一项
+    #   （不发送 system role，系统提示词内容作为第一条 user 消息）
+    # - "copy"/"duplicate": 系统提示词复制一份为用户提示词第一项
+    #   （system role 保留，同时复制一份内容作为第一条 user 消息）
+    # 默认 "true"（on）。兼容 JSON 布尔字面量 true/false。
+    system_prompt_as_user: str | bool = "true"
+
     # 发送给大模型的提示字符串（可通过配置文件实时修改）
     prompts: LLMPromptsConfig = Field(default_factory=LLMPromptsConfig)
+
+    def get_system_prompt_as_user_mode(self) -> str:
+        """归一化 system_prompt_as_user 配置为三值模式："off" / "on" / "copy"
+
+        - off/false/no（或布尔 False）→ "off"：不改动，系统提示词保持 system role
+        - on/true/yes（或布尔 True，默认）→ "on"：系统提示词改为第一条 user 消息
+        - copy/duplicate → "copy"：system role 保留 + 复制一份为第一条 user 消息
+        - 其他/未知值 → 按默认值 "true" 处理（"on"）
+        """
+        value = self.system_prompt_as_user
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        text = str(value).strip().lower()
+        if text in ("copy", "duplicate"):
+            return "copy"
+        if text in ("off", "false", "no"):
+            return "off"
+        return "on"
 
     def _sort_providers_by_priority(
         self, names: list[str], *, balanced: bool = True, task_id: int | None = None

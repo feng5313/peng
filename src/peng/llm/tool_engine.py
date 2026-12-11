@@ -517,7 +517,35 @@ class MessageHistory:
         return len(self._messages) + 1
 
     def add_system(self, content: str) -> None:
-        """添加系统消息"""
+        """添加系统消息
+
+        🔧 事务#3328：llm.system_prompt_as_user 模式决定系统提示词形态：
+        - "on"：系统提示词完全作为用户提示词第一项（_system_message保持为空，
+          内容直接累积到首条user消息；需求原文"用history.add_user改为上下文
+          用户提示词第一项"）。绕过add_user的merge机制独立累积，并设
+          _user_merge_floor=1保护首条不被后续任务上下文/用户消息合并。
+        - "copy"/"off"：累积到_system_message（copy模式由to_api_format输出层
+          复制一份为第一条user消息，from_api_format恢复时按全等去重）。
+        """
+        try:
+            mode = load_config().llm.get_system_prompt_as_user_mode()
+        except Exception:
+            mode = "off"
+        if mode == "on":
+            # 系统提示词完全作为用户提示词第一项（_system_message保持为空）
+            if (
+                self._messages
+                and self._messages[0].get("role") == "user"
+                and isinstance(self._messages[0].get("content"), str)
+                and not self._system_message
+            ):
+                # 累积到首条user消息（绕过merge机制，独立维护）
+                self._messages[0]["content"] += "\n" + content
+            else:
+                self._messages.append({"role": "user", "content": content})
+                # 保护首条：后续任务上下文/用户消息不得合并进系统提示词条目
+                self._user_merge_floor = 1
+            return
         if not self._system_message:
             self._system_message = {"role": "system", "content": content}
         else:
@@ -526,6 +554,17 @@ class MessageHistory:
     def get_system(self) -> str:
         if self._system_message and self._system_message["content"]:
             return self._system_message["content"]
+        # 🔧 事务#3328：on模式持久化转换后系统提示词以首条user消息形态存在，
+        # 恢复（from_api_format）后_system_message为空，provider路由/预热
+        # （get_system用途）仍需系统提示词内容，从首条user兜底读取
+        if self._messages:
+            first = self._messages[0]
+            if first.get("role") == "user" and isinstance(first.get("content"), str):
+                try:
+                    if load_config().llm.get_system_prompt_as_user_mode() != "off":
+                        return first["content"]
+                except Exception:
+                    pass
         return ""
 
     def mark_iteration_start(self) -> None:
@@ -840,6 +879,28 @@ class MessageHistory:
             if role == "system":
                 self.add_system(content)
             elif role == "user":
+                # 🔧 事务#3328：copy模式持久化格式为[system, user副本(全等), ...]，
+                # 恢复时跳过该副本（首条user且内容与_system_message完全相同），
+                # 后续to_api_format按当前配置重新复制，避免恢复后副本重复。
+                if (
+                    self._system_message
+                    and not self._messages
+                    and isinstance(content, str)
+                    and content == self._system_message.get("content")
+                ):
+                    continue
+                # 🔧 事务#3328：on模式持久化的首条user是系统提示词（_system_message
+                # 为空）：独立成消息并把_user_merge_floor提升到1，禁止后续恢复
+                # 及运行期的user消息合并进来（保持系统提示词独立成条，避免
+                # 与真实用户输入混合破坏"用户提示词第一项"语义）
+                if (
+                    not self._messages
+                    and not self._system_message
+                    and isinstance(content, str)
+                ):
+                    self._messages.append({"role": "user", "content": content})
+                    self._user_merge_floor = 1
+                    continue
                 # content 可能为多模态列表（list[dict]），add_user 直接透传（不合并）
                 self.add_user(content, merge=not isinstance(content, list))
             elif role == "assistant":
@@ -891,6 +952,7 @@ class MessageHistory:
         thinking_type: str | None = None,
         vision: bool = False,
         preserve_thinking: bool = False,
+        apply_system_prompt_as_user: bool = True,
     ) -> list[dict]:
         """转换为 API 格式
 
@@ -908,6 +970,14 @@ class MessageHistory:
                   reasoning_content。实机验证 swift/llama.cpp 后端会把 assistant
                   消息中的 reasoning_content 渲染回 prompt（模型可复用上轮思考），
                   代价是消耗额外输入 token，故默认 False 剥离以节省 token
+            apply_system_prompt_as_user: 是否应用 llm.system_prompt_as_user 转换
+                （事务#3328，默认 True=发送API请求与持久化to_context均应用）：
+                - "on": 系统提示词改为上下文用户提示词第一项（不发送 system role）
+                - "copy": system role 保留，同时复制一份为第一条 user 消息
+                - "off": 原行为（仅 system role）
+                持久化同样应用转换（task.context 首条即转换后形态）；copy 模式
+                的副本经 from_api_format 恢复时去重（首条 user 与 _system_message
+                全等时跳过），再序列化重新复制，不会重复。
 
         输出规则：
         1. 纯 thinking 消息（_thinking_only=True）：
@@ -922,7 +992,33 @@ class MessageHistory:
         """
         result = []
         if self._system_message:
-            result.append(self._system_message)
+            # 🔧 事务#3328：llm.system_prompt_as_user 模式转换（发送API请求与
+            # 持久化to_context均应用，上下文第一条即转换后形态，风主查看
+            # task.context时user第一项就是系统提示词）：
+            # - "on": 系统提示词改为上下文用户提示词第一项（不发送 system role，
+            #   等效于 history.add_user 注入到用户提示词最前面）
+            # - "copy": system role 保留，同时复制一份为第一条 user 消息
+            #   （恢复时 from_api_format 按全等去重，再序列化重新复制不重复）
+            # - "off": 原行为（仅 system role）
+            system_mode = "off"
+            if apply_system_prompt_as_user:
+                try:
+                    system_mode = load_config().llm.get_system_prompt_as_user_mode()
+                except Exception as e:
+                    logger.debug(
+                        f"[MessageHistory] 读取system_prompt_as_user配置失败(按off处理): {e}"
+                    )
+            if system_mode == "on":
+                result.append(
+                    {"role": "user", "content": self._system_message.get("content", "")}
+                )
+            elif system_mode == "copy":
+                result.append(self._system_message)
+                result.append(
+                    {"role": "user", "content": self._system_message.get("content", "")}
+                )
+            else:
+                result.append(self._system_message)
 
         # 是否在序列化中保留思考内容（事务#2111：qwen 系列 preserve_thinking 可选，
         # 默认 False；DeepSeek 风格 "thinking" 因 API 强制要求始终保留）
@@ -1128,7 +1224,13 @@ class MessageHistory:
         """
         return {
             "messages": self.to_api_format(
-                thinking_type=thinking_type, vision=vision, preserve_thinking=preserve_thinking
+                thinking_type=thinking_type,
+                vision=vision,
+                preserve_thinking=preserve_thinking,
+                # 🔧 事务#3328：持久化同样应用system_prompt_as_user转换（上下文
+                # 第一条就是转换后形态，风主查看task.context时user第一项即系统
+                # 提示词）。copy模式的副本经from_api_format恢复时去重（内容与
+                # _system_message全等时跳过），再序列化重新复制，不会重复。
             ),
             "_prompt_tokens": self._prompt_tokens,
             "_total_tokens_consumed": self._total_tokens_consumed,
@@ -5032,11 +5134,14 @@ class ToolExecutionEngine:
                 # 前缀比较必然失败，误报"上下文增量异常"并输出大段history diff。
                 # 格式变化是合法的provider适配行为，不是上下文破坏，不应告警。
                 # （事务#2111：preserve_thinking 热改配置同样改变序列化格式，纳入键）
+                # （事务#3328：system_prompt_as_user 模式改变首条消息role（system↔user），
+                # 同样改变序列化格式，纳入键）
                 _fmt_key = (
                     self.llm.provider,
                     self.llm.thinking_type,
                     _vision_provider,
                     _preserve_thinking,
+                    load_config().llm.get_system_prompt_as_user_mode(),
                 )
                 if self._api_format_key is not None and _fmt_key != self._api_format_key:
                     logger.info(

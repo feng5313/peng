@@ -879,8 +879,21 @@ class GLMClient:
 
     def get_system_prompt(self, messages: list[dict]) -> str:
         if messages:
-            if "role" in messages[0] and messages[0]["role"] == "system":
-                return messages[0]["content"]
+            first = messages[0]
+            if first.get("role") == "system":
+                return first.get("content", "")
+            # 🔧 事务#3328：llm.system_prompt_as_user 开启时系统提示词转为第一条
+            # user 消息，fetch_providers 路由（@provider标记匹配）仍需系统提示词内容。
+            # on模式第一条即系统提示词；copy模式第一条是system（上方已返回）。
+            # getattr防御：测试/旧配置对象可能无此方法（视为off不转换）
+            mode_fn = getattr(load_config().llm, "get_system_prompt_as_user_mode", None)
+            if (
+                first.get("role") == "user"
+                and isinstance(first.get("content"), str)
+                and mode_fn is not None
+                and mode_fn() != "off"
+            ):
+                return first.get("content", "")
         return ""
 
     def refresh_provider_vars(self, content: str | None = None) -> None:
