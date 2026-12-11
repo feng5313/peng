@@ -191,11 +191,14 @@ async def get_task_detail_html(task_id: int) -> dict[str, Any]:
         import time as _time
 
         _t0 = _time.monotonic()
-        from peng.cli._task_impl import render_task_detail_html
+        from peng.cli._task_impl import _AGENTS_MD_NOT_PROVIDED, render_task_detail_html
 
         # 🔧 远程 nest：在主事件循环上预取工作目录 AGENTS.md（避免跨事件循环卡死）；
-        #     本地 nest 传 None，由渲染函数内纯同步本地直读（无跨循环，行为不变）。
-        agents_md_override: str | None = None
+        #     本地 nest 传哨兵（未预取），由渲染函数内纯同步本地直读（无跨循环，行为不变）。
+        # 🔧 事务#3333：预取结果无论 None（无 AGENTS.md / 预取失败）还是 str 都**必须**
+        #     注入渲染函数（旧代码 None 会误判"未预取"→渲染线程 asyncio.run 重读→
+        #     跨事件循环卡满超时 40~60s，详情弹窗长时间"正在加载"）。
+        agents_md_override: str | None | object = _AGENTS_MD_NOT_PROVIDED
         task_manager = TaskManager()
         task_row = task_manager.get_task(task_id)
         if task_row is not None and (task_row.get("nest") or "local") != "local":

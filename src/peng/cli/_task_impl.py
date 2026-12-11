@@ -51,7 +51,7 @@ import sys
 import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from peng.common.utils import get_text_from_args, fix_markdown_linebreaks
 from peng.common.colors import get_task_colors
@@ -1160,7 +1160,15 @@ def _classify_compact_failure(content: str) -> dict:
     return {"reason": "其他失败", "offset": 0, "chars": 0}
 
 
-def render_task_detail_html(task_id: int, task_agents_md_override: str | None = None) -> str | None:
+# 🔧 事务#3333：AGENTS.md override 三态哨兵——区分"调用方未预取"（CLI 子进程模式，
+# 渲染函数内自行读取）与"已预取但结果为 None"（WebUI 主循环，无 AGENTS.md，不再读取）。
+# 避免远程 nest 无 AGENTS.md 时误走 asyncio.run 重读 → 跨事件循环卡满超时 40~60s。
+_AGENTS_MD_NOT_PROVIDED: Final[object] = object()
+
+
+def render_task_detail_html(
+    task_id: int, task_agents_md_override: str | None | object = _AGENTS_MD_NOT_PROVIDED
+) -> str | None:
     """渲染事务详情 HTML 字符串（进程内纯渲染，供 WebUI API 直接调用）
 
     🔧 事务#2246：WebUI 事务详情弹窗原先通过 /api/command 启动 bin/task 子进程
@@ -1176,10 +1184,19 @@ def render_task_detail_html(task_id: int, task_agents_md_override: str | None = 
     经 task_agents_md_override 注入本函数；本地 nest 仍走纯同步本地直读（无跨循环）。
     CLI 子进程模式（单循环、无 override）保留原 asyncio.run 行为不变。
 
+    🔧 事务#3333：override 参数由二态改三态。load_task_agents_md 返回 None 是
+    合法值（workdir 无 AGENTS.md），但旧签名用 None 当"未预取"默认值，导致
+    WebUI 预取快速返回 None（远程 nest 无 AGENTS.md，0.07s）时被误判为
+    "未预取"→ 本函数在 to_thread 工作线程 asyncio.run 重读 → 跨事件循环卡满
+    超时（实测 40~60s），详情弹窗长时间"正在加载"。引入哨兵
+    _AGENTS_MD_NOT_PROVIDED 区分：哨兵=调用方未预取（CLI 子进程模式，
+    本函数自行读取）；None/str=调用方已预取（WebUI 主循环），直接使用不再读取。
+
     Args:
         task_id: 事务ID
         task_agents_md_override: 调用方预先读取的事务工作目录 AGENTS.md 内容
-            （WebUI 主循环异步预取后注入）；None 则函数内自行读取（CLI 路径）。
+            （WebUI 主循环异步预取后注入，None 表示已预取且无 AGENTS.md）；
+            缺省哨兵 _AGENTS_MD_NOT_PROVIDED 表示未预取（CLI 路径，函数内自行读取）。
 
     Returns:
         HTML 字符串；事务不存在时返回 None（由调用方决定错误提示方式）。
@@ -1473,9 +1490,11 @@ def render_task_detail_html(task_id: int, task_agents_md_override: str | None = 
             _task_for_md = {"nest": task.get("nest"), "workdir": task.get("workdir")}
             if _task_for_md.get("workdir"):
                 task_agents_md = None
-                if task_agents_md_override is not None:
-                    # 🔧 事务#2246：调用方（WebUI 主循环）预取后注入，避免在本同步
-                    # 函数的 asyncio 临时循环里跨事件循环 await 远程 nest future 而卡死
+                if task_agents_md_override is not _AGENTS_MD_NOT_PROVIDED:
+                    # 🔧 事务#2246/#3333：调用方（WebUI 主循环）已预取，无论 None（无
+                    # AGENTS.md）还是 str 都直接使用——None 也会落到下方
+                    # `if task_agents_md` 判断自然跳过，不再重读，杜绝在 to_thread
+                    # 工作线程 asyncio.run 里跨事件循环卡死。
                     task_agents_md = task_agents_md_override
                 elif (_task_for_md.get("nest") or "local") == "local":
                     # local nest：纯同步本地直读
