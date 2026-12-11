@@ -5468,6 +5468,19 @@ class ToolExecutionEngine:
                     )
                     deadline = time.monotonic() + min(_wait_seconds, QUOTA_WAIT_CHUNK_SECONDS)
                     _hb_last = time.monotonic()
+                    # 🔧 消息#16269：额度耗尽等待期间"及时切换"探测——用户激活有额度的
+                    # provider（配置变更）或其他进程提前解除阻塞时，立刻跳出死等重选，
+                    # 不死等chunk截止（最长QUOTA_WAIT_CHUNK_SECONDS=1小时）。初始化为当前
+                    # 时刻使首次探测在2秒后（避免重入等待循环时monotonic-0立即命中空转）。
+                    _usable_check_last = time.monotonic()
+                    # 探测需带本事务forbidden，避免"可用者恰被禁止"误判跳出后被get_provider驳回
+                    try:
+                        _fetch = self.llm.config.fetch_providers(
+                            (self._task or {}).get("content") or ""
+                        )
+                        _probe_forbidden = _fetch[2] if _fetch else None
+                    except Exception:
+                        _probe_forbidden = None
                     while time.monotonic() < deadline:
                         self.exit_on_unexpected_status()
                         # 心跳保活：每30秒刷新一次（长等待不被误判为卡死）
@@ -5488,6 +5501,19 @@ class ToolExecutionEngine:
                             self._last_urgent_check_ts = 0.0
                             self._last_urgent_interrupt_reason = None
                             break
+                        # 🔧 消息#16269：及时切换探测（2秒节流，轻量不发请求）——一旦有可用
+                        # provider立刻跳出等待，回到外层重新选择（get_provider用最新配置选中它）
+                        if time.monotonic() - _usable_check_last >= 2.0:
+                            _usable_check_last = time.monotonic()
+                            try:
+                                if self.llm.config.has_usable_provider(forbidden=_probe_forbidden):
+                                    logger.info(
+                                        f"⚡ [ToolEngine] 事务#{task_id}额度等待期间检测到可用provider"
+                                        f"（新激活/额度恢复），立刻跳出等待重新选择（消息#16269）"
+                                    )
+                                    break
+                            except Exception as _probe_err:
+                                logger.debug(f"[ToolEngine] 可用provider探测失败(忽略): {_probe_err}")
                         remaining = deadline - time.monotonic()
                         if remaining > 0:
                             await asyncio.sleep(min(1, remaining))

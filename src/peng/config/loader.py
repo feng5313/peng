@@ -2217,6 +2217,34 @@ class LLMConfig(BaseModel):
                 snapshot[name] = detail
         return snapshot
 
+    def has_usable_provider(self, forbidden: list[str] | None = None) -> bool:
+        """是否存在启用且未硬阻塞的provider（额度耗尽等待及时切换探测，消息#16269）
+
+        轻量探测：不发起请求、不改变current_provider/LRU账本，仅判断"现在是否有
+        provider可用"。额度耗尽等待循环周期性调用本方法——一旦用户激活了有额度的
+        provider（配置变更经mtime感知）或其他进程提前解除阻塞（failed_providers
+        跨进程刷新），立即返回True，让等待方跳出死等、重新选择provider。
+
+        判据与 AllProvidersBlockedError 触发条件完全一致：本方法返回True时
+        get_provider 不会再抛"全部硬阻塞"而能选出可用provider；返回False则仍需等待。
+
+        Args:
+            forbidden: 本事务禁止使用的provider列表（可选）。传入时它们不计为可用，
+                避免"可用者恰被禁止"导致等待方误判跳出后又被get_provider驳回空转。
+
+        Returns:
+            True = 存在启用、非vision-only、非forbidden且未硬阻塞的provider
+        """
+        forbidden_set = set(forbidden) if forbidden else set()
+        now = time.time()
+        for name, cfg in self.providers.items():
+            if not cfg.enable or cfg.is_vision_only() or name in forbidden_set:
+                continue
+            # blocked_remaining 内部先刷新跨进程额度状态（_maybe_reload_failed_providers）
+            if self.blocked_remaining(name, now) <= 0:
+                return True
+        return False
+
     def _wait_provider_usable(self, provider: str, task_id: int | None = None) -> float:
         """等待 provider 可用（启发式冷却与确定性硬阻塞均计入），期间刷新心跳
 
