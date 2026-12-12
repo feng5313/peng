@@ -174,7 +174,7 @@
         "enable": false,
         "thinking_dead_loop_threshold": 5,
         "vision": "yes",
-        "icon": "🐹",
+        "icon": "🐰",
         "price_input_hit": 0.23,
         "price_input_miss": 0.8,
         "price_output": 2.8,
