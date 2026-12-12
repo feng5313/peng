@@ -129,11 +129,14 @@ async function validateAndSetWorkdir(path, confirmed = false) {
 // ==================== 历史工作目录下拉框（事务#3360） ====================
 // 带输入的标准下拉框（combobox）：输入框与内嵌箭头一体化，
 // 最多10条历史按最近使用（MRU）排序，数据由后端 /api/set-workdir 持久化维护。
-// 交互：focus展开、输入实时过滤、箭头切换、选择项生效、外部点击/Esc关闭。
+// 交互：focus/箭头展开显示全部、输入实时过滤、选择项生效、外部点击/Esc关闭。
+
+// 🔧 当前过滤关键字（模块级）：打开时清空显示全部，输入时更新，响应刷新保持视图
+let _workdirHistoryFilter = '';
 
 /**
  * 更新历史工作目录状态并重渲染下拉列表
- * 列表展开期间按当前输入值保持过滤视图（输入中间态响应刷新不破坏过滤）
+ * 响应刷新保持当前过滤视图（_workdirHistoryFilter），不因输入框已有值而突变
  * @param {string[]} history - 历史路径数组（MRU排序，最多10条）
  */
 function setWorkdirHistory(history) {
@@ -142,18 +145,15 @@ function setWorkdirHistory(history) {
   state.workdirHistory = Array.isArray(history)
     ? history.filter((h) => typeof h === 'string' && h.trim() !== '')
     : [];
-  const list = document.getElementById('workdir-history-list');
-  const workdirInput = document.getElementById('workdir-input');
-  const filter = (list && list.classList.contains('open') && workdirInput) ? workdirInput.value : '';
-  _renderWorkdirHistory(filter);
+  _renderWorkdirHistory(_workdirHistoryFilter);
 }
 
 /**
- * 渲染历史工作目录下拉列表（支持输入过滤：不区分大小写的子串匹配）
- * 每次打开/输入时重新调用，保证过滤结果与当前目录高亮实时更新。
+ * 渲染历史工作目录下拉列表（支持输入过滤：不区分大小写、斜杠方向互通的子串匹配）
  * @param {string} filter - 过滤关键字（空串显示全部）
  */
 function _renderWorkdirHistory(filter) {
+  _workdirHistoryFilter = filter || '';
   const list = document.getElementById('workdir-history-list');
   if (!list) return;
   list.innerHTML = '';
@@ -166,7 +166,10 @@ function _renderWorkdirHistory(filter) {
     return;
   }
   const kw = (filter || '').trim().toLowerCase();
-  const matched = kw ? all.filter((p) => p.toLowerCase().includes(kw)) : all;
+  // 🔧 统一斜杠方向后子串匹配：Windows反斜杠显示值（D:\work\fcc）与历史正斜杠（D:/work/fcc）互通，
+  // 避免 epyc 等远程nest下输入框为当前目录时过滤失配导致"无匹配的历史目录"
+  const kwNorm = kw.replace(/\\/g, '/');
+  const matched = kw ? all.filter((p) => p.toLowerCase().replace(/\\/g, '/').includes(kwNorm)) : all;
   if (matched.length === 0) {
     const none = document.createElement('div');
     none.className = 'workdir-history-empty';
@@ -194,7 +197,7 @@ function _renderWorkdirHistory(filter) {
 }
 
 /**
- * 切换历史下拉列表显隐（open 时按当前输入值过滤）
+ * 切换历史下拉列表显隐
  * @param {boolean|undefined} open - true强制开/false强制关/undefined切换
  */
 function _toggleWorkdirHistoryList(open) {
@@ -203,8 +206,9 @@ function _toggleWorkdirHistoryList(open) {
   if (!list || !btn) return;
   const willOpen = typeof open === 'boolean' ? open : !list.classList.contains('open');
   if (willOpen) {
-    const workdirInput = document.getElementById('workdir-input');
-    _renderWorkdirHistory(workdirInput ? workdirInput.value : '');
+    // 🔧 打开时显示全部历史（清空过滤），不用输入框已有值过滤——
+    // 避免 epyc 等远程nest下输入框为当前目录时过滤失配导致"无匹配的历史目录"
+    _renderWorkdirHistory('');
     list.classList.add('open');
     btn.classList.add('active');
   } else {
