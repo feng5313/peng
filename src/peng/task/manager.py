@@ -571,12 +571,21 @@ class TaskManager(metaclass=MetaSingleton):
             # output 文件保留不删除，前端清除 xterm 缓存后从文件末尾继续读取新输出
             if not keep_context:
                 try:
-                    from peng.webui.websocket import broadcast_task_update, manager as ws_manager
+                    # 🔧 事务#3369：与 TaskDatabase._notify_task_update（Task#1438）保持一致，
+                    # 用 sys.modules 探测代替直接 import。直接 import peng.webui.websocket 会
+                    # 拉起 fastapi + lark_oapi 庞大依赖链（实测 5.97s），CLI/子进程侧毫无必要；
+                    # 且原写法 import 抛异常时只记 debug 日志，不会走 HTTP 兜底通知。
+                    import sys
 
-                    loop = ws_manager._loop
-                    if loop and ws_manager.active_connections:
+                    ws_module = sys.modules.get("peng.webui.websocket")
+                    ws_manager = getattr(ws_module, "manager", None) if ws_module else None
+                    loop = getattr(ws_manager, "_loop", None) if ws_manager else None
+                    broadcast_fn = (
+                        getattr(ws_module, "broadcast_task_update", None) if ws_module else None
+                    )
+                    if loop and ws_manager and ws_manager.active_connections and broadcast_fn:
                         asyncio.run_coroutine_threadsafe(
-                            broadcast_task_update(task_id, "restarted", {"task_id": task_id}),
+                            broadcast_fn(task_id, "restarted", {"task_id": task_id}),
                             loop,
                         )
                     else:

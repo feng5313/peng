@@ -7689,36 +7689,12 @@ class ToolExecutionEngine:
             执行结果（字符串或 DualOutput，保留 display 用于 diff 显示）
         """
         try:
-            # 阶段9：暂停检测（工具调用前）
-            if self._task_id is not None:
-                try:
-                    from peng.webui.websocket import get_pause_signal
-
-                    pause_signal = get_pause_signal(self._task_id)
-                    if pause_signal == "paused":
-                        logger.debug(f"[ToolEngine] 检测到暂停信号，事务 #{self._task_id} 即将暂停")
-
-                        # 保存关键上下文到事务数据
-                        pause_context = {
-                            "message_id": self._message_id,
-                            "task_id": self._task_id,
-                            "paused_at": datetime.now().isoformat(),
-                            "current_iteration": self._iteration,
-                        }
-
-                        # 添加到全局暂停列表
-                        from peng.webui.websocket import add_paused_task
-
-                        add_paused_task(self._task_id, pause_context)
-
-                        # 抛出暂停异常
-                        from peng.task.task_types import TaskExecutionError
-
-                        raise TaskExecutionError(f"事务 #{self._task_id} 已暂停")
-
-                except ImportError:
-                    pass  # webui模块不可用（命令行模式）
-
+            # 🔧 事务#3369：删除"阶段9暂停检测"死代码。
+            # get_pause_signal 读的是子进程自身的模块级 paused_tasks（永远为空，
+            # set_resume_signal 无调用点无法恢复），命中分支还反过来自己 add_paused_task
+            # 再抛异常，逻辑不可能生效；而 import peng.webui.websocket 会拉起 fastapi +
+            # lark_oapi 庞大依赖链（实测 5.97s），拖慢事务首次工具调用。事务暂停的真实
+            # 机制是 DB status + interrupt_monitor/心跳检测。
             # 提取工具名称和参数
             if hasattr(tool_call, "name"):
                 name = tool_call.name

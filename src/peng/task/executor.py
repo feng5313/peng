@@ -94,26 +94,13 @@ class Executor:
         - 支持多轮对话优化（等待回复状态）
         """
         try:
-            # 阶段9：检查是否暂停（事务开始时）
-            try:
-                from peng.webui.websocket import get_pause_signal
-
-                pause_signal = get_pause_signal(task_id)
-                if pause_signal == "paused":
-                    logger.info(f"[Executor] 检测到暂停信号，事务 #{task_id} 已暂停")
-
-                    # 更新事务状态为暂停
-                    if self.task_manager:
-                        self.task_manager.db.update_task(
-                            task_id,
-                            status="paused",
-                            error="事务已暂停",
-                        )
-
-                    return ExecutorResult(success=False, error="事务已暂停")
-
-            except ImportError:
-                pass  # webui模块不可用（命令行模式）
+            # 🔧 事务#3369：删除"阶段9暂停检查"死代码。
+            # 该块 import peng.webui.websocket 仅为读取模块级 paused_tasks，但事务运行在
+            # 独立子进程中，子进程的 paused_tasks 永远是空 dict（写入方 add_paused_task
+            # 也只在子进程自身，且 set_resume_signal 无任何调用点），信号永远为 None，
+            # 逻辑不可能生效；而该 import 会拉起 fastapi + lark_oapi 等庞大依赖链
+            # （实测 5.97s），是事务启动缓慢的主因。事务暂停的真实机制是
+            # DB status + interrupt_monitor/心跳检测，与此块无关。
             result = await self._execute_llm(message_id, task_id)
             return result
         except Exception as e:
