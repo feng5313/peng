@@ -308,6 +308,10 @@
                         <input type="hidden" id="nest-select" value="local">
                         <label for="workdir-input" class="workdir-label">工作目录:</label>
                         <input type="text" id="workdir-input" class="workdir-input" placeholder="/path/to/workdir">
+                        <button type="button" id="workdir-history-btn" class="workdir-history-btn" title="历史工作目录（按最近使用排序）">
+                            <span class="workdir-history-arrow">▾</span>
+                        </button>
+                        <div class="workdir-history-list" id="workdir-history-list"></div>
                         <button id="file-browser-btn" class="btn-icon-small" title="文件浏览器">
                             📁
                         </button>

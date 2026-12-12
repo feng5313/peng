@@ -113,6 +113,11 @@ async function loadWebUIConfig() {
     workdirInput.value = toNativeDisplayPath(state.workdir);
   }
 
+  // 🔧 事务#3360：初始化历史工作目录下拉框数据
+  if (Array.isArray(config.workdir_history)) {
+    setWorkdirHistory(config.workdir_history);
+  }
+
   // 加载主题配置
   if (config.themes) {
     // 保存主题配置到 state

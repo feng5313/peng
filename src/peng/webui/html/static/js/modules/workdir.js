@@ -44,9 +44,14 @@ async function validateAndSetWorkdir(path) {
     }
     // 🔧 保存到本地 config.webui.workdir（save_only 跳过路径验证，远程路径本地不存在）
     try {
-      await fetch(`/api/set-workdir?path=${encodeURIComponent(safePath)}&save_only=true`, {
+      const response = await fetch(`/api/set-workdir?path=${encodeURIComponent(safePath)}&save_only=true`, {
         method: 'POST',
       });
+      // 🔧 事务#3360：从响应刷新历史工作目录（后端已按MRU更新）
+      const result = await response.json();
+      if (result && Array.isArray(result.history)) {
+        setWorkdirHistory(result.history);
+      }
     } catch (e) {
       console.warn('保存本地workdir配置失败:', e);
     }
@@ -101,6 +106,10 @@ async function validateAndSetWorkdir(path) {
       }
       // 🔧 工作目录切换后重新加载项目结构
       loadProjectStructure();
+      // 🔧 事务#3360：从响应刷新历史工作目录（后端已按MRU更新）
+      if (Array.isArray(result.history)) {
+        setWorkdirHistory(result.history);
+      }
     } else {
       // 🔧 路径无效（不存在或不是目录），只标红显示，不自动回退
       workdirInput.classList.add('invalid');
@@ -112,4 +121,116 @@ async function validateAndSetWorkdir(path) {
     workdirInput.classList.add('invalid');
   }
 }
+
+// ==================== 历史工作目录下拉框（事务#3360） ====================
+// 最多10条，按最近使用（MRU）排序；数据由后端 /api/set-workdir 持久化维护。
+
+/**
+ * 更新历史工作目录状态并重渲染下拉列表
+ * @param {string[]} history - 历史路径数组（MRU排序，最多10条）
+ */
+function setWorkdirHistory(history) {
+  // state 为全局顶层 const（不挂 window），typeof 检查防御 state.js 未加载场景
+  if (typeof state === 'undefined') return;
+  state.workdirHistory = Array.isArray(history)
+    ? history.filter((h) => typeof h === 'string' && h.trim() !== '')
+    : [];
+  _renderWorkdirHistory();
+}
+
+/**
+ * 渲染历史工作目录下拉列表（每次打开前由 _toggleWorkdirHistoryList 重新调用，
+ * 保证当前目录高亮跟随 nest/工作目录切换实时更新）
+ */
+function _renderWorkdirHistory() {
+  const list = document.getElementById('workdir-history-list');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!state.workdirHistory || state.workdirHistory.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'workdir-history-empty';
+    empty.textContent = '暂无历史工作目录';
+    list.appendChild(empty);
+    return;
+  }
+  const current = (state.remoteNest ? state.remoteNestRoot : state.workdir) || '';
+  const normalizedCurrent = _stripTrailingPathSep(current);
+  for (const p of state.workdirHistory) {
+    const item = document.createElement('div');
+    item.className = 'workdir-history-item';
+    if (normalizedCurrent && _stripTrailingPathSep(p) === normalizedCurrent) {
+      item.classList.add('current');
+    }
+    item.textContent = p;
+    item.title = p;
+    item.addEventListener('click', () => {
+      _selectWorkdirFromHistory(p);
+    });
+    list.appendChild(item);
+  }
+}
+
+/**
+ * 切换历史下拉列表显隐
+ * @param {boolean|undefined} open - true强制开/false强制关/undefined切换
+ */
+function _toggleWorkdirHistoryList(open) {
+  const list = document.getElementById('workdir-history-list');
+  const btn = document.getElementById('workdir-history-btn');
+  if (!list || !btn) return;
+  const willOpen = typeof open === 'boolean' ? open : !list.classList.contains('open');
+  if (willOpen) {
+    _renderWorkdirHistory();
+    list.classList.add('open');
+    btn.classList.add('active');
+  } else {
+    list.classList.remove('open');
+    btn.classList.remove('active');
+  }
+}
+
+/**
+ * 从历史列表选择工作目录：填入输入框并验证生效
+ * @param {string} path - 历史路径
+ */
+function _selectWorkdirFromHistory(path) {
+  _toggleWorkdirHistoryList(false);
+  const workdirInput = document.getElementById('workdir-input');
+  if (workdirInput) {
+    const displayPath = typeof toNativeDisplayPath === 'function' ? toNativeDisplayPath(path) : path;
+    if (displayPath !== workdirInput.value) {
+      workdirInput.value = displayPath;
+    }
+  }
+  validateAndSetWorkdir(path);
+}
+
+/**
+ * 绑定历史下拉框事件（点击按钮切换、点击外部/Esc关闭），防重复绑定
+ */
+function _bindWorkdirHistoryEvents() {
+  if (window._workdirHistoryBindDone) return;
+  window._workdirHistoryBindDone = true;
+  const btn = document.getElementById('workdir-history-btn');
+  if (btn) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      _toggleWorkdirHistoryList();
+    });
+  }
+  document.addEventListener('click', (e) => {
+    const list = document.getElementById('workdir-history-list');
+    if (!list || !list.classList.contains('open')) return;
+    if (!list.contains(e.target) && !(btn && btn.contains(e.target))) {
+      _toggleWorkdirHistoryList(false);
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      _toggleWorkdirHistoryList(false);
+    }
+  });
+}
+
+_bindWorkdirHistoryEvents();
 

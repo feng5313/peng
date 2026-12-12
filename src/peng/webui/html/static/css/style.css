@@ -1167,6 +1167,7 @@ html, body {
     gap: 6px;
     flex: 1 1 auto;  /* 允许伸缩填满剩余空间 */
     min-width: 150px;
+    position: relative;  /* 🔧 事务#3360：历史工作目录下拉列表的定位锚点 */
 }
 
 .input-options-divider {
@@ -1212,6 +1213,93 @@ html, body {
 .workdir-input:-moz-autofill,
 .workdir-input:-moz-autofill-preview {
     filter: none;
+}
+
+/* 🔧 事务#3360：历史工作目录下拉按钮 */
+.workdir-history-btn {
+    padding: 4px 6px;
+    font-size: 0.85rem;
+    line-height: 1;
+    background-color: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    cursor: pointer;
+    color: var(--text-secondary);
+    transition: all 0.2s;
+    flex-shrink: 0;
+}
+
+.workdir-history-btn:hover,
+.workdir-history-btn.active {
+    background-color: var(--accent-color);
+    color: var(--bg-primary);
+    border-color: var(--accent-color);
+}
+
+/* 🔧 事务#3360：历史工作目录下拉列表（上弹，风格与nest-dropdown一致） */
+.workdir-history-list {
+    display: none;
+    position: absolute;
+    bottom: calc(100% + 4px);
+    left: 0;
+    z-index: 1000;
+    min-width: 260px;
+    max-width: min(480px, 100%);
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.3);
+    max-height: min(280px, calc(100dvh - 80px));
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+.workdir-history-list.open {
+    display: block;
+}
+
+.workdir-history-header {
+    padding: 5px 10px;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border-color);
+    user-select: none;
+}
+
+.workdir-history-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    cursor: pointer;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    direction: ltr;  /* 路径强制从左向右渲染，防止以斜杠开头时被RTL环境反转 */
+}
+
+.workdir-history-item:hover {
+    background-color: var(--bg-tertiary);
+}
+
+/* 当前工作目录高亮标记 */
+.workdir-history-item.current {
+    color: var(--accent-color);
+    font-weight: 600;
+}
+
+.workdir-history-item.current::before {
+    content: '●';
+    font-size: 0.6rem;
+    flex-shrink: 0;
+}
+
+.workdir-history-empty {
+    padding: 8px 10px;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    user-select: none;
 }
 
 .btn-icon-small {

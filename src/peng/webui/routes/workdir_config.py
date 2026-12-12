@@ -53,6 +53,8 @@ class SetWorkdirResponse(BaseModel):
     success: bool
     path: str | None = None
     error: str | None = None
+    # 🔧 事务#3360：更新后的历史工作目录（MRU排序，最多10条），供前端下拉框刷新
+    history: list[str] = []
 
 
 # ==================== 配置保存辅助函数 ====================
@@ -108,6 +110,36 @@ def _save_workdir_to_config(workdir: str, config_path: Path | None = None) -> bo
     except Exception as e:
         logger.error(f"保存工作目录到配置失败: {e}\n{traceback.format_exc()}")
         return False
+# 🔧 事务#3360：工作目录下拉框历史记录上限（按最近使用排序）
+WORKDIR_HISTORY_LIMIT = 10
+
+
+def _update_workdir_history(workdir: str) -> list[str]:
+    """更新历史工作目录列表（MRU：最近使用排在最前，去重，上限10条）
+
+    写入 data 目录覆盖层 webui.json 的 webui.workdir_history 字段。
+    幂等优化：目标目录已在最前且未超限时跳过写盘。
+    """
+    try:
+        workdir = workdir.strip()
+        config = _load_webui_json()
+        if "webui" not in config:
+            config["webui"] = {}
+        existing = [h for h in config["webui"].get("workdir_history", []) if isinstance(h, str)]
+        if workdir and existing and existing[0] == workdir and len(existing) <= WORKDIR_HISTORY_LIMIT:
+            return existing
+        history = [h for h in existing if h != workdir]
+        if workdir:
+            history.insert(0, workdir)
+        history = history[:WORKDIR_HISTORY_LIMIT]
+        config["webui"]["workdir_history"] = history
+        _save_webui_json(config)
+        return history
+    except Exception as e:
+        logger.error(f"更新历史工作目录失败: {e}\n{traceback.format_exc()}")
+        return []
+
+
 def _save_nest_to_config(nest: str, config_path: Path | None = None) -> bool:
     """保存nest选择到配置文件（写入 data 目录覆盖层）"""
     from peng.config import clear_config_cache, get_project_root
@@ -291,7 +323,8 @@ async def set_workdir(path: str, nest: str | None = None, save_only: bool = Fals
     if save_only:
         _save_workdir_to_config(path)
         _current_workdir = path
-        return SetWorkdirResponse(success=True, path=path)
+        # 🔧 事务#3360：记录历史工作目录（远程nest分支的本地配置保存路径）
+        return SetWorkdirResponse(success=True, path=path, history=_update_workdir_history(path))
 
     nest_conn = _get_selected_nest_conn(nest)
     if nest_conn:
@@ -312,7 +345,8 @@ async def set_workdir(path: str, nest: str | None = None, save_only: bool = Fals
         if isinstance(nest_conn.info, dict):
             nest_conn.info["workdir"] = safe_path
 
-        return SetWorkdirResponse(success=True, path=safe_path)
+        # 🔧 事务#3360：记录历史工作目录
+        return SetWorkdirResponse(success=True, path=safe_path, history=_update_workdir_history(safe_path))
 
     try:
         expanded_path = Path(path).expanduser()
@@ -321,7 +355,10 @@ async def set_workdir(path: str, nest: str | None = None, save_only: bool = Fals
         if not success:
             return SetWorkdirResponse(success=False, error="路径无效或设置失败")
         _current_workdir = str(resolved_path)
-        return SetWorkdirResponse(success=True, path=str(resolved_path))
+        # 🔧 事务#3360：记录历史工作目录（本地分支，含 /cd 命令持久化路径）
+        return SetWorkdirResponse(
+            success=True, path=str(resolved_path), history=_update_workdir_history(str(resolved_path))
+        )
     except Exception as e:
         logger.error(f"切换工作目录失败: {path}, 错误: {e}\n{traceback.format_exc()}")
         return SetWorkdirResponse(success=False, error=str(e))
@@ -389,6 +426,10 @@ async def get_config() -> dict[str, Any]:
             "output_source_filters": webui_config.get("output_source_filters", {}),
             "themes": webui_themes,
             "workdir": current_workdir,
+            # 🔧 事务#3360：历史工作目录（MRU排序，最多10条），供前端下拉框初始化
+            "workdir_history": [
+                h for h in webui_config.get("workdir_history", []) if isinstance(h, str)
+            ][:WORKDIR_HISTORY_LIMIT],
             "xterm": webui_config.get("xterm", {"scrollback": DEFAULT_OUTPUT_HISTORY_LIMIT}),
             "content_trunc_lines": webui_config.get("content_trunc_lines", 10),
             "content_trunc_chars": webui_config.get("content_trunc_chars", 300),
@@ -424,6 +465,7 @@ async def get_config() -> dict[str, Any]:
             "enabled": True, "host": "0.0.0.0", "port": 6688, "theme": "dark",
             "messages_refresh_interval": 10000, "tasks_refresh_interval": 10000,
             "themes": {}, "workdir": os.getcwd(),
+            "workdir_history": [],
             "xterm": {"scrollback": DEFAULT_OUTPUT_HISTORY_LIMIT},
         }
 

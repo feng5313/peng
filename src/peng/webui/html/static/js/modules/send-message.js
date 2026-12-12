@@ -310,7 +310,12 @@ async function executeBuiltinCommand(cmd) {
           }
           // 同时调用 set-workdir 持久化到后端配置
           try {
-            await fetch(`/api/set-workdir?path=${encodeURIComponent(data.path)}`, { method: 'POST' });
+            const wdResp = await fetch(`/api/set-workdir?path=${encodeURIComponent(data.path)}`, { method: 'POST' });
+            // 🔧 事务#3360：从响应刷新历史工作目录（后端已按MRU更新）
+            const wdResult = await wdResp.json();
+            if (wdResult && Array.isArray(wdResult.history)) {
+              setWorkdirHistory(wdResult.history);
+            }
           } catch (e) {
             console.warn('持久化工作目录失败:', e);
           }
