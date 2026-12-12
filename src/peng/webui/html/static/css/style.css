@@ -1252,11 +1252,18 @@ html, body {
 }
 
 .workdir-history-btn .workdir-history-arrow {
+    /* 🔧 事务#3360：纯CSS border三角形（与nest-dropdown-arrow一致），不依赖字体字符，
+       任何环境均稳定显示；初始朝下▼表示可展开 */
+    width: 0;
+    height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid var(--text-secondary);
     transition: transform 0.2s;
     pointer-events: none;
 }
 
-/* 列表展开时箭头转向上方（与上弹方向一致） */
+/* 列表展开时箭头旋转朝上（与上弹方向一致） */
 .workdir-history-btn.active .workdir-history-arrow {
     transform: rotate(180deg);
 }

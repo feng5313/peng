@@ -114,6 +114,19 @@ def _save_workdir_to_config(workdir: str, config_path: Path | None = None) -> bo
 WORKDIR_HISTORY_LIMIT = 10
 
 
+def _normalize_workdir_path(p: str) -> str:
+    """规范化工作目录路径用于历史记录存储
+
+    去除首尾空白与引号（用户输入/文件浏览器拼接可能带入引号污染），
+    去除尾部斜杠（与后端 Path.resolve() 无尾分隔符结果保持一致；
+    Windows 盘符根 'D:/' 剥离为 'D:'，与前端 _stripTrailingPathSep 行为一致）。
+    """
+    p = p.strip().strip('"\'').strip()
+    while len(p) > 1 and p[-1] in ('/', '\\'):
+        p = p[:-1].strip()
+    return p
+
+
 def _update_workdir_history(workdir: str) -> list[str]:
     """更新历史工作目录列表（MRU：最近使用排在最前，去重，上限10条）
 
@@ -121,7 +134,7 @@ def _update_workdir_history(workdir: str) -> list[str]:
     幂等优化：目标目录已在最前且未超限时跳过写盘。
     """
     try:
-        workdir = workdir.strip()
+        workdir = _normalize_workdir_path(workdir)
         config = _load_webui_json()
         if "webui" not in config:
             config["webui"] = {}
@@ -424,7 +437,17 @@ async def get_config() -> dict[str, Any]:
         webui_config = config_dict.get("webui", {})
         webui_themes = config_dict.get("webui_themes", {})
 
-        current_workdir = webui_config.get("workdir") or _current_workdir or os.getcwd()
+        # 🔧 事务#3360修复：workdir/workdir_history 必须从 data/webui.json 覆盖层读取。
+        # load_peng_config() 只合并 data/peng.json，读不到 data/webui.json 的运行时覆盖值
+        # （set-workdir 持久化写入的是 data/webui.json），导致历史永远为空。
+        overlay_webui = _load_webui_json().get("webui", {})
+
+        current_workdir = (
+            overlay_webui.get("workdir")
+            or webui_config.get("workdir")
+            or _current_workdir
+            or os.getcwd()
+        )
 
         return {
             "enabled": webui_config.get("enabled", True),
@@ -436,9 +459,9 @@ async def get_config() -> dict[str, Any]:
             "output_source_filters": webui_config.get("output_source_filters", {}),
             "themes": webui_themes,
             "workdir": current_workdir,
-            # 🔧 事务#3360：历史工作目录（MRU排序，最多10条），供前端下拉框初始化
+            # 🔧 事务#3360：历史工作目录（MRU排序，最多10条），从 data/webui.json 覆盖层读取
             "workdir_history": [
-                h for h in webui_config.get("workdir_history", []) if isinstance(h, str)
+                h for h in overlay_webui.get("workdir_history", []) if isinstance(h, str)
             ][:WORKDIR_HISTORY_LIMIT],
             "xterm": webui_config.get("xterm", {"scrollback": DEFAULT_OUTPUT_HISTORY_LIMIT}),
             "content_trunc_lines": webui_config.get("content_trunc_lines", 10),
