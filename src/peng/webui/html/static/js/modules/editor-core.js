@@ -74,7 +74,7 @@ async function _syncNestAndWorkdirForTab(tab) {
   if (tab.workdir) {
     const workdirInput = document.getElementById('workdir-input');
     if (workdirInput) workdirInput.value = toNativeDisplayPath(tab.workdir);
-    if (typeof validateAndSetWorkdir === 'function') validateAndSetWorkdir(tab.workdir);
+    if (typeof validateAndSetWorkdir === 'function') validateAndSetWorkdir(tab.workdir, true);
     return;
   }
 
@@ -87,7 +87,7 @@ async function _syncNestAndWorkdirForTab(tab) {
       const dir = parts.join('/') || (state.workdir || '/');
       const workdirInput = document.getElementById('workdir-input');
       if (workdirInput) workdirInput.value = toNativeDisplayPath(dir);
-      if (typeof validateAndSetWorkdir === 'function') validateAndSetWorkdir(dir);
+      if (typeof validateAndSetWorkdir === 'function') validateAndSetWorkdir(dir, true);
     }
     return;
   }
@@ -102,7 +102,7 @@ async function _syncNestAndWorkdirForTab(tab) {
       workdirInput.value = toNativeDisplayPath(projectDir);
     }
     if (typeof validateAndSetWorkdir === 'function') {
-      validateAndSetWorkdir(projectDir);
+      validateAndSetWorkdir(projectDir, true);
     }
   }
 }

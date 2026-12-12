@@ -16,8 +16,10 @@ function _stripTrailingPathSep(p) {
 /**
  * 验证并设置工作目录（实际切换到后端）
  * @param {string} path - 工作目录路径
+ * @param {boolean} confirmed - 确认时机（blur/历史选择/初始化）为true：
+ *   远程save_only路径会写历史；输入防抖中间态（false）不写，防止污染历史
  */
-async function validateAndSetWorkdir(path) {
+async function validateAndSetWorkdir(path, confirmed = false) {
   const workdirInput = document.getElementById('workdir-input');
   if (!workdirInput) return;
 
@@ -44,10 +46,12 @@ async function validateAndSetWorkdir(path) {
     }
     // 🔧 保存到本地 config.webui.workdir（save_only 跳过路径验证，远程路径本地不存在）
     try {
-      const response = await fetch(`/api/set-workdir?path=${encodeURIComponent(safePath)}&save_only=true`, {
+      const saveUrl = `/api/set-workdir?path=${encodeURIComponent(safePath)}&save_only=true` +
+        (confirmed ? '&record_history=true' : '');
+      const response = await fetch(saveUrl, {
         method: 'POST',
       });
-      // 🔧 事务#3360：从响应刷新历史工作目录（后端已按MRU更新）
+      // 🔧 事务#3360：从响应刷新历史工作目录（确认时后端按MRU更新，中间态返回当前值）
       const result = await response.json();
       if (result && Array.isArray(result.history)) {
         setWorkdirHistory(result.history);
@@ -123,10 +127,13 @@ async function validateAndSetWorkdir(path) {
 }
 
 // ==================== 历史工作目录下拉框（事务#3360） ====================
-// 最多10条，按最近使用（MRU）排序；数据由后端 /api/set-workdir 持久化维护。
+// 带输入的标准下拉框（combobox）：输入框与内嵌箭头一体化，
+// 最多10条历史按最近使用（MRU）排序，数据由后端 /api/set-workdir 持久化维护。
+// 交互：focus展开、输入实时过滤、箭头切换、选择项生效、外部点击/Esc关闭。
 
 /**
  * 更新历史工作目录状态并重渲染下拉列表
+ * 列表展开期间按当前输入值保持过滤视图（输入中间态响应刷新不破坏过滤）
  * @param {string[]} history - 历史路径数组（MRU排序，最多10条）
  */
 function setWorkdirHistory(history) {
@@ -135,27 +142,41 @@ function setWorkdirHistory(history) {
   state.workdirHistory = Array.isArray(history)
     ? history.filter((h) => typeof h === 'string' && h.trim() !== '')
     : [];
-  _renderWorkdirHistory();
+  const list = document.getElementById('workdir-history-list');
+  const workdirInput = document.getElementById('workdir-input');
+  const filter = (list && list.classList.contains('open') && workdirInput) ? workdirInput.value : '';
+  _renderWorkdirHistory(filter);
 }
 
 /**
- * 渲染历史工作目录下拉列表（每次打开前由 _toggleWorkdirHistoryList 重新调用，
- * 保证当前目录高亮跟随 nest/工作目录切换实时更新）
+ * 渲染历史工作目录下拉列表（支持输入过滤：不区分大小写的子串匹配）
+ * 每次打开/输入时重新调用，保证过滤结果与当前目录高亮实时更新。
+ * @param {string} filter - 过滤关键字（空串显示全部）
  */
-function _renderWorkdirHistory() {
+function _renderWorkdirHistory(filter) {
   const list = document.getElementById('workdir-history-list');
   if (!list) return;
   list.innerHTML = '';
-  if (!state.workdirHistory || state.workdirHistory.length === 0) {
+  const all = state.workdirHistory || [];
+  if (all.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'workdir-history-empty';
     empty.textContent = '暂无历史工作目录';
     list.appendChild(empty);
     return;
   }
+  const kw = (filter || '').trim().toLowerCase();
+  const matched = kw ? all.filter((p) => p.toLowerCase().includes(kw)) : all;
+  if (matched.length === 0) {
+    const none = document.createElement('div');
+    none.className = 'workdir-history-empty';
+    none.textContent = '无匹配的历史目录';
+    list.appendChild(none);
+    return;
+  }
   const current = (state.remoteNest ? state.remoteNestRoot : state.workdir) || '';
   const normalizedCurrent = _stripTrailingPathSep(current);
-  for (const p of state.workdirHistory) {
+  for (const p of matched) {
     const item = document.createElement('div');
     item.className = 'workdir-history-item';
     if (normalizedCurrent && _stripTrailingPathSep(p) === normalizedCurrent) {
@@ -163,7 +184,9 @@ function _renderWorkdirHistory() {
     }
     item.textContent = p;
     item.title = p;
-    item.addEventListener('click', () => {
+    // mousedown（先于blur/selectstart）触发选择，保证焦点不离开输入框
+    item.addEventListener('mousedown', (e) => {
+      e.preventDefault();
       _selectWorkdirFromHistory(p);
     });
     list.appendChild(item);
@@ -171,7 +194,7 @@ function _renderWorkdirHistory() {
 }
 
 /**
- * 切换历史下拉列表显隐
+ * 切换历史下拉列表显隐（open 时按当前输入值过滤）
  * @param {boolean|undefined} open - true强制开/false强制关/undefined切换
  */
 function _toggleWorkdirHistoryList(open) {
@@ -180,7 +203,8 @@ function _toggleWorkdirHistoryList(open) {
   if (!list || !btn) return;
   const willOpen = typeof open === 'boolean' ? open : !list.classList.contains('open');
   if (willOpen) {
-    _renderWorkdirHistory();
+    const workdirInput = document.getElementById('workdir-input');
+    _renderWorkdirHistory(workdirInput ? workdirInput.value : '');
     list.classList.add('open');
     btn.classList.add('active');
   } else {
@@ -190,7 +214,7 @@ function _toggleWorkdirHistoryList(open) {
 }
 
 /**
- * 从历史列表选择工作目录：填入输入框并验证生效
+ * 从历史列表选择工作目录：填入输入框并验证生效（确认时机，写历史）
  * @param {string} path - 历史路径
  */
 function _selectWorkdirFromHistory(path) {
@@ -202,29 +226,56 @@ function _selectWorkdirFromHistory(path) {
       workdirInput.value = displayPath;
     }
   }
-  validateAndSetWorkdir(path);
+  validateAndSetWorkdir(path, true);
 }
 
 /**
- * 绑定历史下拉框事件（点击按钮切换、点击外部/Esc关闭），防重复绑定
+ * 绑定历史下拉框事件（标准combobox交互），防重复绑定。
+ * 事件时序说明：
+ * - 列表项/箭头用 mousedown+preventDefault，保证选择/切换时输入框不失焦，
+ *   避免 blur 立即验证（events.js）与列表关闭的竞争
+ * - 外部关闭用 mousedown（先于blur），focus 打开列表
  */
 function _bindWorkdirHistoryEvents() {
   if (window._workdirHistoryBindDone) return;
   window._workdirHistoryBindDone = true;
+  const combobox = document.querySelector('.workdir-combobox');
   const btn = document.getElementById('workdir-history-btn');
+  const workdirInput = document.getElementById('workdir-input');
+
+  // 箭头：mousedown 保持输入框焦点，click 切换展开/收起
   if (btn) {
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       _toggleWorkdirHistoryList();
     });
   }
-  document.addEventListener('click', (e) => {
+
+  // 输入框：聚焦展开全部历史；输入时实时过滤
+  if (workdirInput) {
+    workdirInput.addEventListener('focus', () => {
+      _toggleWorkdirHistoryList(true);
+    });
+    workdirInput.addEventListener('input', () => {
+      // 列表已展开时实时过滤；未展开（如程序设值）不强制打开
+      const list = document.getElementById('workdir-history-list');
+      if (list && list.classList.contains('open')) {
+        _renderWorkdirHistory(workdirInput.value);
+      }
+    });
+  }
+
+  // 点击combobox外部：关闭列表（mousedown 先于 blur，避免与失焦验证竞争）
+  document.addEventListener('mousedown', (e) => {
     const list = document.getElementById('workdir-history-list');
     if (!list || !list.classList.contains('open')) return;
-    if (!list.contains(e.target) && !(btn && btn.contains(e.target))) {
+    if (combobox && !combobox.contains(e.target)) {
       _toggleWorkdirHistoryList(false);
     }
   });
+
+  // Escape 关闭
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       _toggleWorkdirHistoryList(false);

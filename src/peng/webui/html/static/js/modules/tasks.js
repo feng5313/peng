@@ -1381,14 +1381,14 @@ async function selectTask(taskId, messageId = null) {
     const workdirInput = document.getElementById('workdir-input');
     if (workdirInput) {
       workdirInput.value = toNativeDisplayPath(workdir);
-      validateAndSetWorkdir(workdir);  // 不 await，避免阻塞事务切换
+      validateAndSetWorkdir(workdir, true);  // 不 await，避免阻塞事务切换
     }
   } else if (state.projectRoot) {
     // workdir 不存在，回退到项目目录
     const workdirInput = document.getElementById('workdir-input');
     if (workdirInput) {
       workdirInput.value = toNativeDisplayPath(state.projectRoot);
-      validateAndSetWorkdir(state.projectRoot);
+      validateAndSetWorkdir(state.projectRoot, true);
     }
   }
 

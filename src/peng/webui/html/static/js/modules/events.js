@@ -837,15 +837,15 @@ function initEventListeners() {
       }, 500);
     });
 
-    // 失去焦点时立即验证并更新
+    // 失去焦点时立即验证并更新（确认时机：远程save_only路径写入历史）
     workdirInput.addEventListener('blur', (e) => {
       clearTimeout(workdirTimeout);
-      validateAndSetWorkdir(e.target.value);
+      validateAndSetWorkdir(e.target.value, true);
     });
 
-    // 初始化时验证当前值
+    // 初始化时验证当前值（配置中已保存的目录，确认语义，幂等刷新历史）
     if (workdirInput.value) {
-      validateAndSetWorkdir(workdirInput.value);
+      validateAndSetWorkdir(workdirInput.value, true);
     }
   }
 
@@ -1534,7 +1534,7 @@ function initEventListeners() {
         // 如果没有选中任何项，则将当前目录设为工作目录
         if (workdirInput) {
           workdirInput.value = toNativeDisplayPath(currentFileBrowserPath);
-          validateAndSetWorkdir(currentFileBrowserPath);
+          validateAndSetWorkdir(currentFileBrowserPath, true);
         }
         closeFileBrowser();
       }
@@ -1585,14 +1585,14 @@ function initEventListeners() {
         const dirPath = selectedFileItem.dataset.path;
         if (workdirInput) {
           workdirInput.value = toNativeDisplayPath(dirPath);
-          validateAndSetWorkdir(dirPath);
+          validateAndSetWorkdir(dirPath, true);
         }
         closeFileBrowser();
       } else {
         // 如果没有选中目录，则将当前目录设为工作目录
         if (workdirInput) {
           workdirInput.value = toNativeDisplayPath(currentFileBrowserPath);
-          validateAndSetWorkdir(currentFileBrowserPath);
+          validateAndSetWorkdir(currentFileBrowserPath, true);
         }
         closeFileBrowser();
       }

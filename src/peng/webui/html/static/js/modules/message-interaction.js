@@ -24,7 +24,7 @@ function _updateWorkdirFromMessage(msgId) {
     const workdirInput = document.getElementById('workdir-input');
     if (workdirInput) {
       workdirInput.value = toNativeDisplayPath(msg.workdir);
-      validateAndSetWorkdir(msg.workdir);
+      validateAndSetWorkdir(msg.workdir, true);
     }
   }
 }
@@ -197,14 +197,14 @@ async function selectMessageBranch(rootMsgId, branchMsgId, event) {
     const workdirInput = document.getElementById('workdir-input');
     if (workdirInput) {
       workdirInput.value = toNativeDisplayPath(branchMsg.workdir);
-      validateAndSetWorkdir(branchMsg.workdir);  // 不 await，避免阻塞消息切换
+      validateAndSetWorkdir(branchMsg.workdir, true);  // 不 await，避免阻塞消息切换
     }
   } else if (state.projectRoot) {
     // workdir 不存在，回退到项目目录
     const workdirInput = document.getElementById('workdir-input');
     if (workdirInput) {
       workdirInput.value = toNativeDisplayPath(state.projectRoot);
-      validateAndSetWorkdir(state.projectRoot);
+      validateAndSetWorkdir(state.projectRoot, true);
     }
   }
 
@@ -414,14 +414,14 @@ async function selectMessage(msgId) {
     if (workdirInput) {
       workdirInput.value = toNativeDisplayPath(msg.workdir);
     }
-    validateAndSetWorkdir(msg.workdir);  // 切换后端工作目录
+    validateAndSetWorkdir(msg.workdir, true);  // 切换后端工作目录
   } else if (state.projectRoot) {
     // workdir 不存在，回退到项目目录
     const workdirInput = document.getElementById('workdir-input');
     if (workdirInput) {
       workdirInput.value = toNativeDisplayPath(state.projectRoot);
     }
-    validateAndSetWorkdir(state.projectRoot);
+    validateAndSetWorkdir(state.projectRoot, true);
   }
 
   // 🔧 同步 nest 下拉框 UI（从消息的 nest 字段）

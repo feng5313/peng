@@ -279,7 +279,8 @@ function _updateWorkdirForNest(selectedNest, nests) {
     workdirInput.value = toNativeDisplayPath(remoteWorkdir);
   }
   // 同步到 host 端 config.webui.workdir（save_only 跳过路径验证）
-  fetch(`/api/set-workdir?path=${encodeURIComponent(remoteWorkdir)}&save_only=true`, { method: 'POST' }).catch(e => console.warn('保存本地workdir配置失败:', e));
+  // 🔧 事务#3360：nest切换到已配置的工作目录属确认使用，record_history=true 写入历史
+  fetch(`/api/set-workdir?path=${encodeURIComponent(remoteWorkdir)}&save_only=true&record_history=true`, { method: 'POST' }).catch(e => console.warn('保存本地workdir配置失败:', e));
 }
 
 /**

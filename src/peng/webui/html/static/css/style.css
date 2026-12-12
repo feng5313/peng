@@ -1183,11 +1183,19 @@ html, body {
     white-space: nowrap;
 }
 
-.workdir-input {
+/* 🔧 事务#3360：带输入的标准下拉框（combobox）——输入框与下拉箭头一体化 */
+.workdir-combobox {
+    position: relative;
+    display: flex;
     flex: 1;  /* 允许填满剩余空间 */
-    min-width: 60px;  /* 2倍宽度 */
-    max-width: 200px;  /* 最大宽度 */
-    padding: 4px 6px;
+    min-width: 60px;
+    max-width: 200px;
+    flex-direction: column;
+}
+
+.workdir-input {
+    width: 100%;
+    padding: 4px 22px 4px 6px;  /* 右侧为内嵌下拉箭头留位 */
     border: 1px solid var(--border-color);
     border-radius: 4px;
     background-color: var(--bg-primary);
@@ -1215,36 +1223,53 @@ html, body {
     filter: none;
 }
 
-/* 🔧 事务#3360：历史工作目录下拉按钮 */
+/* 🔧 事务#3360：历史工作目录下拉箭头（内嵌输入框右侧，一体化） */
 .workdir-history-btn {
-    padding: 4px 6px;
-    font-size: 0.85rem;
+    position: absolute;
+    right: 3px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    font-size: 0.7rem;
     line-height: 1;
-    background-color: var(--bg-tertiary);
-    border: 1px solid var(--border-color);
-    border-radius: 4px;
+    background: transparent;
+    border: none;
+    border-radius: 3px;
     cursor: pointer;
     color: var(--text-secondary);
     transition: all 0.2s;
-    flex-shrink: 0;
+    z-index: 2;
 }
 
 .workdir-history-btn:hover,
 .workdir-history-btn.active {
-    background-color: var(--accent-color);
-    color: var(--bg-primary);
-    border-color: var(--accent-color);
+    color: var(--accent-color);
 }
 
-/* 🔧 事务#3360：历史工作目录下拉列表（上弹，风格与nest-dropdown一致） */
+.workdir-history-btn .workdir-history-arrow {
+    transition: transform 0.2s;
+    pointer-events: none;
+}
+
+/* 列表展开时箭头转向上方（与上弹方向一致） */
+.workdir-history-btn.active .workdir-history-arrow {
+    transform: rotate(180deg);
+}
+
+/* 🔧 事务#3360：历史工作目录下拉列表（上弹，锚定combobox，风格与nest-dropdown一致） */
 .workdir-history-list {
     display: none;
     position: absolute;
     bottom: calc(100% + 4px);
     left: 0;
     z-index: 1000;
-    min-width: 260px;
-    max-width: min(480px, 100%);
+    min-width: 280px;
+    max-width: min(480px, 80vw);
     background-color: var(--bg-secondary);
     border: 1px solid var(--border-color);
     border-radius: 4px;

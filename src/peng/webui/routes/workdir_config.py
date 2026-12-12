@@ -310,7 +310,9 @@ async def validate_workdir(path: str) -> ValidateWorkdirResponse:
 
 
 @router.post("/set-workdir", response_model=SetWorkdirResponse)
-async def set_workdir(path: str, nest: str | None = None, save_only: bool = False) -> SetWorkdirResponse:
+async def set_workdir(
+    path: str, nest: str | None = None, save_only: bool = False, record_history: bool = False
+) -> SetWorkdirResponse:
     """设置工作目录"""
     global _current_workdir
 
@@ -323,8 +325,16 @@ async def set_workdir(path: str, nest: str | None = None, save_only: bool = Fals
     if save_only:
         _save_workdir_to_config(path)
         _current_workdir = path
-        # 🔧 事务#3360：记录历史工作目录（远程nest分支的本地配置保存路径）
-        return SetWorkdirResponse(success=True, path=path, history=_update_workdir_history(path))
+        # 🔧 事务#3360：save_only 无路径校验，仅确认时机（blur/历史选择/nest切换，
+        # 前端显式 record_history=true）记录历史，防止输入防抖中间态文本污染历史；
+        # 未记录时仍返回当前历史供前端刷新显示
+        if record_history:
+            return SetWorkdirResponse(success=True, path=path, history=_update_workdir_history(path))
+        config = _load_webui_json()
+        current_history = [
+            h for h in config.get("webui", {}).get("workdir_history", []) if isinstance(h, str)
+        ][:WORKDIR_HISTORY_LIMIT]
+        return SetWorkdirResponse(success=True, path=path, history=current_history)
 
     nest_conn = _get_selected_nest_conn(nest)
     if nest_conn:

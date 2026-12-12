@@ -305,7 +305,7 @@ async function restoreClosedTab(indexOrItem) {
             if (group.currentTabId === found.id) {
               const workdirInput = document.getElementById('workdir-input');
               if (workdirInput) workdirInput.value = toNativeDisplayPath(item.workdir);
-              if (typeof validateAndSetWorkdir === 'function') validateAndSetWorkdir(item.workdir);
+              if (typeof validateAndSetWorkdir === 'function') validateAndSetWorkdir(item.workdir, true);
             }
             break;
           }
