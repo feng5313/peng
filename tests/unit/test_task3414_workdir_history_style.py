@@ -78,7 +78,7 @@ class TestNormalizeWorkdirPath:
         assert _normalize_workdir_path(raw) == expected
 
 
-# ==================== _sanitize_workdir_history：出口统一 ====================
+# ==================== _sanitize_workdir_history：出口统一 + 自动去重 ====================
 
 
 class TestSanitizeWorkdirHistory:
@@ -94,6 +94,34 @@ class TestSanitizeWorkdirHistory:
 
     def test_empty(self):
         assert _sanitize_workdir_history([]) == []
+
+    @pytest.mark.parametrize(
+        "history,expected",
+        [
+            # 斜杠方向不同实质同一路径：仅转方向会变成两条相同 → 必须去重
+            (["D:/a", "D:\\a"], ["D:\\a"]),
+            (["D:\\a", "D:/a"], ["D:\\a"]),
+            (["D:/a/", "D:\\a"], ["D:\\a"]),
+            # 尾斜杠差异同构
+            (["D:\\a\\", "D:\\a"], ["D:\\a"]),
+            # Windows 大小写不敏感：D:\A 与 D:\a 同一目录，保序保留首条样式
+            (["D:\\A", "D:\\a"], ["D:\\A"]),
+            (["d:/Work", "D:\\work"], ["d:\\Work"]),
+            # POSIX 精确比较：大小写不同是不同目录，均保留
+            (["/mnt/A", "/mnt/a"], ["/mnt/A", "/mnt/a"]),
+            # POSIX 精确重复仍去重
+            (["/mnt/a", "/mnt/a"], ["/mnt/a"]),
+            # 多条混合：去重保序、无关项不受影响
+            (["D:/x", "/mnt/b", "D:\\X", "D:\\x", "/mnt/c"], ["D:\\x", "/mnt/b", "/mnt/c"]),
+        ],
+    )
+    def test_dedup(self, history: list, expected: list):
+        assert _sanitize_workdir_history(history) == expected
+
+    def test_dedup_idempotent(self):
+        """对已去重列表再执行结果不变（幂等）"""
+        once = _sanitize_workdir_history(["D:/a", "D:\\A", "/mnt/b"])
+        assert _sanitize_workdir_history(once) == once == ["D:\\a", "/mnt/b"]
 
 
 # ==================== _update_workdir_history：写入/去重/MRU ====================
@@ -156,6 +184,25 @@ class TestUpdateWorkdirHistory:
         result = _update_workdir_history("D:/same")
         assert result == ["D:\\same", "/mnt/x"]
         assert self.store == before
+
+    def test_duplicate_existing_dedup_without_new_write(self):
+        """存量含重复项（斜杠方向不同）+ 幂等命中：返回去重结果，磁盘重复下次写盘清理"""
+        self.store["webui"] = {"workdir_history": ["D:/same", "D:\\same", "/mnt/x"]}
+        result = _update_workdir_history("D:/same")
+        # 幂等跳过写盘（existing[0] 同构命中且未超限），但返回值已去重 → 前端立即干净
+        assert result == ["D:\\same", "/mnt/x"]
+
+    def test_case_insensitive_windows_dedup_on_write(self):
+        """Windows 大小写不同（D:\\Work vs d:\\work）：同构合并不重复"""
+        self.store["webui"] = {"workdir_history": ["D:\\Work", "/mnt/b"]}
+        result = _update_workdir_history("d:\\work")
+        assert result == ["D:\\Work", "/mnt/b"]
+
+    def test_case_variant_new_write_moves_to_front(self):
+        """大小写变体非首条时：新写入置顶并同构移除旧变体（不重复）"""
+        self.store["webui"] = {"workdir_history": ["/mnt/b", "D:\\Work"]}
+        result = _update_workdir_history("d:\\work")
+        assert result == ["d:\\work", "/mnt/b"]
 
     def test_posix_untouched(self):
         result = _update_workdir_history("/mnt/p/feng/")

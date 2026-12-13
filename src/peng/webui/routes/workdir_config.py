@@ -131,9 +131,43 @@ def _to_windows_style(p: str) -> str:
     return p
 
 
+def _workdir_history_key(p: str) -> str:
+    """历史去重同构键：统一斜杠方向+剥尾分隔符；Windows 风格路径再大小写折叠
+
+    仅用于比较（不修改显示值）：Windows 文件系统大小写不敏感故 casefold；
+    POSIX 路径大小写敏感，精确比较（'/mnt/A' 与 '/mnt/a' 是不同目录）。
+    """
+    p = _to_windows_style(p)
+    while len(p) > 1 and p[-1] in ('/', '\\'):
+        p = p[:-1].rstrip()
+    if _WIN_DRIVE_RE.match(p) or p.startswith("\\\\"):
+        return p.casefold()
+    return p
+
+
 def _sanitize_workdir_history(history: list) -> list[str]:
-    """历史工作目录出口统一：Windows 风格路径反斜杠化（幂等，兼容存量正斜杠数据）"""
-    return [_to_windows_style(h) for h in history if isinstance(h, str) and h]
+    """历史工作目录出口统一：Windows 风格路径反斜杠化 + 同构去重（保序保留首条）
+
+    🔧 事务#3414（风主追加）：自动去重——
+    - 存量 ['D:/a', 'D:\\a'] 斜杠方向不同实质同一路径，仅转方向会变成两条相同
+      'D:\\a' 重复显示，必须在出口去重；
+    - Windows 文件系统大小写不敏感，'D:\\A' 与 'D:\\a' 同一目录也算重复；
+    - 保序保留首次出现（MRU 列表首条即最近使用的样式）。
+    幂等：对已去重列表再执行结果不变。
+    """
+    seen: set[str] = set()
+    result: list[str] = []
+    for h in history:
+        if not isinstance(h, str) or not h:
+            continue
+        # 显示值走完整规范化（与写入一致：剥空白/引号/尾斜杠+斜杠方向统一）
+        p = _normalize_workdir_path(h)
+        key = _workdir_history_key(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(p)
+    return result
 
 
 def _normalize_workdir_path(p: str) -> str:
@@ -163,12 +197,16 @@ def _update_workdir_history(workdir: str) -> list[str]:
         config = _load_webui_json()
         if "webui" not in config:
             config["webui"] = {}
-        # 🔧 事务#3414：存量历史先统一 Windows 风格，与新写入（反斜杠）同构比较，
-        # 使 'D:/a'（旧存量）与 'D:\\a'（新写入）正确去重合并为一条
+        # 🔧 事务#3414：存量历史先统一 Windows 风格+同构去重（斜杠方向/大小写重复项
+        # 自动合并，保序保留首条），与新写入（反斜杠）同构比较
         existing = _sanitize_workdir_history(config["webui"].get("workdir_history", []))
-        if workdir and existing and existing[0] == workdir and len(existing) <= WORKDIR_HISTORY_LIMIT:
+        workdir_key = _workdir_history_key(workdir)
+        if workdir and existing and _workdir_history_key(existing[0]) == workdir_key and len(
+            existing
+        ) <= WORKDIR_HISTORY_LIMIT:
             return existing
-        history = [h for h in existing if h != workdir]
+        # 同构键过滤：大小写/斜杠方向不同的实质同一路径一并移除，防止重复
+        history = [h for h in existing if _workdir_history_key(h) != workdir_key]
         if workdir:
             history.insert(0, workdir)
         history = history[:WORKDIR_HISTORY_LIMIT]

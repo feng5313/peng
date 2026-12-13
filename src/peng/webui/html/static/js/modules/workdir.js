@@ -135,16 +135,41 @@ async function validateAndSetWorkdir(path, confirmed = false) {
 let _workdirHistoryFilter = '';
 
 /**
+ * 历史去重同构键（与后端 _workdir_history_key 一致）：
+ * 统一斜杠方向+剥尾分隔符；Windows 风格路径（盘符/UNC）再大小写折叠
+ * （Windows 文件系统大小写不敏感），POSIX 路径精确比较（大小写敏感）
+ * @param {string} p - 历史路径
+ * @returns {string} 去重比较键
+ */
+function _workdirHistoryDedupKey(p) {
+  let k = typeof toPathStyleDisplay === 'function' ? toPathStyleDisplay(p) : p;
+  k = k.replace(/[\/\\]+$/, '');
+  if (/^[A-Za-z]:/.test(k) || k.startsWith('\\\\')) {
+    return k.toLowerCase();
+  }
+  return k;
+}
+
+/**
  * 更新历史工作目录状态并重渲染下拉列表
  * 响应刷新保持当前过滤视图（_workdirHistoryFilter），不因输入框已有值而突变
+ * 🔧 事务#3414（风主追加）：同构去重兜底（斜杠方向/大小写不同的实质同一路径
+ * 保留首次出现）——后端各出口已去重，此为显示最后关口防御
  * @param {string[]} history - 历史路径数组（MRU排序，最多10条）
  */
 function setWorkdirHistory(history) {
   // state 为全局顶层 const（不挂 window），typeof 检查防御 state.js 未加载场景
   if (typeof state === 'undefined') return;
-  state.workdirHistory = Array.isArray(history)
+  const raw = Array.isArray(history)
     ? history.filter((h) => typeof h === 'string' && h.trim() !== '')
     : [];
+  const seen = new Set();
+  state.workdirHistory = raw.filter((p) => {
+    const key = _workdirHistoryDedupKey(p);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
   _renderWorkdirHistory(_workdirHistoryFilter);
 }
 
