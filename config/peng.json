@@ -129,7 +129,7 @@
         "vision": "yes",
         "enable": false,
         "icon": "🐱",
-        "max_concurrent": 5,
+        "max_concurrent": 3,
         "priority": 98,
         "price_input_hit": 0.08,
         "price_input_miss": 1,
