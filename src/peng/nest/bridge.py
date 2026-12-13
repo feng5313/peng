@@ -42,6 +42,17 @@ logging.getLogger("websockets.server").setLevel(logging.CRITICAL)
 # 默认端口（peng 后端监听 nest 连接的端口）
 DEFAULT_NEST_PORT = 8899
 
+# 🔧 事务#3398：nest 连接健康检测参数
+# 背景：原先 ping_interval=None/ping_timeout=None 且无任何应用层心跳，对端主机
+# 离线（Windows 睡眠/网卡节能/网络黑洞）后 TCP 不会报错，hub 无法感知，死连接
+# 残留数小时（实测 epyc code=1006 duration=25753s≈7小时才被发现），期间事务请求
+# 全部等满 timeout(120s) 超时；连接被清理后又命中"未连接"无限重试 600s，
+# 事务完全阻塞无响应——即"epyc nest 经常卡死无反应"。
+# 启用 ping/pong 后，假死连接最迟约 NEST_PING_INTERVAL+NEST_PING_TIMEOUT 秒被
+# websockets 库判定超时并关闭，触发 unregister，API 立即反映真实离线状态。
+NEST_PING_INTERVAL = 20   # hub 主动 ping 间隔（秒）
+NEST_PING_TIMEOUT = 10    # 等待 pong 超时（秒），超时即判定假死并关闭连接
+
 
 class NestConnection:
     """单个 nest 连接"""
@@ -53,6 +64,11 @@ class NestConnection:
         self.websocket = websocket
         self.info = info  # nest 上报的自身信息（platform, hostname, pid 等）
         self.connected_at = time.time()
+        # 🔧 事务#3398：连接健康检测——记录最近一次收到对端数据的时间。
+        # 对端主机离线（如 Windows 睡眠/网卡节能/网络黑洞）时 TCP 不会立即报错，
+        # 若无此字段 hub 无法判断连接是否假死，死连接会残留数小时（实测 epyc
+        # duration=25753s 才检测到 code=1006），期间事务请求全部等满超时。
+        self.last_activity = time.time()
         self._pending: dict[str, asyncio.Future] = {}  # request_id -> Future
         self._closing = False
         # 🔧 终端输出回调：{session_id: callable}
@@ -145,6 +161,8 @@ class NestConnection:
     
     def handle_response(self, response_data: dict):
         """处理收到的响应，匹配到对应的 pending request"""
+        # 🔧 事务#3398：收到对端数据即刷新活跃时间（健康检测依据）
+        self.last_activity = time.time()
         # 统计接收流量（估算JSON序列化后的字节数）
         try:
             recv_size = len(json.dumps(response_data, ensure_ascii=True).encode('utf-8'))
@@ -228,6 +246,27 @@ class NestConnection:
             "bytes_recv": self._bytes_recv,
         }
     
+    def is_alive(self) -> bool:
+        """连接是否存活（事务#3398：供 API/路由做真实在线判定）
+
+        判据：未被标记关闭，且底层 WebSocket 仍处于 OPEN 状态。
+        假死连接由 hub 侧 ping/pong（NEST_PING_INTERVAL/NEST_PING_TIMEOUT）在
+        超时后主动关闭并置为 CLOSED，因此这里只需看状态即可；不能用
+        last_activity 老化来判定——空闲 nest（长时间无请求）会正常静默，
+        误判会导致可用连接被踢下线。last_activity 仅用于诊断展示。
+        """
+        if self._closing:
+            return False
+        try:
+            state = getattr(self.websocket, "state", None)
+            if state is None:
+                # 无 state 属性（测试替身等）：退化为 open 属性判断
+                return bool(getattr(self.websocket, "open", True))
+            name = getattr(state, "name", str(state))
+            return name == "OPEN"
+        except Exception:
+            return False
+
     def close(self):
         """标记连接为关闭状态"""
         self._closing = True
@@ -337,14 +376,26 @@ class NestBridgeManager:
         return None
     
     def get_default_connection(self) -> NestConnection | None:
-        """获取默认 nest 连接"""
+        """获取默认 nest 连接
+
+        🔧 事务#3398：优先返回与 hub 同主机的本机连接（local）。
+        原实现只按 has_desktop 取第一个连接，未指定 nest 的请求可能被误路由到
+        远程 nest（如假死的 epyc），导致本地操作卡死超时。本机连接永远最可靠。
+        """
         if not self._connections:
             return None
-        # 优先选择有桌面访问能力的连接（has_desktop=True）
+        import socket
+
+        local_hostname = socket.gethostname().lower()
+        # 1) 本机连接优先（hostname 与 hub 一致）
+        for conn in self._connections:
+            if conn.info.get("hostname", "").lower() == local_hostname:
+                return conn
+        # 2) 其次选择有桌面访问能力的连接（has_desktop=True）
         for conn in self._connections:
             if conn.info.get("has_desktop", True):
                 return conn
-        # 没有桌面能力的连接也返回（用于bash等不需要桌面的操作）
+        # 3) 没有桌面能力的连接也返回（用于bash等不需要桌面的操作）
         return self._connections[0]
     
     def list_connections(self) -> list[dict]:
@@ -363,6 +414,10 @@ class NestBridgeManager:
                 "pid": conn.info.get("pid"),
                 "workdir": conn.info.get("workdir", ""),
                 "connected_at": conn.connected_at,
+                # 🔧 事务#3398：真实在线状态（原先硬编码 connected=True 导致
+                # /api/nest/list 永远报在线，掩盖假死连接）
+                "connected": conn.is_alive(),
+                "last_activity": conn.last_activity,
             })
         return result
     
@@ -775,10 +830,13 @@ async def _handle_forward_request(websocket, forward_msg):
     if nest_name:
         conn = manager.get_connection(nest_name)
         if not conn:
+            # 🔧 事务#3398：附结构化 error_code，客户端据此对"目标 nest 明确
+            # 不可用"采用短重试快速失败，而非死等 10 分钟。
             await websocket.send(json.dumps({
                 "type": "error",
+                "error_code": "nest_not_connected",
                 "error": f"nest '{nest_name}' 未连接（可用: "
-                         + ", ".join(c.display_key for c in manager._connections) + ")",
+                         + ", ".join(c.display_key for c in manager._connections) + "）",
             }, ensure_ascii=True))
             await websocket.close()
             return
@@ -788,6 +846,7 @@ async def _handle_forward_request(websocket, forward_msg):
     if not conn:
         await websocket.send(json.dumps({
             "type": "error",
+            "error_code": "nest_not_connected",
             "error": "没有可用的 nest 连接",
         }, ensure_ascii=True))
         await websocket.close()
@@ -1007,8 +1066,13 @@ async def start_nest_server(host: str = "0.0.0.0", port: int = DEFAULT_NEST_PORT
     async with websockets.serve(
         _handle_nest_connection, host, port,
         max_size=50 * 1024 * 1024,  # 50MB，允许截屏等大消息通过（默认1MB太小）
-        ping_interval=None,  # 禁用自动ping，由应用层心跳保活（WSL等虚拟网络环境TCP连接易断）
-        ping_timeout=None,   # 禁用ping超时
+        # 🔧 事务#3398：启用 ping/pong 健康检测（原先禁用导致对端主机离线后
+        # 连接假死残留数小时、事务请求全部超时"卡死无反应"）。
+        # 20s 间隔 + 10s pong 超时：正常网络 pong 毫秒级返回，绝不会误杀健康
+        # 连接（含 WSL 虚拟网络）；假死连接最迟约 30s 被关闭并 unregister，
+        # 与 nest 连接器侧 10s 心跳节奏（server.py）保持一致的快速检测语义。
+        ping_interval=NEST_PING_INTERVAL,
+        ping_timeout=NEST_PING_TIMEOUT,
     ):
         logger.info(f"Nest server listening on {host}:{port}")
         # 永远等待，直到被取消

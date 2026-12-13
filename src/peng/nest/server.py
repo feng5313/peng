@@ -289,7 +289,7 @@ class NestConnector:
                         # 主消息循环
                         # 🔧 使用 asyncio.wait 同时等待消息和 stop_event，确保 Ctrl+C 能响应
                         # websockets 16.x 兼容：recv() 在连接关闭时可能返回空或抛异常
-                        # 🔧 添加 15秒超时心跳，防止 WSL/Hyper-V 等虚拟网络环境杀空闲 TCP 连接
+                        # 🔧 事务#3398：心跳节奏 10s（风主要求：心跳10秒失败即自动重启）
                         _last_heartbeat = time.time()
                         try:
                             while self._running and not stop_event.is_set():
@@ -299,7 +299,7 @@ class NestConnector:
                                 
                                 done, pending = await asyncio.wait(
                                     {recv_task, stop_task},
-                                    timeout=15,  # 最多等15秒，超时发心跳
+                                    timeout=10,  # 最多等10秒，超时发心跳（事务#3398：15→10）
                                     return_when=asyncio.FIRST_COMPLETED,
                                 )
                                 
@@ -314,12 +314,26 @@ class NestConnector:
                                 if stop_event.is_set() or not self._running:
                                     break
                                 
-                                # 🔧 每15秒发送应用层心跳，防止虚拟网络环境杀空闲TCP连接
+                                # 🔧 每10秒发送应用层心跳，防止虚拟网络环境杀空闲TCP连接
                                 now = time.time()
-                                if now - _last_heartbeat >= 15:
+                                if now - _last_heartbeat >= 10:
                                     _last_heartbeat = now
                                     try:
-                                        await ws.ping()
+                                        # 🔧 事务#3398：心跳 pong 必须带超时保护！
+                                        # websockets 的 ping() 返回"等待对应 pong"的 Future，
+                                        # 原先裸 await ws.ping() 在对端假死（主机网络黑洞/
+                                        # 半开连接/对端重启后 TCP 无响应）时**永久挂起**：
+                                        # pong 永不到达且无超时 → 主循环卡死在心跳上，
+                                        # 不再 recv 消息也不会 break 进重连分支——
+                                        # 这就是 epyc nest 自动重连失效、必须手动重启
+                                        # 才能恢复的根因。加 10s 超时后，最迟约 20s
+                                        # 即判定假死并断开进入自动重连循环。
+                                        await asyncio.wait_for(ws.ping(), timeout=10)
+                                    except asyncio.TimeoutError:
+                                        logger.warning(
+                                            "nest 心跳 pong 超时(10s)，判定连接假死，断开重连"
+                                        )
+                                        break
                                     except Exception:
                                         break
                                 

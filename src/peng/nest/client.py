@@ -33,6 +33,15 @@ _RETRY_HEARTBEAT_INTERVAL = 25  # 每 25 秒写一次 output 心跳，防止任�
 _RETRY_MAX_ATTEMPTS = 20  # 最大重试次数（20次 × 最长30s退避 ≈ 上限约10分钟）
 _RETRY_MAX_TOTAL_SECONDS = 600  # 重试总时长上限（秒）
 
+# 🔧 事务#3398：目标 nest 明确未连接（error_code=nest_not_connected）时的短重试上限
+# 场景：epyc 等远程 nest 主机离线（Windows 睡眠/断网/网络黑洞），hub 已确认其不在
+# 连接列表。此时沿用 600s/20次 长重试毫无意义——nest 可能数小时后才恢复，事务会
+# "卡死无反应"整整10分钟才报错。短上限既覆盖 nest 短暂重启（进程重启通常<30s），
+# 又能在确认不可达后快速失败，让大模型及时感知并决策（改用本地/暂停/通知用户）。
+_NEST_OFFLINE_MAX_ATTEMPTS = 5
+_NEST_OFFLINE_MAX_TOTAL_SECONDS = 90
+_NEST_OFFLINE_ERROR_CODE = "nest_not_connected"
+
 # 全局默认 nest 名称
 _default_nest_name: str | None = None
 
@@ -154,7 +163,13 @@ async def _forward_via_server(
 
             if resp_data.get("type") == "error":
                 # bridge 层面错误（如"没有可用的 nest 连接"）→ 连接错误，可重试
-                raise NestError(resp_data.get("error", "转发请求失败"))
+                # 🔧 事务#3398：透传 hub 附带的结构化 error_code（如
+                # nest_not_connected），供 _forward_with_retry 区分
+                # "目标 nest 明确不可用"与"短暂断连"采用不同重试上限
+                raise NestError(
+                    resp_data.get("error", "转发请求失败"),
+                    code=resp_data.get("error_code") or "NEST_ERROR",
+                )
 
             # nest 返回的响应（即使包含业务 error 字段，也是正常响应）
             return NestResponse.from_dict(resp_data)
@@ -293,13 +308,22 @@ async def _forward_with_retry(
 
         elapsed = time.monotonic() - start_time
 
+        # 🔧 事务#3398：按错误类型选择重试上限——目标 nest 明确未连接
+        # （hub 确认其不在连接列表，nest 主机可能离线数小时）时用短上限
+        # 快速失败，避免事务"卡死无反应"死等10分钟；短暂断连/正在关闭等
+        # 不确定错误仍用长重试上限，保护"不丢失大模型重要信息"的设计初衷。
+        is_nest_offline = getattr(error, "code", None) == _NEST_OFFLINE_ERROR_CODE
+        max_attempts = _NEST_OFFLINE_MAX_ATTEMPTS if is_nest_offline else _RETRY_MAX_ATTEMPTS
+        max_total = _NEST_OFFLINE_MAX_TOTAL_SECONDS if is_nest_offline else _RETRY_MAX_TOTAL_SECONDS
+
         # 🔧 事务#1737: 重试必须有上限——确定性失败（如响应超过WebSocket帧上限
         # 触发 code=1009 断连）会导致"重连→重发→再超限"无限死循环，
         # 把整个nest打挂且调用方永久卡死。达到上限后抛错让调用方感知失败。
-        if attempt >= _RETRY_MAX_ATTEMPTS or elapsed >= _RETRY_MAX_TOTAL_SECONDS:
+        if attempt >= max_attempts or elapsed >= max_total:
             raise NestError(
                 f"nest 请求重试 {attempt} 次后放弃(已用 {elapsed:.0f}s, "
-                f"上限 {_RETRY_MAX_ATTEMPTS} 次/{_RETRY_MAX_TOTAL_SECONDS}s): {error}"
+                f"上限 {max_attempts} 次/{max_total}s): {error}",
+                code=getattr(error, "code", "NEST_ERROR"),
             )
 
         # 计算下一次重试延迟（指数退避：1, 2, 4, 8, 16, 30, 30, ...）

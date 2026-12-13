@@ -121,8 +121,10 @@ async def get_nest_list() -> dict[str, Any]:
                     "name": conn_info.get("display_name", conn_info["name"]),
                     "host": conn_info.get("hostname", ""),
                     "port": 8899,
-                    "connected": True,
-                    "connected_at": conn_info["connected_at"],
+                    # 🔧 事务#3398：connected 用真实健康状态（原先硬编码 True，
+                    # 对端主机离线后连接假死，API 仍报在线，掩盖"卡死"根因）
+                    "connected": conn_info.get("connected", True),
+                    "connected_at": conn_info.get("connected_at"),
                     "hostname": conn_info.get("hostname", ""),
                     "platform": conn_info.get("platform", ""),
                     "linux_id": conn_info.get("linux_id", ""),
