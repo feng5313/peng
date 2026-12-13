@@ -145,10 +145,24 @@ _QUOTA_RESET_CONTEXT_RE = re.compile(
 
 #: 时长单位 → 秒
 _QUOTA_DURATION_UNITS: dict[str, int] = {
-    "hours": 3600, "hour": 3600, "hrs": 3600, "hr": 3600, "h": 3600,
-    "minutes": 60, "minute": 60, "mins": 60, "min": 60, "m": 60,
-    "seconds": 1, "second": 1, "secs": 1, "sec": 1, "s": 1,
-    "小时": 3600, "分钟": 60, "秒": 1,
+    "hours": 3600,
+    "hour": 3600,
+    "hrs": 3600,
+    "hr": 3600,
+    "h": 3600,
+    "minutes": 60,
+    "minute": 60,
+    "mins": 60,
+    "min": 60,
+    "m": 60,
+    "seconds": 1,
+    "second": 1,
+    "secs": 1,
+    "sec": 1,
+    "s": 1,
+    "小时": 3600,
+    "分钟": 60,
+    "秒": 1,
 }
 
 #: 跨进程额度/冷却状态惰性刷新窗口（秒，事务#2666）：其他 runner 进程落盘的
@@ -1502,7 +1516,7 @@ class LLMPromptsConfig(BaseModel):
     # 工具返回结果字节数超过 compact_hint_threshold（provider级可配，默认1024）时
     # 追加此提示，模型确认结果毫无用处时调用compact工具清理以节省上下文空间。
     # 🔧 事务#2521：{size} 为该结果的字符数，提示模型权衡精简收益
-    compact_hint: str = "\n 返回结果较长（{size}字符），如果无用或可以用总结大幅精简，请用compact工具清理或精简，id {compact_id}，尽量节省上下文空间！"
+    compact_hint: str = "\n 返回结果较长（{size}字符），如果无用或可以用总结大幅精简，必须**立刻用compact工具清理或精简**，id {compact_id}，尽量节省上下文空间！"
 
 
 class LLMConfig(BaseModel):
@@ -1696,9 +1710,7 @@ class LLMConfig(BaseModel):
             result.extend(tier)
         return result
 
-    def get_shifts(
-        self, *, balanced: bool = True, task_id: int | None = None
-    ) -> list[str]:
+    def get_shifts(self, *, balanced: bool = True, task_id: int | None = None) -> list[str]:
         """获取轮换列表（自动从 providers 中获取所有启用的且非vision-only的，按priority降序排序）
 
         不再需要手动配置 shifts 列表，自动从 llm.providers 中获取所有 enable=true 且 vision!="only" 的 provider。
@@ -2120,7 +2132,10 @@ class LLMConfig(BaseModel):
         if not failed_file or not failed_file.exists():
             return
         now = time.time()
-        if now - float(getattr(self, "_failed_reload_at", 0.0) or 0.0) < FAILED_PROVIDERS_RELOAD_TTL:
+        if (
+            now - float(getattr(self, "_failed_reload_at", 0.0) or 0.0)
+            < FAILED_PROVIDERS_RELOAD_TTL
+        ):
             return
         self._failed_reload_at = now
         try:
@@ -2134,8 +2149,7 @@ class LLMConfig(BaseModel):
             }
             merged = self._merge_failed_records(mem_serial, file_data)
             self.failed_providers = {
-                p: FailureInfo.from_dict(v) if isinstance(v, dict) else v
-                for p, v in merged.items()
+                p: FailureInfo.from_dict(v) if isinstance(v, dict) else v for p, v in merged.items()
             }
         except Exception as e:
             logger.debug(f"[LLMConfig] 跨进程失败/额度状态刷新失败(忽略): {e}")
@@ -2431,8 +2445,7 @@ class LLMConfig(BaseModel):
         status = task.get("status")
         if status not in ("running", "accepting"):
             logger.info(
-                f"[LLMConfig] 事务#{task_id} 状态={status}（暂停/取消），"
-                f"结束 {provider} 额度等待"
+                f"[LLMConfig] 事务#{task_id} 状态={status}（暂停/取消），结束 {provider} 额度等待"
             )
             return True
         pid = task.get("process_id")
@@ -2474,7 +2487,9 @@ class LLMConfig(BaseModel):
         now = time.time()
         info = self._get_failure_info(provider)
         if info is None:
-            info = FailureInfo(failure_count=0, last_failure_time=now, cooldown=self.default_cooldown)
+            info = FailureInfo(
+                failure_count=0, last_failure_time=now, cooldown=self.default_cooldown
+            )
 
         info.failure_count += 1
         info.last_failure_time = now
@@ -2526,9 +2541,12 @@ class LLMConfig(BaseModel):
             if not cfg.enable or cfg.is_vision_only():
                 continue
             try:
-                if rate_domain_key(
-                    {"base_url": cfg.base_url, "api_key": cfg.api_key, "provider": name}
-                ) == domain:
+                if (
+                    rate_domain_key(
+                        {"base_url": cfg.base_url, "api_key": cfg.api_key, "provider": name}
+                    )
+                    == domain
+                ):
                     names.append(name)
             except Exception:  # pragma: no cover
                 continue
@@ -3295,7 +3313,9 @@ class LLMConfig(BaseModel):
             # 也不发起注定400超限的请求（换到能力不足的provider同样必然失败）。
             # 排序优先级：能力足够且未阻塞 → 能力足够但阻塞（等待）→ 全能力不足
             # 时兜底能力最大者（走既有400→压缩/重启自愈链路）。
-            capable = [p for p in enabled_providers if self._context_capacity_ok(p, min_context_tokens)]
+            capable = [
+                p for p in enabled_providers if self._context_capacity_ok(p, min_context_tokens)
+            ]
             capable_unblocked = [p for p in capable if self.blocked_remaining(p) <= 0]
             _prev_target = target_provider
             if capable_unblocked:
