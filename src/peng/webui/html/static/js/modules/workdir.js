@@ -178,15 +178,23 @@ function _renderWorkdirHistory(filter) {
     return;
   }
   const current = (state.remoteNest ? state.remoteNestRoot : state.workdir) || '';
-  const normalizedCurrent = _stripTrailingPathSep(current);
+  // 🔧 事务#3414：高亮比较统一斜杠方向——存储值（可能反斜杠）与当前值（远程分支为
+  // 正斜杠）方向不同时，原直接比较会误判为不同路径导致当前项高亮失效
+  const normalizedCurrent = _stripTrailingPathSep(current).replace(/\\/g, '/');
   for (const p of matched) {
+    // 🔧 事务#3414：按路径自身风格显示——Windows 风格路径（盘符/UNC开头）统一
+    // 反斜杠，POSIX 路径保持正斜杠（存量正斜杠Windows数据在此兜底转换）
+    const display = typeof toPathStyleDisplay === 'function' ? toPathStyleDisplay(p) : p;
     const item = document.createElement('div');
     item.className = 'workdir-history-item';
-    if (normalizedCurrent && _stripTrailingPathSep(p) === normalizedCurrent) {
+    if (
+      normalizedCurrent &&
+      _stripTrailingPathSep(p).replace(/\\/g, '/') === normalizedCurrent
+    ) {
       item.classList.add('current');
     }
-    item.textContent = p;
-    item.title = p;
+    item.textContent = display;
+    item.title = display;
     // mousedown（先于blur/selectstart）触发选择，保证焦点不离开输入框
     item.addEventListener('mousedown', (e) => {
       e.preventDefault();
@@ -219,13 +227,15 @@ function _toggleWorkdirHistoryList(open) {
 
 /**
  * 从历史列表选择工作目录：填入输入框并验证生效（确认时机，写历史）
+ * 🔧 事务#3414：回填显示按路径自身风格（Windows 风格→反斜杠），与列表显示一致；
+ * 生效仍传原始存储值（validateAndSetWorkdir 内部各分支自行兼容斜杠方向）
  * @param {string} path - 历史路径
  */
 function _selectWorkdirFromHistory(path) {
   _toggleWorkdirHistoryList(false);
   const workdirInput = document.getElementById('workdir-input');
   if (workdirInput) {
-    const displayPath = typeof toNativeDisplayPath === 'function' ? toNativeDisplayPath(path) : path;
+    const displayPath = typeof toPathStyleDisplay === 'function' ? toPathStyleDisplay(path) : path;
     if (displayPath !== workdirInput.value) {
       workdirInput.value = displayPath;
     }

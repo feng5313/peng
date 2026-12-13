@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import traceback
 from pathlib import Path
@@ -110,8 +111,29 @@ def _save_workdir_to_config(workdir: str, config_path: Path | None = None) -> bo
     except Exception as e:
         logger.error(f"保存工作目录到配置失败: {e}\n{traceback.format_exc()}")
         return False
-# 🔧 事务#3360：工作目录下拉框历史记录上限（按最近使用排序）
+# 🔧 事务#3414：工作目录下拉框历史记录上限（按最近使用排序）
 WORKDIR_HISTORY_LIMIT = 10
+
+# 🔧 事务#3414：Windows 盘符路径前缀（如 D:、C:\、e:/）
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _to_windows_style(p: str) -> str:
+    """Windows 风格路径（盘符/UNC 开头）统一为反斜杠分隔，其余路径原样返回
+
+    🔧 事务#3414：历史列表跨 nest 共享（本地 Linux POSIX 路径与远程 Windows
+    盘符/UNC 路径混合存储），必须按"路径自身风格"而非服务器平台判断，
+    避免把 /mnt/... 等 POSIX 路径误转为 \\mnt\\...。
+    幂等：无正斜杠时 replace 无操作；混合斜杠（D:\\work/feng）一并统一。
+    """
+    if _WIN_DRIVE_RE.match(p) or p.startswith("\\\\") or p.startswith("//"):
+        return p.replace("/", "\\")
+    return p
+
+
+def _sanitize_workdir_history(history: list) -> list[str]:
+    """历史工作目录出口统一：Windows 风格路径反斜杠化（幂等，兼容存量正斜杠数据）"""
+    return [_to_windows_style(h) for h in history if isinstance(h, str) and h]
 
 
 def _normalize_workdir_path(p: str) -> str:
@@ -120,11 +142,14 @@ def _normalize_workdir_path(p: str) -> str:
     去除首尾空白与引号（用户输入/文件浏览器拼接可能带入引号污染），
     去除尾部斜杠（与后端 Path.resolve() 无尾分隔符结果保持一致；
     Windows 盘符根 'D:/' 剥离为 'D:'，与前端 _stripTrailingPathSep 行为一致）。
+    🔧 事务#3414：Windows 风格路径统一反斜杠——历史写入三入口斜杠方向不一致
+    （save_only/远程nest分支存正斜杠，本地Windows分支 resolve() 存反斜杠），
+    导致历史列表混杂，此处为写入统一根治点。
     """
     p = p.strip().strip('"\'').strip()
     while len(p) > 1 and p[-1] in ('/', '\\'):
         p = p[:-1].strip()
-    return p
+    return _to_windows_style(p)
 
 
 def _update_workdir_history(workdir: str) -> list[str]:
@@ -138,7 +163,9 @@ def _update_workdir_history(workdir: str) -> list[str]:
         config = _load_webui_json()
         if "webui" not in config:
             config["webui"] = {}
-        existing = [h for h in config["webui"].get("workdir_history", []) if isinstance(h, str)]
+        # 🔧 事务#3414：存量历史先统一 Windows 风格，与新写入（反斜杠）同构比较，
+        # 使 'D:/a'（旧存量）与 'D:\\a'（新写入）正确去重合并为一条
+        existing = _sanitize_workdir_history(config["webui"].get("workdir_history", []))
         if workdir and existing and existing[0] == workdir and len(existing) <= WORKDIR_HISTORY_LIMIT:
             return existing
         history = [h for h in existing if h != workdir]
@@ -344,9 +371,10 @@ async def set_workdir(
         if record_history:
             return SetWorkdirResponse(success=True, path=path, history=_update_workdir_history(path))
         config = _load_webui_json()
-        current_history = [
-            h for h in config.get("webui", {}).get("workdir_history", []) if isinstance(h, str)
-        ][:WORKDIR_HISTORY_LIMIT]
+        # 🔧 事务#3414：出口统一 Windows 风格（存量正斜杠数据兼容），与记录分支返回值同构
+        current_history = _sanitize_workdir_history(
+            config.get("webui", {}).get("workdir_history", [])
+        )[:WORKDIR_HISTORY_LIMIT]
         return SetWorkdirResponse(success=True, path=path, history=current_history)
 
     nest_conn = _get_selected_nest_conn(nest)
@@ -460,9 +488,10 @@ async def get_config() -> dict[str, Any]:
             "themes": webui_themes,
             "workdir": current_workdir,
             # 🔧 事务#3360：历史工作目录（MRU排序，最多10条），从 data/webui.json 覆盖层读取
-            "workdir_history": [
-                h for h in overlay_webui.get("workdir_history", []) if isinstance(h, str)
-            ][:WORKDIR_HISTORY_LIMIT],
+            # 🔧 事务#3414：出口统一 Windows 风格（存量正斜杠数据兼容，Windows路径显示反斜杠）
+            "workdir_history": _sanitize_workdir_history(
+                overlay_webui.get("workdir_history", [])
+            )[:WORKDIR_HISTORY_LIMIT],
             "xterm": webui_config.get("xterm", {"scrollback": DEFAULT_OUTPUT_HISTORY_LIMIT}),
             "content_trunc_lines": webui_config.get("content_trunc_lines", 10),
             "content_trunc_chars": webui_config.get("content_trunc_chars", 300),

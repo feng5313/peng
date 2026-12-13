@@ -57,6 +57,24 @@ function toNativeDisplayPath(path) {
   return path;
 }
 
+/**
+ * 按路径自身风格转换为显示格式：Windows 风格路径（盘符 D:/、UNC \\\\ 或 // 开头）
+ * 统一显示为反斜杠，POSIX 路径（/mnt/...）保持正斜杠。
+ * 🔧 事务#3414：与 toNativeDisplayPath（按"当前nest平台"转换）不同，本函数按
+ * "路径本身"判断——历史列表跨nest混合存储（Linux本地 + Windows远程的路径并存），
+ * 按当前平台一刀切会把 POSIX 路径误转为 \\mnt\\...、或在 Linux nest 下漏转
+ * Windows 路径，导致历史列表斜杠方向混杂。
+ * @param {string} path - 存储格式路径（正/反斜杠均可能）
+ * @returns {string} 按路径自身风格的显示格式
+ */
+function toPathStyleDisplay(path) {
+  if (!path) return path;
+  if (/^[A-Za-z]:/.test(path) || path.startsWith('\\\\') || path.startsWith('//')) {
+    return path.replace(/\//g, '\\');
+  }
+  return path;
+}
+
 // ==================== 加载状态 ====================
 
 function setLoading(loading) {
