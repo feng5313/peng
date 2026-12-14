@@ -100,6 +100,17 @@ def _save_workdir_to_config(workdir: str, config_path: Path | None = None) -> bo
         # 🔧 事务#2435：写入前清理首尾空白（该值作为消息/事务workdir的兜底默认值，
         # 带尾部空格会污染后续所有未显式指定workdir的消息和事务，导致daemon等工具失败）
         workdir = workdir.strip()
+        # 🔧 事务#3420：写入侧平台验证——拒绝跨平台路径写入本地兜底默认值。
+        # 场景：前端 save_only（blur/nest 切换确认）会把远程 nest 路径（如 epyc 的
+        # D:/work/fcc）传入，若无此验证会写入 webui.workdir；fly 重启时
+        # _init_workdir 在 Linux 上把 D:/work/fcc 当相对路径拼接到项目根并 chdir
+        # 到错误目录。远程 nest 路径的记录应只进 workdir_history（事务#3414 设计）。
+        if not _is_local_platform_path(workdir):
+            logger.warning(
+                f"拒绝保存非本地平台路径到 webui.workdir: {workdir}"
+                f"（远程 nest 路径不应作为本地工作目录兜底默认值）"
+            )
+            return False
         config = _load_webui_json()
         if "webui" not in config:
             config["webui"] = {}
@@ -111,11 +122,35 @@ def _save_workdir_to_config(workdir: str, config_path: Path | None = None) -> bo
     except Exception as e:
         logger.error(f"保存工作目录到配置失败: {e}\n{traceback.format_exc()}")
         return False
-# 🔧 事务#3414：工作目录下拉框历史记录上限（按最近使用排序）
-WORKDIR_HISTORY_LIMIT = 10
+
 
 # 🔧 事务#3414：Windows 盘符路径前缀（如 D:、C:\、e:/）
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _is_local_platform_path(p: str) -> bool:
+    """判断路径是否当前服务器平台的合法本地绝对路径
+
+    🔧 事务#3420：webui.workdir 是本地 WebUI 启动工作目录（_init_workdir 会
+    chdir）+ 消息/事务 workdir 兜底默认值，必须是本平台可解析的绝对路径。
+    跨平台路径（POSIX 服务器上的 Windows 盘符/UNC 路径，Windows 服务器上的
+    POSIX 路径）一旦写入：
+    - fly 重启时 Path.resolve() 会把它当相对路径拼接到进程 cwd（项目根），
+      生成 "/项目根/D:/work/fcc" 这类垃圾目录且 is_dir() 通过后 chdir 成功；
+    - 运行时作为兜底默认值污染后续未显式指定 workdir 的消息/事务。
+    判定规则（按路径自身风格而非调用方）：
+    - Windows 风格（盘符/UNC 双反斜杠/双正斜杠开头）：仅 Windows 服务器合法；
+    - POSIX 风格（单 / 开头）：仅 POSIX 服务器合法；
+    - 相对路径：一律不合法（兜底默认值必须绝对路径）。
+    """
+    p = p.strip()
+    if not p:
+        return False
+    if _WIN_DRIVE_RE.match(p) or p.startswith("\\\\") or p.startswith("//"):
+        return os.name == "nt"
+    if p.startswith("/"):
+        return os.name == "posix"
+    return False
 
 
 def _to_windows_style(p: str) -> str:
@@ -401,8 +436,12 @@ async def set_workdir(
         return SetWorkdirResponse(success=False, error="工作目录不能为空")
 
     if save_only:
-        _save_workdir_to_config(path)
-        _current_workdir = path
+        # 🔧 事务#3420：_save_workdir_to_config 已加平台验证（远程 nest 路径拒绝
+        # 写入）；此处运行时兜底默认值 _current_workdir 同样只在保存成功时更新，
+        # 防止远程路径（如 epyc 的 D:/work/fcc）污染本会话消息/事务的 workdir 兜底
+        saved = _save_workdir_to_config(path)
+        if saved:
+            _current_workdir = path
         # 🔧 事务#3360：save_only 无路径校验，仅确认时机（blur/历史选择/nest切换，
         # 前端显式 record_history=true）记录历史，防止输入防抖中间态文本污染历史；
         # 未记录时仍返回当前历史供前端刷新显示

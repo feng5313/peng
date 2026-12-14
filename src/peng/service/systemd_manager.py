@@ -98,10 +98,18 @@ StartLimitIntervalSec=60
 KillMode=mixed
 KillSignal=SIGKILL
 TimeoutStopSec=2
+# 🔧 事务#3420：OOM 只杀超限进程本身，不连坐整个 cgroup 内其他进程
+# （曾因 fly 主进程被 OOM 杀导致 systemd SIGKILL 连杀 nest/runner，全部事务中断）
+OOMPolicy=continue
 
 # 环境变量
 Environment=PATH={path_env}
 Environment=PYTHONIOENCODING=utf-8
+# 🔧 事务#3420：限制 glibc malloc arena 数量。
+# 实测 fly 主进程因多线程高频分配产生 387 个 64MB arena（合计 24.5GB RSS，
+# Python 侧活跃对象远小于此），arena 满后不归还 OS，最终触发系统级 OOM。
+# MALLOC_ARENA_MAX=2 将碎片上限约束在 ~128MB，配合进程内定期 malloc_trim 归还。
+Environment=MALLOC_ARENA_MAX=2
 
 # 标准输出和错误日志
 StandardOutput=journal

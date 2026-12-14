@@ -324,6 +324,15 @@ def _init_workdir() -> None:
         workdir = config.webui.workdir
 
         if workdir:
+            # 🔧 事务#3420：读取侧防御——跨平台脏数据（如远程 epyc nest 的
+            # Windows 盘符路径 D:/work/fcc）在 POSIX 上会被 Path.resolve() 当
+            # 相对路径拼接到进程 cwd（项目根），生成 "/项目根/D:/work/fcc" 垃圾
+            # 目录且 is_dir() 通过后 chdir 成功。非本地平台路径直接跳过初始化。
+            if not workdir_config._is_local_platform_path(workdir):
+                logger.warning(
+                    f"配置的工作目录非本地平台路径，跳过初始化: {workdir}"
+                )
+                return
             expanded_path = Path(workdir).expanduser().resolve()
             if expanded_path.is_dir():
                 os.chdir(str(expanded_path))
@@ -355,6 +364,15 @@ async def run_webui(
 
     # 初始化工作目录（从配置读取）
     _init_workdir()
+
+    # 🔧 事务#3420：启动内存守护（定期 malloc_trim 归还 glibc 缓存 +
+    # RSS/arena 水位监控；诊断端点见 webui/routes/system.py /api/debug/memory）
+    try:
+        from peng.ui.memory_guard import memory_guard
+
+        memory_guard.start()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"MemoryGuard 启动失败（不影响服务）: {e}")
 
     app = create_app()
 

@@ -170,6 +170,33 @@ async def get_status() -> dict[str, Any]:
     return status
 
 
+@router.get("/debug/memory")
+async def debug_memory() -> dict[str, Any]:
+    """fly 主进程内存诊断快照（🔧 事务#3420）
+
+    返回 RSS/峰值/arena 数/线程数/gc 计数等。
+    泄漏定位：先 POST /api/debug/memory/tracemalloc?enable=1 开启追踪，
+    复现泄漏场景后再查询 top 分配点，用完关闭（tracemalloc 有性能开销）。
+    """
+    from peng.ui.memory_guard import memory_guard
+
+    return memory_guard.status()
+
+
+@router.post("/debug/memory/tracemalloc")
+async def debug_memory_tracemalloc(
+    enable: bool = True, top: int = 20
+) -> dict[str, Any]:
+    """按需开关 tracemalloc 并返回 top 分配统计（定位内存泄漏点）"""
+    from peng.ui.memory_guard import memory_guard
+
+    try:
+        return memory_guard.set_tracemalloc(enabled=enable, top=min(top, 100))
+    except Exception as e:
+        logger.error(f"❌ tracemalloc 诊断失败: {e}\n{traceback.format_exc()}")
+        return {"error": str(e)}
+
+
 @router.post("/command")
 async def execute_command(request: CommandRequest) -> dict[str, Any]:
     """执行内置命令（如 /model, /msg, /task, /cmd, /cd, /clear-all-data）"""
