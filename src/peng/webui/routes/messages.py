@@ -180,6 +180,11 @@ async def create_message(request: CreateMessageRequest) -> dict[str, Any]:
 
         effective_reply_to = request.reply_to
 
+        # 🔧 事务#3436：前端显式传入的 workdir 必须透传给 create_message。
+        # 此前 request.workdir 被完全忽略（仅存入从未使用的 ui_kwargs 死代码），
+        # 消息 workdir 只能靠 config.webui.workdir 兜底；事务#3420 起远程 nest
+        # 路径（如 epyc 的 D:/work/fcc）被拒绝写入该兜底值，导致 nest=epyc 时
+        # 新消息/事务的 workdir 永远回落本地默认值（/mnt/p/feng/work/peng）。
         msg_id, msg = msg_manager.create_message(
             content=content,
             sender=get_master_name(),
@@ -187,6 +192,7 @@ async def create_message(request: CreateMessageRequest) -> dict[str, Any]:
             caller="webui",
             reply_to=effective_reply_to,
             nest=request.nest,
+            workdir=request.workdir,
         )
 
         final_chain_head_id = chain_head_id or msg_id
@@ -196,15 +202,6 @@ async def create_message(request: CreateMessageRequest) -> dict[str, Any]:
 
         # 消息创建广播已由 MessageDatabase.create_message 的 _notify_webui 统一处理
         # 不再在此处重复广播，避免前端收到两次 message_update 导致闪烁
-
-        ui_kwargs = {
-            "timeout": 300,
-            "thinking_mode": request.thinking_mode,
-            "thinking_budget": request.thinking_budget,
-            "search_enabled": request.search_enabled,
-            "model": request.model,
-            "workdir": request.workdir,
-        }
 
         return {
             "id": msg_id, "chain_head_id": final_chain_head_id, "duplicate": False,
@@ -242,6 +239,8 @@ async def reply_message(msg_id: int, request: ReplyMessageRequest) -> dict[str, 
         new_msg_id, msg = msg_manager.create_message(
             content=content, sender=get_master_name(), receiver=AGENT_NAME,
             caller="webui", reply_to=msg_id, nest=request.nest,
+            # 🔧 事务#3436：透传前端workdir（回复消息通常被链首值覆盖，链首为空时兜底）
+            workdir=request.workdir,
         )
         logger.debug(f"📬 正在回复消息 #{new_msg_id}: {content[:50]}...")
         if msg.get("is_duplicate"):
