@@ -124,6 +124,15 @@ def _save_workdir_to_config(workdir: str, config_path: Path | None = None) -> bo
         return False
 
 
+# 🔧 事务#3414：工作目录下拉框历史记录上限（按最近使用排序）
+# 🔧 事务#3427：此定义曾被事务#3420误删——模块级仍有4处引用
+# （_update_workdir_history/_sanitize_workdir_history出口/get_config等），
+# 缺失导致 get_config() NameError 进入except兜底，/api/config 返回
+# themes:{} 空主题，前端 applyMonacoTheme 提前return，peng-dark 主题
+# 未定义，Monaco编辑器回落默认白色主题。模块级常量定义严禁随上下文删除。
+WORKDIR_HISTORY_LIMIT = 10
+
+
 # 🔧 事务#3414：Windows 盘符路径前缀（如 D:、C:\、e:/）
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
