@@ -138,6 +138,53 @@ def test_no_system_message_untouched(monkeypatch):
         assert len(msgs) == 1 and msgs[0]["content"] == "ONLY_USER", mode
 
 
+# ==================== 事务#3328修复：任务上下文注入判断（_restored_from_context） ====================
+
+
+def test_restored_flag_fresh_start():
+    """fresh start：新history标志False → engine注入任务上下文/消息链"""
+    h = MessageHistory()
+    assert h._restored_from_context is False
+
+
+def test_on_mode_fresh_start_messages_nonempty_but_not_restored(monkeypatch):
+    """核心bug修复验证：on模式_prepare_prompt注入系统提示词后_messages非空，
+    但_restored_from_context仍False → engine判断注入任务上下文（原len==0判断失效）"""
+    _patch_engine_mode(monkeypatch, "on")
+    h = MessageHistory()
+    h.add_system("系统提示词")  # _prepare_prompt注入
+    assert len(h._messages) == 1  # messages非空（原判断会误判为resume）
+    assert h._restored_from_context is False  # 但标志仍False → engine注入任务上下文
+
+
+def test_restored_flag_resume_true():
+    """resume：from_str成功标志True → engine不重复注入任务上下文"""
+    h = MessageHistory()
+    ctx = json.dumps(
+        {"messages": [{"role": "user", "content": "系统提示词"}, {"role": "user", "content": "任务上下文"}]},
+        ensure_ascii=False,
+    )
+    assert h.from_str(ctx) is True
+    assert h._restored_from_context is True
+
+
+def test_restored_flag_clear_reset():
+    """clear后标志重置False（fresh start语义）"""
+    h = MessageHistory()
+    ctx = json.dumps({"messages": [{"role": "user", "content": "x"}]}, ensure_ascii=False)
+    h.from_str(ctx)
+    assert h._restored_from_context is True
+    h.clear()
+    assert h._restored_from_context is False
+
+
+def test_restored_flag_from_str_failure_stays_false():
+    """from_str失败标志保持False → engine注入任务上下文（agent走_prepare_prompt重建）"""
+    h = MessageHistory()
+    assert h.from_str("{invalid json") is False
+    assert h._restored_from_context is False
+
+
 # ==================== on模式 add_system 注入层（方案E核心语义） ====================
 
 

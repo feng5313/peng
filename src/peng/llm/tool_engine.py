@@ -512,6 +512,11 @@ class MessageHistory:
         # 保留最近8条）。供compact工具定位"上一轮迭代"（最近一批工具结果所在迭代），
         # 禁止跨多个迭代清理，只修改上下文尾部区域以保护前缀缓存
         self._iteration_marks: list[int] = []
+        # 🔧 事务#3328修复：标记history是否从task.context恢复（resume）。
+        # engine.run_stream据此判断fresh start是否需注入任务上下文/消息链——
+        # on模式_prepare_prompt已把系统提示词注入_messages[0]，原len(_messages)==0
+        # 判断失效导致任务信息丢失；恢复标志与模式无关，精确区分fresh/resume
+        self._restored_from_context: bool = False
 
     def size(self):
         return len(self._messages) + 1
@@ -1264,6 +1269,10 @@ class MessageHistory:
                 self._prompt_tokens = 0
             self.from_api_format(messages)
             self.remove_empty_tail()
+            # 🔧 事务#3328：恢复成功标记（from_api_format内clear已重置为False，
+            # 此处成功后置True）。engine.run_stream据此跳过任务上下文注入（resume
+            # 时任务信息已在context中），与system_prompt_as_user模式无关
+            self._restored_from_context = True
             return True
         except Exception as e:
             logger.debug(f"❌ ♻️ [MessageHistory] 从字符串转换历史上下文失败。{e}")
@@ -1662,6 +1671,7 @@ class MessageHistory:
         self._system_message = None
         # 迭代边界随之失效（事务#2114）
         self._iteration_marks = []
+        self._restored_from_context = False  # 🔧 事务#3328：清空后非恢复态
 
     def reset_messages_keep_stats(self) -> dict:
         """清空对话消息但保留累计统计（费用、token用量），返回新的context字典。
@@ -1677,6 +1687,7 @@ class MessageHistory:
         self._prompt_tokens = 0  # 重置当前上下文token数（统计是累计的）
         # 迭代边界随之失效（事务#2114）
         self._iteration_marks = []
+        self._restored_from_context = False  # 🔧 事务#3328：重启清空后非恢复态
         return self.to_context()
 
     # compact 时截断长参数的工具名称
@@ -4948,8 +4959,12 @@ class ToolExecutionEngine:
         self._api_format_key: tuple | None = None
         # 检测 nest+workdir 冲突并向冲突事务发送 info 提示（start/restart/resume 时均触发）
         self._check_workdir_conflicts()
-        if len(self._history._messages) == 0:
-            # 如果history为空（fresh start），获取消息上下文和事务内容
+        # 🔧 事务#3328修复：on模式_prepare_prompt已把系统提示词注入_messages[0]
+        # （user role），原len(_messages)==0的"fresh start"判断失效，导致任务信息/
+        # 消息链丢失。改用_restored_from_context标志：未恢复=fresh start（注入任务
+        # 上下文），已恢复=resume（任务信息已在context中，不重复注入）。与模式无关。
+        if not self._history._restored_from_context:
+            # fresh start（history未从context恢复），获取消息上下文和事务内容
             self._get_task_full_context(self._history)
         # 首轮迭代前预热：新进程尚未连接过provider，client临时变量（compact_threshold等）
         # 仍是__init__填入的全局默认值。按当前有效provider实时解析并更新，
