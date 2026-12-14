@@ -168,6 +168,19 @@ def test_restored_flag_resume_true():
     assert h._restored_from_context is True
 
 
+def test_restart_empty_messages_flag_false():
+    """restart场景（消息#16691）：context={"messages":[],统计}（非空dict但消息空），
+    from_str成功但_messages空 → 标志False → engine注入任务上下文。
+    修复：原from_str无条件置True导致restart后engine不注入，task content/消息链丢失"""
+    h = MessageHistory()
+    ctx = json.dumps(
+        {"messages": [], "_prompt_tokens": 5000, "_total_cost": 1.5}, ensure_ascii=False
+    )
+    assert h.from_str(ctx) is True
+    assert len(h._messages) == 0
+    assert h._restored_from_context is False  # 关键：消息空不置标志→engine注入
+
+
 def test_restored_flag_clear_reset():
     """clear后标志重置False（fresh start语义）"""
     h = MessageHistory()

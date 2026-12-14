@@ -1269,10 +1269,13 @@ class MessageHistory:
                 self._prompt_tokens = 0
             self.from_api_format(messages)
             self.remove_empty_tail()
-            # 🔧 事务#3328：恢复成功标记（from_api_format内clear已重置为False，
-            # 此处成功后置True）。engine.run_stream据此跳过任务上下文注入（resume
-            # 时任务信息已在context中），与system_prompt_as_user模式无关
-            self._restored_from_context = True
+            # 🔧 事务#3328修复：仅恢复后有实际消息才置标志。restart场景context为
+            # {"messages":[],统计}（非空dict但消息空），from_str成功但_messages空，
+            # agent判断to_api_format()空走_prepare_prompt（fresh start），engine需注入
+            # 任务上下文；若此处置True则engine不注入，导致task content/消息链丢失。
+            # 正常resume（context含消息）→_messages非空→标志True→engine不重复注入。
+            if self._messages:
+                self._restored_from_context = True
             return True
         except Exception as e:
             logger.debug(f"❌ ♻️ [MessageHistory] 从字符串转换历史上下文失败。{e}")
