@@ -2160,6 +2160,14 @@ def create_parser():
         prog="msg",
         description=f"{AGENT_NAME}的消息系统 - {MASTER_NAME}与{AGENT_NAME}的通信管道",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""全局范围控制参数（所有子命令通用，事务#3457）:
+    --begin/-b N   开始行号（从1开始）
+    --end N        结束行号
+    --head N       显示前N行
+    --tail N       显示后N行
+    --line-count   只显示总行数，不显示内容
+    （作用于子命令标准输出的行；参数写在子命令之后，如 msg list --head 5）
+""",
     )
 
     # 创建子命令解析器
