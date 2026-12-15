@@ -14,6 +14,7 @@
     task show <ID>              显示事务详情
     task tree <ID>              显示事务树
     task msg <ID>               显示消息链
+    task rules <ID>             显示事务的系统提示词（context的system消息或user第一条）
     task subtask <ID> [CONTENT] 子事务操作（无参数=显示，有内容=创建）
     task pause <ID>             暂停事务（递归暂停子事务）
     task cancel <ID>            取消事务（递归取消子事务）

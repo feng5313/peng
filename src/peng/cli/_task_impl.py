@@ -2156,6 +2156,56 @@ def cmd_context(args):
     return _cmd_field_operation(args, "context", "上下文")
 
 
+def cmd_rules(args):
+    """显示事务#<id>的系统提示词（从context获取system消息或user第一条）
+
+    🔧 事务#3328：system_prompt_as_user=on/true/yes 时无system消息，首条user
+    消息即系统提示词；off/copy模式取system消息。优先取system，无则取首条user。
+    """
+    tm = get_task_manager()
+    task = tm.get_task(args.id)
+    if not task:
+        _print_task_not_found_debug_info(args.id)
+        return 1
+
+    context_str = task.get("context") or ""
+    if not context_str:
+        print(f"事务 #{args.id} 无上下文（未启动或已清空）")
+        return 1
+
+    import json
+
+    try:
+        context_data = json.loads(context_str)
+        messages = (
+            context_data.get("messages", []) if isinstance(context_data, dict) else context_data
+        )
+    except Exception:
+        messages = []
+
+    if not messages:
+        print(f"事务 #{args.id} 上下文无消息")
+        return 1
+
+    # 优先取system消息（off/copy模式）
+    for msg in messages:
+        if msg.get("role") == "system":
+            content = _content_to_text(msg.get("content"))
+            if content:
+                print(content)
+                return 0
+    # 无system消息（on模式）：首条user消息即系统提示词
+    for msg in messages:
+        if msg.get("role") == "user":
+            content = _content_to_text(msg.get("content"))
+            if content:
+                print(content)
+                return 0
+
+    print(f"事务 #{args.id} 上下文无系统提示词或用户消息")
+    return 1
+
+
 def cmd_pause(args):
     """暂停事务（默认不联动子事务，-r/--recursive 递归暂停整棵事务树）"""
     tm = get_task_manager()
@@ -4023,6 +4073,11 @@ def build_parser():
     context_parser.add_argument("-d", "--delete", action="store_true", help="清空上下文")
     context_parser.add_argument("--file", type=str, help="从文件读取上下文内容")
     context_parser.set_defaults(func=cmd_context)
+
+    # rules 命令（事务#3328：查看事务系统提示词）
+    rules_parser = subparsers.add_parser("rules", help="显示事务的系统提示词（context的system或user第一条）")
+    rules_parser.add_argument("id", type=int, help="事务ID")
+    rules_parser.set_defaults(func=cmd_rules)
 
     # chain 命令
     chain_parser = subparsers.add_parser("chain", help="显示调用链/进程信息")
