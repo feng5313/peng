@@ -107,6 +107,7 @@ class MemoryGuard:
 
     def __init__(self) -> None:
         self._thread: threading.Thread | None = None
+        self._hotspot_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._tracemalloc_enabled = False
         self._last_status: dict = {}
@@ -122,6 +123,10 @@ class MemoryGuard:
             target=self._loop, name="memory-guard", daemon=True
         )
         self._thread.start()
+        self._hotspot_thread = threading.Thread(
+            target=self._hotspot_watch, name="memory-hotspot-watch", daemon=True
+        )
+        self._hotspot_thread.start()
         logger.info("🛡️ MemoryGuard 已启动（trim/监控周期见常量）")
 
     def stop(self) -> None:
@@ -156,6 +161,35 @@ class MemoryGuard:
                 logger.warning(f"MemoryGuard 周期任务异常: {e}")
 
     # ------------------------------------------------------------------ 诊断
+    def __auto_snapshot_hotspots(self, stats: list, rate_mb: float) -> None:
+        """分配速率激增时自动打印热点到日志（定位临时对象狂潮）"""
+        lines = [f"🚨 分配速率激增 {rate_mb:.0f}MB/s，top 分配点："]
+        for s in stats[:15]:
+            lines.append(
+                f"  {s.size / 1048576:9.2f}MB x{s.count:<9d} {s.traceback.format()[-1].strip()[:100]}"
+            )
+        logger.warning("\n".join(lines))
+
+    def _hotspot_watch(self) -> None:
+        """tracemalloc 开启期间的热点自动抓拍线程"""
+        import tracemalloc
+
+        last_peak = 0
+        while not self._stop.wait(5):
+            if not tracemalloc.is_tracing():
+                continue
+            _, peak = tracemalloc.get_traced_memory()
+            rate_mb = (peak - last_peak) / 5 / 1048576
+            last_peak = peak
+            # 🔧 事务#3420：>20MB/s 视为狂潮，立即抓拍当时存活分配热点。
+            # 狂潮进行中的快照能看到"正在分配"的代码位置（事后快照只看存活）。
+            if rate_mb > 20:
+                try:
+                    stats = tracemalloc.take_snapshot().statistics("lineno")[:15]
+                    self._auto_snapshot_hotspots(stats, rate_mb)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"热点抓拍异常: {e}")
+
     def status(self) -> dict:
         """当前内存状态快照"""
         rss = read_rss_bytes()
@@ -192,9 +226,14 @@ class MemoryGuard:
             return {"enabled": False}
         snapshot = tracemalloc.take_snapshot()
         stats = snapshot.statistics("lineno")[:top]
+        current, peak = tracemalloc.get_traced_memory()
         result = {
             "enabled": True,
-            "traced_mb": round(tracemalloc.get_traced_memory()[0] / 1048576, 1),
+            "traced_mb": round(current / 1048576, 1),
+            # 🔧 事务#3420：历史分配峰值。若 peak >> traced（如 peak=GB级而
+            # traced=MB级）即"临时对象狂潮"：海量小对象分配后立即释放，
+            # glibc 将 free chunk 留在 arena 不归还 OS（RSS 高水位堆积）。
+            "peak_mb": round(peak / 1048576, 1),
             "top": [
                 {
                     "file": s.traceback.format()[-1].strip(),
