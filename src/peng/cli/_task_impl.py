@@ -40,6 +40,14 @@
     task metadata <ID> [meta]  事务元数据操作（无参数=显示，有内容=设置，-d=清空）
     task info <ID> [info]       事务信息操作（无参数=显示，有内容=添加，-d=清空）
     task output <filename>      显示事务输出文件内容
+
+全局范围控制参数（所有子命令通用，事务#3457）：
+    --begin/-b N   开始行号（从1开始）
+    --end N        结束行号
+    --head N       显示前N行
+    --tail N       显示后N行
+    --line-count   只显示总行数，不显示内容
+    （output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行）
 """
 
 from __future__ import annotations
@@ -3832,7 +3840,13 @@ def main():
     args = parser.parse_args()
 
     if hasattr(args, "func"):
-        return args.func(args)
+        # 全局范围控制参数（事务#3457）：output 子命令的范围作用于输出文件自身行号
+        # （cmd_output 内部原生处理），其余子命令捕获标准输出后统一过滤
+        if args.command == "output":
+            return args.func(args)
+        from peng.cli._range_args import run_with_range_filter
+
+        return run_with_range_filter(args.func, args)
 
     return 0
 
@@ -3859,6 +3873,14 @@ def build_parser():
     task restart 123 -r      递归重启事务树（包括子事务）
     task up 123              提高优先级（包括子事务）
     task down 123            降低优先级（包括子事务）
+
+全局范围控制参数（所有子命令通用）:
+    --begin/-b N   开始行号（从1开始）
+    --end N        结束行号
+    --head N       显示前N行
+    --tail N       显示后N行
+    --line-count   只显示总行数，不显示内容
+    （output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行）
         """,
     )
 
@@ -4212,16 +4234,10 @@ def build_parser():
     )
     info_parser.set_defaults(func=cmd_info)
 
-    # output 命令
+    # output 命令（范围控制参数 --begin/--end/--head/--tail/--line-count 由全局注入，
+    # 作用于输出文件自身行号，cmd_output 内部原生处理）
     output_parser = subparsers.add_parser("output", help="显示事务输出文件内容")
     output_parser.add_argument("id", type=int, help="事务ID")
-    output_parser.add_argument("--begin", "-b", type=int, help="开始行号（从1开始）")
-    output_parser.add_argument("--end", "-e", type=int, help="结束行号")
-    output_parser.add_argument("--head", type=int, help="显示前N行")
-    output_parser.add_argument("--tail", type=int, help="显示后N行")
-    output_parser.add_argument(
-        "--line-count", action="store_true", help="只显示总行数，不显示文件内容"
-    )
     output_parser.add_argument(
         "-v", "--verbose", action="store_true", help="显示完整信息（时间戳、输出源、消息、事务）"
     )
@@ -4265,6 +4281,13 @@ def build_parser():
         help='不回滚对话上下文（取消勾选"上下文"）',
     )
     rollback_parser.set_defaults(func=cmd_rollback)
+
+    # 全局范围控制参数（事务#3457）：所有子命令通用
+    # --begin/-b、--end/-e、--head、--tail、--line-count
+    # output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行
+    from peng.cli._range_args import add_range_arguments_to_subparsers
+
+    add_range_arguments_to_subparsers(parser)
 
     return parser
 

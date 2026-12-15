@@ -230,8 +230,11 @@ async def execute_command(request: CommandRequest) -> dict[str, Any]:
                 # 分离「内容」与「尾部选项」（事务#1998）：选项必须作为命令行参数传给
                 # bin/msg 才能生效（如 send 内容 --nest win11 --workdir D:\work\temp），
                 # 否则会被当作内容写进 --file 临时文件而失效。
-                msg_value_flags: tuple[str, ...] = ("--file",)
-                msg_bool_flags: tuple[str, ...] = ("-d", "--delete")
+                # 全局范围控制参数（事务#3457）：所有子命令通用，须从内容中分离为选项
+                _range_value_flags = ("--begin", "-b", "--end", "-e", "--head", "--tail")
+                _range_bool_flags = ("--line-count",)
+                msg_value_flags: tuple[str, ...] = ("--file",) + _range_value_flags
+                msg_bool_flags: tuple[str, ...] = ("-d", "--delete") + _range_bool_flags
                 if subcmd in ("send", "reply"):
                     msg_value_flags = (
                         "--from",
@@ -242,8 +245,8 @@ async def execute_command(request: CommandRequest) -> dict[str, Any]:
                         "-n",
                         "--workdir",
                         "-w",
-                    )
-                    msg_bool_flags = ()
+                    ) + _range_value_flags
+                    msg_bool_flags = _range_bool_flags
                 content, option_tokens = split_trailing_options(
                     args, msg_value_flags, msg_bool_flags
                 )
@@ -296,8 +299,11 @@ async def execute_command(request: CommandRequest) -> dict[str, Any]:
                 # 分离「内容」与「尾部选项」（事务#1998）：选项必须作为命令行参数传给
                 # bin/task 才能生效（如 subtask 1 需求 --workdir /x --prompt coder），
                 # 否则会被当作内容写进 --file 临时文件而失效。
-                task_value_flags: tuple[str, ...] = ("--file",)
-                task_bool_flags: tuple[str, ...] = ("-d", "--delete")
+                # 全局范围控制参数（事务#3457）：所有子命令通用，须从内容中分离为选项
+                _range_value_flags = ("--begin", "-b", "--end", "-e", "--head", "--tail")
+                _range_bool_flags = ("--line-count",)
+                task_value_flags: tuple[str, ...] = ("--file",) + _range_value_flags
+                task_bool_flags: tuple[str, ...] = ("-d", "--delete") + _range_bool_flags
                 if subcmd == "subtask":
                     task_value_flags = (
                         "--prompt",
@@ -307,8 +313,8 @@ async def execute_command(request: CommandRequest) -> dict[str, Any]:
                         "--creator",
                         "-c",
                         "--file",
-                    )
-                    task_bool_flags = ("--small-model",)
+                    ) + _range_value_flags
+                    task_bool_flags = ("--small-model",) + _range_bool_flags
                 content, option_tokens = split_trailing_options(
                     args, task_value_flags, task_bool_flags
                 )

@@ -26,6 +26,8 @@ import shlex
 #   - 提示词类（--prompt/-p）：取值为 ASCII 标识符形态（如 coder、task-master）
 _PATH_SHAPE = re.compile(r"[/\\]|^[A-Za-z]:|^~|^\.{1,2}$")
 _SLUG_SHAPE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+# 整数形态（事务#3457）：全局范围控制参数的取值必须为纯数字行号/行数
+_INT_SHAPE = re.compile(r"^\d+$")
 
 VALUE_SHAPE_RULES: dict[str, re.Pattern[str]] = {
     "--workdir": _PATH_SHAPE,
@@ -33,6 +35,13 @@ VALUE_SHAPE_RULES: dict[str, re.Pattern[str]] = {
     "--file": _PATH_SHAPE,
     "--prompt": _SLUG_SHAPE,
     "-p": _SLUG_SHAPE,
+    # 全局范围控制参数（事务#3457）：取值为整数行号/行数
+    "--begin": _INT_SHAPE,
+    "-b": _INT_SHAPE,
+    "--end": _INT_SHAPE,
+    "-e": _INT_SHAPE,
+    "--head": _INT_SHAPE,
+    "--tail": _INT_SHAPE,
 }
 
 

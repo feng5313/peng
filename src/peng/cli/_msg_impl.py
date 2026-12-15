@@ -36,6 +36,14 @@ master与鹏的通信管道，支持消息状态：未读 → 处理中 → 处�
     workdir      消息工作目录操作（无参数=显示，有内容=设置，-d=清空）
     archive      归档消息（归档后不在 trees 列表中显示）
     unarchive    取消归档消息
+
+  全局范围控制参数（所有子命令通用，事务#3457）：
+    --begin/-b N   开始行号（从1开始）
+    --end N        结束行号
+    --head N       显示前N行
+    --tail N       显示后N行
+    --line-count   只显示总行数，不显示内容
+    （作用于子命令标准输出的行）
 """
 
 from __future__ import annotations
@@ -2340,6 +2348,12 @@ def create_parser():
     unarchive_parser = subparsers.add_parser("unarchive", help="取消归档消息")
     unarchive_parser.add_argument("id", type=int, help="要取消归档的消息ID")
 
+    # 全局范围控制参数（事务#3457）：所有子命令通用
+    # --begin/-b、--end/-e、--head、--tail、--line-count，作用于子命令标准输出的行
+    from peng.cli._range_args import add_range_arguments_to_subparsers
+
+    add_range_arguments_to_subparsers(parser)
+
     return parser
 
 
@@ -2473,6 +2487,16 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    # 全局范围控制参数（事务#3457）：指定时捕获子命令标准输出并按范围过滤后打印
+    from peng.cli._range_args import range_requested, run_with_range_filter
+
+    if range_requested(args):
+        return run_with_range_filter(_dispatch_command, args)
+    return _dispatch_command(args)
+
+
+def _dispatch_command(args) -> int:
+    """按子命令分发到对应的 cmd 函数"""
     # 延迟导入 cli_service
     from peng.message import cli_service
 

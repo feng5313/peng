@@ -283,8 +283,11 @@ class MessageTool(Tool):
             # LLM 传入的 args 是「内容 + 尾部选项」的纯文本，选项必须从内容中分离出来
             # 作为命令行参数传给 bin/msg，否则会被当作内容写进 --file 临时文件而失效
             # （如 send 内容 --nest win11 --workdir D:\work\temp 中的 --nest/--workdir）。
-            value_flags: tuple[str, ...] = ("--file",)
-            bool_flags: tuple[str, ...] = ("-d", "--delete")
+            # 全局范围控制参数（事务#3457）：所有子命令通用，须从内容中分离为选项
+            _range_value_flags = ("--begin", "-b", "--end", "-e", "--head", "--tail")
+            _range_bool_flags = ("--line-count",)
+            value_flags: tuple[str, ...] = ("--file",) + _range_value_flags
+            bool_flags: tuple[str, ...] = ("-d", "--delete") + _range_bool_flags
             if subcmd in ("send", "reply"):
                 value_flags = (
                     "--from",
@@ -295,8 +298,8 @@ class MessageTool(Tool):
                     "-n",
                     "--workdir",
                     "-w",
-                )
-                bool_flags = ()
+                ) + _range_value_flags
+                bool_flags = _range_bool_flags
 
             temp_file = None
             hint = ""
