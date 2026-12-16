@@ -904,7 +904,7 @@ class TaskTool(Tool):
 常用功能：
 1. 显示事务树信息：tree <id>
      示例：tree 1（获取事务#1的完整树状结构信息）
-2. 获取消息树：msg <id>
+2. 获取消息树/消息链：msg <id>
      示例：msg 1（获取事务#1关联的消息链）
  3. 控制事务：pause|cancel|resume|restart|start <id> [-r]
      注意：暂停/取消/恢复/重启默认只作用于该事务自身，不联动子事务；加 -r（--recursive）才递归作用于整棵事务树。
@@ -943,6 +943,8 @@ class TaskTool(Tool):
      示例：rollback 5 R12（回滚事务#5到快照R12，需确认）
      示例：rollback 5 R12 -y（跳过确认直接回滚）
 13. 查看、修改各类属性： nest | workdir <id> [<nest> | <workdir>]
+14. 查看事务需遵守的开发规范：rules <id>
+
 注意：
 1. 参数中禁止管道操作
 2. 支持换行转义符\\n，允许在参数中使用换行符
