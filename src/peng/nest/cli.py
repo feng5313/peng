@@ -543,6 +543,7 @@ def _create_task_xml(task_name: str, command: str, args: str) -> str:
     from datetime import datetime
 
     now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    now_date = datetime.now().strftime("%Y-%m-%d")
 
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -571,16 +572,28 @@ def _create_task_xml(task_name: str, command: str, args: str) -> str:
     </IdleSettings>
   </Settings>
   <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>{now_date}T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <!-- 事务#3484：Duration 必填！Windows 注册 XML 任务时若 Repetition 缺少
+             Duration 会静默丢弃整个 Repetition（实测 query 显示 重复=每: N/A、
+             下次运行=N/A），5分钟崩溃恢复安全网完全失效。Duration 上限约 P31D，
+             超范围值（如 P10675199D）注册直接报错。故用 CalendarTrigger 每日
+             触发 + P1D 重复窗口滚动重置，等效"永久每5分钟"安全网。 -->
+        <Duration>P1D</Duration>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </CalendarTrigger>
     <LogonTrigger>
       <Enabled>true</Enabled>
       <Repetition>
         <Interval>PT5M</Interval>
-        <!-- 事务#3484：Duration 必填！Windows 注册 XML 任务时若 Repetition 缺少
-             Duration，会静默丢弃整个 Repetition（实测 schtasks /query 显示
-             重复=每: N/A、下次运行=N/A），5分钟崩溃恢复安全网完全失效，
-             epyc nest 进程卡死后 1 小时无人自动拉起。Duration 从触发时刻起算，
-             P10675199D 为 .NET/XML 最大时长（≈29k 年，等效无限重复）。 -->
-        <Duration>P10675199D</Duration>
+        <Duration>P1D</Duration>
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </LogonTrigger>
