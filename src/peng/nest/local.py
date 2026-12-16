@@ -1803,44 +1803,60 @@ class LocalExecutor:
                 },
             )
 
-        # 收集文件
-        if base_path.is_file():
-            files = [base_path]
-        else:
-            if glob_pattern:
-                files = list(base_path.rglob(glob_pattern))
+        # 回退纯 Python 扫描：rglob 全树枚举 + 逐文件同步 IO + 逐行 regex。
+        # ⚠️ 必须放线程池执行（事务#3484）：历史事故 2026-12-17 epyc 上 rg 30s
+        # 超时回退后同步扫描大目录，直接卡死事件循环 74s+，心跳停 → hub 判
+        # 假死断连(code=1006) → 进程僵死无法重连，只能人工干预恢复。
+        def _py_scan() -> tuple[list, set]:
+            # 收集文件
+            if base_path.is_file():
+                files = [base_path]
             else:
-                files = [f for f in base_path.rglob("*") if f.is_file()]
+                if glob_pattern:
+                    files = list(base_path.rglob(glob_pattern))
+                else:
+                    files = [f for f in base_path.rglob("*") if f.is_file()]
 
-        # 使用 .gitignore 过滤
-        if base_path.is_dir():
-            from peng.common.gitignore import GitIgnoreFilter
+            # 使用 .gitignore 过滤
+            if base_path.is_dir():
+                from peng.common.gitignore import GitIgnoreFilter
 
-            gitignore_filter = GitIgnoreFilter(base_path)
-            if gitignore_filter.has_gitignore:
-                files = gitignore_filter.filter_paths(files)
+                gitignore_filter = GitIgnoreFilter(base_path)
+                if gitignore_filter.has_gitignore:
+                    files = gitignore_filter.filter_paths(files)
 
-        # 搜索
-        ignore_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv"}
-        matches = []
-        files_with_matches = set()
+            # 搜索
+            ignore_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+            _matches: list[str] = []
+            _files_with_matches: set[str] = set()
 
-        for f in files:
-            if any(part in ignore_dirs for part in f.parts):
-                continue
-            try:
-                with open(f, encoding="utf-8", errors="ignore") as fh:
-                    for line_num, line_text in enumerate(fh, 1):
-                        if regex.search(line_text):
-                            files_with_matches.add(str(f))
-                            if len(matches) < max_matches:
-                                try:
-                                    rel_path = f.relative_to(base_path)
-                                except ValueError:
-                                    rel_path = f
-                                matches.append(f"{rel_path}:{line_num}:{line_text.rstrip()}")
-            except Exception:
-                continue
+            for f in files:
+                if any(part in ignore_dirs for part in f.parts):
+                    continue
+                try:
+                    with open(f, encoding="utf-8", errors="ignore") as fh:
+                        for line_num, line_text in enumerate(fh, 1):
+                            if regex.search(line_text):
+                                _files_with_matches.add(str(f))
+                                if len(_matches) < max_matches:
+                                    try:
+                                        rel_path = f.relative_to(base_path)
+                                    except ValueError:
+                                        rel_path = f
+                                    _matches.append(f"{rel_path}:{line_num}:{line_text.rstrip()}")
+                except Exception:
+                    continue
+            return _matches, _files_with_matches
+
+        try:
+            matches, files_with_matches = await asyncio.wait_for(
+                asyncio.to_thread(_py_scan), timeout=600.0
+            )
+        except asyncio.TimeoutError:
+            return NestResponse.make_error(
+                params.get("_request_id", ""),
+                f"Python回退扫描超时（600s），路径过大: {search_path}",
+            )
 
         return NestResponse.make_result(
             params.get("_request_id", ""),

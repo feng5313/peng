@@ -575,6 +575,12 @@ def _create_task_xml(task_name: str, command: str, args: str) -> str:
       <Enabled>true</Enabled>
       <Repetition>
         <Interval>PT5M</Interval>
+        <!-- 事务#3484：Duration 必填！Windows 注册 XML 任务时若 Repetition 缺少
+             Duration，会静默丢弃整个 Repetition（实测 schtasks /query 显示
+             重复=每: N/A、下次运行=N/A），5分钟崩溃恢复安全网完全失效，
+             epyc nest 进程卡死后 1 小时无人自动拉起。Duration 从触发时刻起算，
+             P10675199D 为 .NET/XML 最大时长（≈29k 年，等效无限重复）。 -->
+        <Duration>P10675199D</Duration>
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </LogonTrigger>
