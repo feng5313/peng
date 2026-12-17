@@ -213,8 +213,12 @@ def _select_vision_provider() -> dict[str, Any] | None:
         logger.warning(f"[Vision] provider {best_name} 配置不存在")
         return None
 
+    # 🔧 事务#3493：解析 provider 代理（与get_provider同源），(URL, 名称)，""=直连
+    _proxy_url, _proxy_name = llm_config.resolve_provider_proxy(prov_config)
     provider_data = {
         "provider": best_name,
+        "proxy": _proxy_url,
+        "proxy_name": _proxy_name,
         "api_key": prov_config.api_key,
         "base_url": prov_config.base_url,
         "model": prov_config.model,
@@ -305,7 +309,19 @@ async def call_vision(
 
     timeout_config = httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0)
 
-    async with httpx.AsyncClient(timeout=timeout_config, trust_env=False) as client:
+    # 🔧 事务#3493：provider级代理（scheme自动适配类型，""=直连）
+    _provider_proxy = str(provider_data.get("proxy") or "").strip()
+    if _provider_proxy:
+        logger.info(
+            f"[Vision] provider {provider_data.get('provider')} 经代理 "
+            f"{provider_data.get('proxy_name') or ''}({_provider_proxy}) 发送请求（事务#3493）"
+        )
+
+    async with httpx.AsyncClient(
+        timeout=timeout_config,
+        proxy=_provider_proxy or None,  # 事务#3493：显式代理
+        trust_env=False,  # 禁用系统代理：代理只来自provider显式配置
+    ) as client:
         try:
             response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()

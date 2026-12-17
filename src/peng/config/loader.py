@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from peng.common import jsonp as json
 from peng.common.paths import chown_to_project_owner, ensure_dir_with_owner
@@ -1281,6 +1281,69 @@ def is_provider_vision_runtime_disabled(provider_name: str) -> bool:
     return True
 
 
+# ==================== 命名代理配置（事务#3493） ====================
+
+#: 合法代理URL scheme（代理类型自动适配，无需显式type字段）
+_PROXY_SCHEMES: tuple[str, ...] = ("http", "https", "socks5", "socks5h")
+
+
+def normalize_proxy_url(url: str) -> str:
+    """🔧 事务#3493：规范化代理URL（无scheme自动补 http://，校验scheme合法）
+
+    代理类型由URL scheme自动适应：
+    - http://    HTTP代理（HTTPS流量走CONNECT隧道）
+    - https://   HTTPS代理（与代理的连接本身走TLS）
+    - socks5://  SOCKS5代理（本地DNS解析）
+    - socks5h:// SOCKS5代理（远端DNS解析，防DNS污染）
+    支持URL内嵌认证（http://user:pass@host:port）。
+    空URL返回空串（=直连）。
+
+    Raises:
+        ValueError: scheme 不在支持列表内
+    """
+    u = (url or "").strip()
+    if not u:
+        return ""
+    if "://" not in u:
+        u = "http://" + u  # 裸 host:port 写法默认按HTTP代理处理
+    scheme = u.split("://", 1)[0].lower()
+    if scheme not in _PROXY_SCHEMES:
+        raise ValueError(
+            f"代理URL scheme不支持: '{url}'（合法类型: {', '.join(_PROXY_SCHEMES)}）"
+        )
+    return u
+
+
+class ProxyConfig(BaseModel):
+    """🔧 事务#3493：命名代理配置（llm.proxies 表中按名称定义，provider.proxy 引用）
+
+    支持两种JSON写法：
+        "proxies": {"v2ray": {"url": "socks5://localhost:10808", "enable": true}}
+        "proxies": {"v2ray": "socks5://localhost:10808"}   # 字符串简写
+    默认配置提供本地 v2ray socks5 代理（见 LLMConfig.proxies 默认值）；
+    config/peng.json 与 data/peng.json 均可覆盖/新增（deep merge）。
+    """
+
+    url: str = ""
+    enable: bool = True  # false=禁用该代理（引用它的provider直连）
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_str(cls, data: Any) -> Any:
+        """字符串简写："v2ray": "socks5://..." → {"url": "socks5://..."}"""
+        if isinstance(data, str):
+            return {"url": data}
+        return data
+
+    def model_post_init(self, __context) -> None:
+        """校验代理URL scheme合法性（fail-fast，与thinking_mode校验风格一致）"""
+        normalize_proxy_url(self.url)
+
+    def effective_url(self) -> str:
+        """规范化后的代理URL（可直接作为httpx的proxy参数）"""
+        return normalize_proxy_url(self.url)
+
+
 class ProviderConfig(BaseModel):
     """单个 Provider 的配置
 
@@ -1344,6 +1407,11 @@ class ProviderConfig(BaseModel):
     icon: str = "🤖"  # Provider 图标（emoji机器人）
     priority: int = 50  # Provider 优先级（0-99，默认50，越高优先级越高）
     max_concurrent: int | None = None  # 该provider最大并发数，None时使用全局max_concurrent
+
+    # 🔧 事务#3493：代理名称（引用 llm.proxies 中定义的命名代理，如 "v2ray"），
+    # 也可直接填代理URL（含"://"或裸host:port，即含冒号时按直接URL处理）；
+    # 代理类型由URL scheme自动适配（http/https/socks5/socks5h）。None/空=直连不走代理。
+    proxy: str | None = None
 
     # 🔧 事务#2114：工具结果compact清理提示阈值（字节）。超过此字节数的工具返回结果
     # 末尾追加带唯一4位数字id的compact清理提示，模型确认结果毫无用处时可用compact工具清理。
@@ -1572,6 +1640,55 @@ class LLMConfig(BaseModel):
 
     # 多 Provider 配置（必须配置）
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
+
+    # 🔧 事务#3493：命名代理表（provider.proxy 按名称引用）。
+    # 默认提供本地 v2ray socks5 代理；config/peng.json 与 data/peng.json
+    # 可覆盖URL/新增代理（deep merge），enable=false 可按名禁用
+    proxies: dict[str, ProxyConfig] = Field(
+        default_factory=lambda: {"v2ray": ProxyConfig(url="socks5://localhost:10808")}
+    )
+
+    def model_post_init(self, __context) -> None:
+        """🔧 事务#3493：校验 provider.proxy 引用的代理必须在 llm.proxies 中定义
+
+        fail-fast（与 thinking_mode 校验风格一致）：代理名写错直接报配置错误，
+        绝不静默降级为直连——那会让需要代理的请求全部连不通且难以排查。
+        直接URL写法（含"://"或裸host:port，即含冒号）仅校验scheme合法性。
+        """
+        for name, prov in self.providers.items():
+            ref = (prov.proxy or "").strip()
+            if not ref:
+                continue
+            if ":" in ref:  # 直接URL（含"://"或裸host:port；代理名不含冒号）
+                normalize_proxy_url(ref)  # 仅校验scheme
+                continue
+            if ref not in self.proxies:
+                raise ValueError(
+                    f"provider '{name}' 的 proxy '{ref}' 未在 llm.proxies 中定义，"
+                    f"已定义的代理: {list(self.proxies.keys())}"
+                )
+
+    def resolve_provider_proxy(self, prov_config: ProviderConfig) -> tuple[str, str]:
+        """🔧 事务#3493：解析 provider 的代理配置为最终代理URL
+
+        Returns:
+            (代理URL, 代理名)：无代理时 ("", "")；命名引用返回 (规范化URL, 名称)；
+            直接URL写法返回 (URL, URL)。引用的代理 enable=false 时 ("", 名称)=直连。
+        """
+        ref = (prov_config.proxy or "").strip()
+        if not ref:
+            return "", ""
+        if ":" in ref:  # 直接URL（含"://"或裸host:port）；类型由scheme自动适配
+            return normalize_proxy_url(ref), ref
+        pc = self.proxies.get(ref)
+        if pc is None:
+            # 引用校验在 model_post_init 已 fail-fast；此处防御配置热重载竞态
+            logger.warning(f"[LLMConfig] 代理 '{ref}' 未定义（热重载竞态？），provider直连")
+            return "", ref
+        if not pc.enable:
+            logger.info(f"[LLMConfig] 代理 '{ref}' 已禁用(enable=false)，provider直连")
+            return "", ref
+        return pc.effective_url(), ref
 
     # 失败 provider 跟踪（provider_name -> FailureInfo）
     # 存储失败次数、时间戳、当前冷却时间，支持自适应冷却
@@ -2800,8 +2917,12 @@ class LLMConfig(BaseModel):
                     # 信息型调用（wait_for_usable=False）不等待，避免被挂住。
                     if wait_for_usable:
                         self._wait_provider_usable(locked_provider, task_id)
+                    _proxy_url, _proxy_name = self.resolve_provider_proxy(prov_config)
                     return {
                         "provider": locked_provider,
+                        # 🔧 事务#3493：代理（命名代理解析后的最终URL，""=直连）
+                        "proxy": _proxy_url,
+                        "proxy_name": _proxy_name,
                         "api_key": prov_config.api_key,
                         "base_url": prov_config.base_url,
                         "model": prov_config.model,
@@ -2907,8 +3028,12 @@ class LLMConfig(BaseModel):
                         f"上下文能力不足(请求输入~{min_context_tokens}tokens)，"
                         f"仍按配置使用，请求可能上下文超限400（事务#1807）"
                     )
+                _proxy_url, _proxy_name = self.resolve_provider_proxy(prov_config)
                 return {
                     "provider": self.current_provider,
+                    # 🔧 事务#3493：代理（命名代理解析后的最终URL，""=直连）
+                    "proxy": _proxy_url,
+                    "proxy_name": _proxy_name,
                     "api_key": prov_config.api_key,
                     "base_url": prov_config.base_url,
                     "model": prov_config.model,
@@ -3079,8 +3204,12 @@ class LLMConfig(BaseModel):
                         if _rebalance_target is None:
                             # current provider 可用，直接使用它，不切换
                             self.current_provider = current
+                            _proxy_url, _proxy_name = self.resolve_provider_proxy(prov_config)
                             result = {
                                 "provider": current,
+                                # 🔧 事务#3493：代理（命名代理解析后的最终URL，""=直连）
+                                "proxy": _proxy_url,
+                                "proxy_name": _proxy_name,
                                 "api_key": prov_config.api_key,
                                 "base_url": prov_config.base_url,
                                 "model": prov_config.model,
@@ -3365,9 +3494,15 @@ class LLMConfig(BaseModel):
         # 获取 provider 配置
         prov_config = self.providers[target_provider]
 
+        # 🔧 事务#3493：解析 provider 代理（命名代理/直接URL → 最终代理URL）
+        _proxy_url, _proxy_name = self.resolve_provider_proxy(prov_config)
+
         # 构建返回的 dict（包含所有需要的值）
         result = {
             "provider": target_provider,
+            # 🔧 事务#3493：代理（命名代理解析后的最终URL，""=直连）
+            "proxy": _proxy_url,
+            "proxy_name": _proxy_name,
             "api_key": prov_config.api_key,
             "base_url": prov_config.base_url,
             "model": prov_config.model,

@@ -1194,6 +1194,15 @@ class GLMClient:
             write=self.config.timeout_write,  # 写入超时
             pool=self.config.timeout_pool,  # 连接池超时
         )
+        # 🔧 事务#3493：provider级代理（provider.proxy 引用的命名代理/直接URL，
+        # 由 get_provider 解析为最终URL，""=直连）。类型由URL scheme自动适配
+        # （http/https/socks5/socks5h），httpx原生支持，socks5需socksio依赖。
+        _provider_proxy = str(provider_data.get("proxy") or "").strip()
+        if _provider_proxy:
+            logger.info(
+                f"[LLM] provider {self.provider} 经代理 "
+                f"{provider_data.get('proxy_name') or ''}({_provider_proxy}) 发送请求（事务#3493）"
+            )
         # 🔧 事务#2178：本次调用专属 client（旧版赋给 self._client，并发调用互相
         # 覆盖引用、生成器退出时无人关闭，每次 LLM 调用泄漏一个连接池）。
         # 局部化后由本生成器的 finally 显式关闭；self._client 保留给 close()。
@@ -1208,7 +1217,8 @@ class GLMClient:
                 "Authorization": f"Bearer {current_api_key}",
                 "Content-Type": "application/json",
             },
-            trust_env=False,  # 禁用系统代理检测，LLM API 的 base_url 已明确配置，无需走代理
+            proxy=_provider_proxy or None,  # 事务#3493：显式代理（scheme自动适配类型）
+            trust_env=False,  # 禁用系统代理检测：代理只来自provider显式配置，不吃环境变量
         )
 
         # 获取日志配置

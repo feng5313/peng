@@ -75,6 +75,12 @@
   "llm": {
     "current_provider": "z-glm5",
     "enable_fallback": true,
+    "proxies": {
+      "v2ray": {
+        "url": "socks5://localhost:10808",
+        "enable": true
+      }
+    },
     "system_prompt_as_user": true,
     "thinking_mode": "auto",
     "temperature": 0.6,

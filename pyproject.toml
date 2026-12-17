@@ -10,7 +10,7 @@ authors = [{ name = "Feng", email = "feng@example.com" }]
 dependencies = [
   # 核心依赖
   "zhipuai>=2.1.0",
-  "httpx>=0.25.0",
+  "httpx[socks]>=0.25.0",  # [socks]=socksio：事务#3493 provider级socks5代理支持
   "aiofiles>=23.0.0",
   "psycopg2-binary>=2.9.0",
   "asyncpg>=0.29.0",
