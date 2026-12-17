@@ -258,6 +258,32 @@ def _normalize_reason(reason: Any) -> str:
     return reason.replace("\\n", " ").strip()
 
 
+# === 事务#3490：info 发送者标识（事务总管特殊身份） ===
+# 事务#2 为系统事务总管（口径与 message.py / tool_engine.py / database.py 中
+# 硬编码的 #2 一致），其发出的 info 标识为「事务总管#2」，
+# 接收方注入时显示 [来自 事务总管#2]，让接收事务立刻识别指示来自总管。
+TASK_MASTER_ID = 2
+
+
+def _info_sender_tag(task_id: Any) -> str:
+    """构建 info 发送者标识：普通事务为 事务#N，事务总管#2 为 事务总管#2。
+
+    Args:
+        task_id: 调用方事务ID（None/0/非数值返回空串，调用方按无sender处理）
+    Returns:
+        发送者标识字符串（空串=无有效事务上下文）
+    """
+    try:
+        tid = int(task_id)  # 兼容 str/int 形态的上下文值
+    except (TypeError, ValueError):
+        return ""
+    if tid <= 0:
+        return ""
+    if tid == TASK_MASTER_ID:
+        return f"事务总管#{tid}"
+    return f"事务#{tid}"
+
+
 class ChecklistTool(Tool):
     """
     事务检查清单工具（ChecklistTool）
@@ -732,7 +758,7 @@ class InfoTool(Tool):
 （不会写入，也不会顺手把对方 resume 拉起）；需要唤醒请显式用 task resume/start/restart，
 需要传达内容请改用 message reply。查看(info <id>)与清空(--delete)不受此限制。
 info字段必须是普通字符串格式，支持\\n换行符。
-发送者由系统自动标识为「事务#当前事务ID」（事务#2089），接收方会看到info来源。
+发送者由系统自动标识为「事务#当前事务ID」（事务#2089，事务总管#2 标识为「事务总管#2」），接收方会看到info来源。
 常用功能：
 1. 向事务注入信息：info <task_id> <info_string>
      示例：info 1 "请暂停当前事务"
@@ -822,10 +848,9 @@ info字段必须是普通字符串格式，支持\\n换行符。
                         cmd.extend(["--workdir", str(ctx_workdir)])
                 return cmd
 
-            # 发送者标识（事务#2089）：接收方info中会显示 [来自 事务#N]
-            sender_tag = (
-                f"事务#{self.get_context('task_id')}" if self.get_context("task_id") else None
-            )
+            # 发送者标识（事务#2089）：接收方info中会显示 [来自 事务#N]；
+            # 事务#3490：事务总管#2 显示 [来自 事务总管#2]
+            sender_tag = _info_sender_tag(self.get_context("task_id")) or None
 
             # 根据info_string参数构建命令
             temp_file = None
@@ -929,7 +954,7 @@ class TaskTool(Tool):
 9. 向运行中事务注入实时提示信息：info <id> 提示信息 （🚫只能发给**正在运行**的事务，
        发给已暂停/已完成/已取消等不在运行状态的事务会被直接拒绝，不会自动把它拉起）
        示例：info 3 编辑文件后要用git diff确认是否修改正确！ （提醒事务3核对git diff结果）
-       （发送者自动标识为 事务#当前事务ID，接收方info中显示 [来自 事务#N]；
+       （发送者自动标识为 事务#当前事务ID（事务总管#2 显示 [来自 事务总管#2]），接收方info中显示 [来自 事务#N]；
         info <id> 只读查看与 info <id> -d 清空不受运行状态限制）
 10. 修改事务需求描述：content <id> <detail>  (只允许在监控子事务时使用)
       示例：content 5 修改后的需求描述内容（修改事务#5的需求描述）
@@ -1078,7 +1103,8 @@ class TaskTool(Tool):
                     )
                 ctx_task_id = self.get_context("task_id")
                 if ctx_task_id:
-                    info_sender_args = ["--sender", f"事务#{ctx_task_id}"]
+                    # 事务#3490：事务总管#2 标识为 事务总管#2
+                    info_sender_args = ["--sender", _info_sender_tag(ctx_task_id)]
 
             # 先构建命令（连同选项），便于 _build_task_cmd 判断是否需要注入上下文 workdir
             cmd = _build_task_cmd(subcmd, *option_tokens)
