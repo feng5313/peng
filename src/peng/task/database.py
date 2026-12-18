@@ -1525,9 +1525,16 @@ class TaskDatabase(metaclass=MetaSingleton):
         root_only: bool = False,
         include_archived: bool = True,
         exclude_fields: list[str] | None = None,
+        include_context: bool = False,
     ) -> list[dict[str, Any]]:
         """
         列出事务
+
+        注意：列表查询默认**不**返回 context 大字段（事务#3520 OOM 根因修复）。
+        tasks.context 全库约 482MB（completed 事务平均约 200KB/条），此前 SELECT t.* 让
+        心跳监控等 7 秒级轮询每次把数百 MB 经 libpq malloc 进内存再丢弃，造成约
+        300MB/s 的内存 churn，glibc arena 堆膨胀到 60GB 后主进程被 OOM killer 杀死。
+        需要 context 的调用方请用 get_task(id) 单条读取，或显式传 include_context=True。
 
         Args:
             status: 状态过滤
@@ -1535,7 +1542,8 @@ class TaskDatabase(metaclass=MetaSingleton):
             message_id: 消息ID过滤
             caller: 调用者过滤
             limit: 返回数量限制
-            exclude_fields: 需要从 SELECT 中排除的字段列表（如 ["context"] 避免传输大字段）
+            exclude_fields: 需要从 SELECT 中额外排除的字段列表（如 ["report"]）
+            include_context: 是否在列表结果中包含 context 大字段（默认 False）
             order: 排序方式（ASC/DESC）
             root_only: 是否只返回根事务（parent_task_id为null或0）
             include_archived: 是否包含已归档事务（根据关联消息的is_archived判断）
@@ -1576,9 +1584,12 @@ class TaskDatabase(metaclass=MetaSingleton):
         order_clause = "ASC" if order == "ASC" else "DESC"
         # 优化：去掉 LEFT JOIN messages（瓶颈#6优化，阶段一#1.6）
         # 性能优化：exclude_fields 支持排除大字段（如 context，单个可达600KB+）
-        if exclude_fields:
+        # 根因修复（事务#3520 OOM）：默认排除 context 大字段，列表场景一律不需要
+        exclude_set = set(exclude_fields or ())
+        if not include_context:
+            exclude_set.add("context")
+        if exclude_set:
             # 使用预定义的列名列表，避免每次查询 information_schema
-            exclude_set = set(exclude_fields)
             selected_columns = ", ".join(
                 f"t.{col}" for col in self._TASK_COLUMNS if col not in exclude_set
             )
