@@ -74,6 +74,7 @@ def _cjk_phrase_repeat_pattern(threshold: int):
     """编译"2-4字CJK短词组连续重复threshold次"检测正则（lru_cache缓存）"""
     return re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf]{2,4})\1{" + str(threshold - 1) + "}")
 
+
 # 🔧 事务#1959 提取为模块级常量（原为HTTP 400处理分支内的局部变量，
 # 单元测试只能维护副本、无法感知真实代码漂移）。分类命中后接入逐级清除
 # 自愈策略（多模态附件→user消息→尾部轮次），避免换provider必然重复失败。
@@ -252,6 +253,7 @@ def _stream_kept_breaker_wait(rounds: int) -> int:
         return 0
     return min(30 * (rounds - _STREAM_KEPT_BREAKER_THRESHOLD + 1), _STREAM_KEPT_WAIT_MAX_SECONDS)
 
+
 # 🔧 事务#2084：从错误消息中提取服务端声称的上下文窗口大小（tokens）。
 # 用于识别"伪上下文超标"：自研推理服务（如epyc的Strata server）在引擎
 # 未就绪/重载中时返回 "prompt (X tokens) + max tokens (Y) exceeds the
@@ -400,9 +402,7 @@ def is_service_unavailable_error(e: BaseException) -> bool:
     快速重试3次→全败→切换provider（mark_failed 30s冷却起步，服务恢复自动切回）。
     云端provider偶发连接抖动由3次快速重试窗口兜底，3次全败才切换，风险可控。
     """
-    return isinstance(
-        e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError)
-    )
+    return isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError))
 
 
 def extract_server_context_limit(err_msg: str) -> int | None:
@@ -898,11 +898,7 @@ class MessageHistory:
                 # 为空）：独立成消息并把_user_merge_floor提升到1，禁止后续恢复
                 # 及运行期的user消息合并进来（保持系统提示词独立成条，避免
                 # 与真实用户输入混合破坏"用户提示词第一项"语义）
-                if (
-                    not self._messages
-                    and not self._system_message
-                    and isinstance(content, str)
-                ):
+                if not self._messages and not self._system_message and isinstance(content, str):
                     self._messages.append({"role": "user", "content": content})
                     self._user_merge_floor = 1
                     continue
@@ -1014,14 +1010,10 @@ class MessageHistory:
                         f"[MessageHistory] 读取system_prompt_as_user配置失败(按off处理): {e}"
                     )
             if system_mode == "on":
-                result.append(
-                    {"role": "user", "content": self._system_message.get("content", "")}
-                )
+                result.append({"role": "user", "content": self._system_message.get("content", "")})
             elif system_mode == "copy":
                 result.append(self._system_message)
-                result.append(
-                    {"role": "user", "content": self._system_message.get("content", "")}
-                )
+                result.append({"role": "user", "content": self._system_message.get("content", "")})
             else:
                 result.append(self._system_message)
 
@@ -2739,8 +2731,7 @@ class ToolExecutionEngine:
             # 字符类 [STOP LOOP] 会匹配任意S/T/O/P/空格/L），跳过并警告防误报
             if _compiled.search(_SAFE_THINKING_LINE):
                 logger.warning(
-                    f"⚠️ [ToolEngine] 退化循环检测pattern过于宽泛，"
-                    f"会误报正常思考行，已跳过: {pat!r}"
+                    f"⚠️ [ToolEngine] 退化循环检测pattern过于宽泛，会误报正常思考行，已跳过: {pat!r}"
                 )
                 continue
             compiled.append(_compiled)
@@ -3308,8 +3299,7 @@ class ToolExecutionEngine:
             rejected = self._strip_rejected_attachments(history)
             if rejected > 0:
                 return (
-                    f"定向移除出错的多模态附件 {rejected} 个"
-                    f"（provider无法解码，其余有效附件保留）"
+                    f"定向移除出错的多模态附件 {rejected} 个（provider无法解码，其余有效附件保留）"
                 )
 
         while True:
@@ -3772,7 +3762,7 @@ class ToolExecutionEngine:
             self_info = (
                 f"⚠️ 冲突警告：检测到以下运行中的事务与本事务使用相同的 nest({my_nest}) 和 workdir({my_workdir})："
                 f"事务{conflict_list}。"
-                f"请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通！"
+                f"请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！"
             )
             self._workdir_conflict_warnings.append(f"\n{self_info}\n")
 
@@ -3781,7 +3771,7 @@ class ToolExecutionEngine:
                 tid = t["id"]
                 other_info = (
                     f"⚠️ 冲突警告：检测到新启动的事务#{my_task_id} 与本事务使用相同的 nest({my_nest}) 和 workdir({my_workdir})。"
-                    f"请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用task工具info子命令沟通！"
+                    f"请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！"
                 )
                 try:
                     # 事务#2089：记录发送者，接收方知道是哪个事务的冲突警告
@@ -4512,7 +4502,9 @@ class ToolExecutionEngine:
                 self._iter_snap_fail_count += 1
                 _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
                 self._iter_snap_skip_until = time.monotonic() + _backoff
-                logger.debug(f"迭代备份未生成(task#{task_id}, iter#{iteration})，{_backoff:.0f}s 后重试")
+                logger.debug(
+                    f"迭代备份未生成(task#{task_id}, iter#{iteration})，{_backoff:.0f}s 后重试"
+                )
                 return
 
             # 备份成功：更新指纹基线（全部失败时不更新，下一轮自动重试）
@@ -4989,9 +4981,7 @@ class ToolExecutionEngine:
                 sticky_provider = (warmup_task or {}).get("provider") or ""
                 if sticky_provider and sticky_provider in self.llm.config.providers:
                     self.llm.provider = sticky_provider
-                    logger.info(
-                        f"[ToolEngine] 事务#{task_id} 恢复粘性provider: {sticky_provider}"
-                    )
+                    logger.info(f"[ToolEngine] 事务#{task_id} 恢复粘性provider: {sticky_provider}")
                 self.llm.refresh_provider_vars(content=warmup_content + history.get_system())
             except Exception as e:
                 logger.debug(f"[ToolEngine] provider临时变量预热失败(忽略): {e}")
@@ -5636,7 +5626,9 @@ class ToolExecutionEngine:
                                     )
                                     break
                             except Exception as _probe_err:
-                                logger.debug(f"[ToolEngine] 可用provider探测失败(忽略): {_probe_err}")
+                                logger.debug(
+                                    f"[ToolEngine] 可用provider探测失败(忽略): {_probe_err}"
+                                )
                         remaining = deadline - time.monotonic()
                         if remaining > 0:
                             await asyncio.sleep(min(1, remaining))
@@ -5795,11 +5787,12 @@ class ToolExecutionEngine:
                             # （retry-after等）不再0.5秒高频抢流量——同样持久化硬阻塞
                             # 等待到恢复时刻，高频空转只会烧时间与token。
                             _wait_declared = (
-                                (_quota_reset_epoch - time.time())
-                                if _quota_reset_epoch
-                                else 0.0
+                                (_quota_reset_epoch - time.time()) if _quota_reset_epoch else 0.0
                             )
-                            if _quota_reset_epoch and _wait_declared > RATE_LIMIT_HAMMER_MAX_SECONDS:
+                            if (
+                                _quota_reset_epoch
+                                and _wait_declared > RATE_LIMIT_HAMMER_MAX_SECONDS
+                            ):
                                 is_rate_limited = False
                                 self._mark_provider_blocked(
                                     _quota_reset_epoch, f"限流(429)，{_quota_reset_src}"
@@ -6309,7 +6302,9 @@ class ToolExecutionEngine:
                     )
                     logger.warning(f"⚠️ [ToolEngine] 事务#{task_id} {_co_msg}")
                     get_output_manager().write_output(
-                        task_id=task_id, content=_co_msg, source="system",
+                        task_id=task_id,
+                        content=_co_msg,
+                        source="system",
                     )
                     # 置位切换标志：外层retry已重置为0，需显式failed=True触发
                     # get_provider切换到上下文能力足够的provider（事务#3202）
@@ -6397,7 +6392,10 @@ class ToolExecutionEngine:
                     _blocked_snap = self.llm.config.blocked_snapshot()
                     _blk_detail = (
                         "（额度硬阻塞："
-                        + " | ".join(f"{p}→{quota_eta_text(u)}" for p, (u, _r) in sorted(_blocked_snap.items()))
+                        + " | ".join(
+                            f"{p}→{quota_eta_text(u)}"
+                            for p, (u, _r) in sorted(_blocked_snap.items())
+                        )
                         + "）"
                         if _blocked_snap
                         else ""
@@ -6827,8 +6825,7 @@ class ToolExecutionEngine:
                     # ——模型查 schema 发现无必填字段时无从自纠，只会按原意图重复
                     # 调用，#3279 死循环根因之一）
                     _empty_tools_desc = "；".join(
-                        f"{_n}（必填字段：{'、'.join(_f)}）"
-                        for _n, _f in _empty_required.items()
+                        f"{_n}（必填字段：{'、'.join(_f)}）" for _n, _f in _empty_required.items()
                     )
                     _empty_args_hint = (
                         f"⚠️ 你上次的工具调用参数为空，无法执行：{_empty_tools_desc}。"
@@ -7267,9 +7264,7 @@ class ToolExecutionEngine:
                                     {"type": "image_url", "image_url": {"url": att["url"]}}
                                 )
                             elif mime.startswith("image/"):
-                                logger.debug(
-                                    f"[ToolEngine] 跳过多模态附件: 非位图格式 mime={mime}"
-                                )
+                                logger.debug(f"[ToolEngine] 跳过多模态附件: 非位图格式 mime={mime}")
                             elif mime.startswith("video/"):
                                 parts.append(
                                     {"type": "video_url", "video_url": {"url": att["url"]}}

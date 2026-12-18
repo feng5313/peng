@@ -154,16 +154,17 @@
           }
         }
       },
-      "z-glm5.3": {
+      "z-glm5.4": {
         "api_key": "your_key",
         "base_url": "https://open.bigmodel.cn/api/coding/paas/v4",
-        "model": "glm-5.3",
-        "small_model": "glm-5.3",
+        "model": "glm-5.4",
+        "small_model": "glm-5.4",
         "max_concurrent": 8,
         "thinking_type": "thinking",
         "reasoning_effort": "max",
         "reasoning_disabled_fallback": "low",
         "thinking_persistence": false,
+        "vision": "yes",
         "icon": "🦊",
         "enable": false,
         "priority": 96,
