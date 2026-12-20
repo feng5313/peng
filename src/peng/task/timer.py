@@ -258,6 +258,11 @@ class TaskTimer(metaclass=MetaSingleton):
             status: 任务状态（用于日志）
         """
         try:
+            # 🔧 事务#3558（消息#17184）：定时器重启 = 全新周期。根事务先删除其所有
+            # 子事务（运行中的先杀进程）、清除 checklist 和 report，再重启。
+            # 必须在 restart_task 之前：restarted 广播会让前端按重启后的子树重置输出缓存
+            reset_deleted = self.task_manager.reset_task_for_timer_restart(task_id)
+
             # 调用TaskManager的重启方法（async）
             # force=False: 禁止定时器强制杀死运行中的进程
             success = asyncio.run(
@@ -282,9 +287,20 @@ class TaskTimer(metaclass=MetaSingleton):
                     content=f"🕑 [{now[:19]}] 吉时已到...\n",
                 )
 
+                if reset_deleted:
+                    get_output_manager().write_output(
+                        task_id=task_id,
+                        source="system",
+                        content=(
+                            f"🧹 [{now[:19]}] 新周期开始：已清除上一轮的 checklist/report，"
+                            f"删除子事务 {reset_deleted} 个\n"
+                        ),
+                    )
+
                 logger.info(
                     f"[TaskTimer] 事务 #{task_id} 已重启，started_at={now}"
-                    f"（timer={timer}秒，基准时间={base_time}，状态={status}）"
+                    f"（timer={timer}秒，基准时间={base_time}，状态={status}，"
+                    f"清理子事务={reset_deleted}个）"
                 )
             else:
                 logger.error(

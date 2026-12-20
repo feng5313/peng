@@ -477,6 +477,54 @@ class TaskManager(metaclass=MetaSingleton):
             task_id=task_id, keep_context=keep_context, reason=reason, force=force
         )
 
+    def reset_task_for_timer_restart(self, task_id: int, reason: str = "定时器自动重启") -> int:
+        """
+        定时器重启根事务前的新周期清理（事务#3558，消息#17184）
+
+        对设置了定时器（timer 字段或 content 中 @timer=）的根事务，每次定时器重启
+        都是一个全新周期，上一轮周期的产物不再代表当前状态：
+        1. 删除其所有子事务：运行中的子事务先杀进程（含进程树）并清理 nest 端
+           agent-browser 会话，否则进程成为孤儿继续为已删除的事务消耗 token、写输出；
+        2. 清除 checklist 和 report：无论 restart_task 是否保留上下文都清除
+           （keep_context=True 的分支本身不清 report）。
+
+        仅处理根事务（无 parent_task_id）；子事务不设定时器，即使有也由其父事务管理。
+
+        Args:
+            task_id: 事务 ID
+            reason: 日志中的原因描述
+
+        Returns:
+            删除的子事务数量
+        """
+        task = self.db.get_task(task_id)
+        if not task or task.get("parent_task_id"):
+            return 0
+
+        descendants = self.db.get_descendants(task_id)
+        active_ids = [
+            d["id"]
+            for d in descendants
+            if d.get("status") in (TaskStatus.RUNNING.value, TaskStatus.ACCEPTING.value)
+        ]
+        # 必须在删除前执行：二者都需从 DB 读取 nest / process_id
+        for tid in active_ids:
+            self._cleanup_nest_browser(tid)
+        if active_ids:
+            self._kill_tasks_processes(
+                active_ids,
+                caller="timer_restart",
+                reason=f"事务#{task_id} {reason}，清理运行中的子事务",
+            )
+
+        deleted = self.db.delete_descendants(task_id)
+        self.db.update_task(task_id, checklist="", report="")
+        logger.info(
+            f"[TaskManager] 事务#{task_id} {reason}：新周期清理完成，"
+            f"删除子事务 {deleted} 个（其中运行中 {len(active_ids)} 个），已清除 checklist/report"
+        )
+        return deleted
+
     async def restart_task(self, task_id: int, keep_context=False, reason="", force=True) -> bool:
         """
         彻底重新开始事务

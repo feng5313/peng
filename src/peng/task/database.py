@@ -1514,6 +1514,41 @@ class TaskDatabase(metaclass=MetaSingleton):
 
         return deleted_count
 
+    def delete_descendants(self, task_id: int) -> int:
+        """
+        删除事务的所有后代事务（不含事务自身）
+
+        🔧 事务#3558：定时器重启根事务时，上一轮周期产生的子事务树已失去意义，
+        需整树删除。子事务均非根事务（parent_task_id 非空），不涉及关联消息删除。
+        与 delete_task_recursive 同样采用一次 get_descendants + 一条 SQL 批量 DELETE，
+        只广播一次 deleted（前端收到后 loadTasks 全量刷新）。
+
+        Args:
+            task_id: 事务ID（保留自身，仅删其后代）
+
+        Returns:
+            删除的事务数量
+        """
+        descendants = self.get_descendants(task_id)
+        if not descendants:
+            return 0
+
+        ids = [d["id"] for d in descendants]
+        with self._get_connection() as conn:
+            placeholders = ",".join(["%s"] * len(ids))
+            cursor = conn.execute(
+                f"DELETE FROM tasks WHERE id IN ({placeholders})",
+                ids,
+            )
+            deleted_count = cursor.rowcount
+
+        if deleted_count > 0:
+            # 以根事务ID广播（前端 deleted 处理是全量 loadTasks，不依赖ID），
+            # details 携带被删子事务ID供需要精确清理缓存的消费者使用
+            self._notify_webui("deleted", task_id, {"deleted_task_ids": ids})
+
+        return deleted_count
+
     def list_tasks(
         self,
         status: TaskStatus | str | None = None,

@@ -2027,6 +2027,15 @@ function handleTaskUpdate(data) {
     // 🔧 Task#867：事务删除 — 全量刷新事务列表
     // 消息列表的刷新由 message_update deleted 广播触发（后端已调整为先删消息再删事务）
     // 此处不再调用 loadMessages，避免在消息删除前加载到旧数据
+    // 🔧 事务#3558：details.deleted_task_ids 携带被删子事务ID（定时器重启清理子树），
+    // 顺带清除其输出/上下文缓存，避免周期性重启导致前端缓存无限累积
+    if (Array.isArray(details.deleted_task_ids)) {
+      for (const tid of details.deleted_task_ids) {
+        state.outputHistory.delete(tid);
+        state.hasMoreHistory.delete(tid);
+        _taskContextInfoCache.delete(tid);
+      }
+    }
     loadTasks();
     skipNextTasksPoll = true;
   } else if (data.action === 'archived') {
