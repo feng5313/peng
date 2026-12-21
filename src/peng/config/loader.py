@@ -1327,9 +1327,7 @@ def normalize_proxy_url(url: str) -> str:
         u = "http://" + u  # 裸 host:port 写法默认按HTTP代理处理
     scheme = u.split("://", 1)[0].lower()
     if scheme not in _PROXY_SCHEMES:
-        raise ValueError(
-            f"代理URL scheme不支持: '{url}'（合法类型: {', '.join(_PROXY_SCHEMES)}）"
-        )
+        raise ValueError(f"代理URL scheme不支持: '{url}'（合法类型: {', '.join(_PROXY_SCHEMES)}）")
     return u
 
 
@@ -1598,9 +1596,8 @@ class LLMPromptsConfig(BaseModel):
     compact_force_hint: str = (
         "⚠️  [{timestamp}] 【上下文80%提醒】事务#{task_id}上下文紧张：当前约 {current_kb}K tokens，"
         "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻用 compact 工具精简历史上下文中无用或可大幅压缩的内容"
-        "（工具结果按 id；user/assistant 消息按开头时间戳 ts+part=user/thinking/output/tool，"
-        "thinking 用同一轮 assistant 消息 output: 头部的时间戳），"
-        "迭代窗口之外的旧内容确有混淆判断风险时加 force=true（无视迭代次数限制），"
+        "必须加参数 force=true（无视迭代次数限制）（工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；"
+        "assistant 输出/思考用该轮之后最近一条带时间戳消息（工具结果或user消息）的 ts + part=thinking/output），"
         "优先清理过时/已被推翻的信息与超长工具输出，避免上下文继续膨胀触发自动压缩或重启。本提醒只发一次。"
     )
 
@@ -2412,7 +2409,10 @@ class LLMConfig(BaseModel):
         return info.unavailable_until, info.blocked_reason
 
     def cooldown_reason(self, provider: str, now: float | None = None) -> str:
-        """启发式冷却的原因文案（事务#3616）：处于冷却中（非硬阻塞）时返回最近一次失败原因，否则"""""
+        (
+            """启发式冷却的原因文案（事务#3616）：处于冷却中（非硬阻塞）时返回最近一次失败原因，否则"""
+            ""
+        )
         now = now if now is not None else time.time()
         if self.provider_blocked(provider, now) is not None:
             return ""
@@ -2600,9 +2600,7 @@ class LLMConfig(BaseModel):
                 detail = f"（最近失败：{cooldown_reason}）" if cooldown_reason else ""
                 head = f"⏳ [LLMConfig] 锁定provider {provider} 请求失败后冷却中"
                 tail = "——这是冷却等待而非卡死，暂停/取消/紧急info可立刻打断\n"
-            msg = (
-                f"{head}{detail}，等待约{fmt_wait_duration(wait_needed)}后继续{tail}"
-            )
+            msg = f"{head}{detail}，等待约{fmt_wait_duration(wait_needed)}后继续{tail}"
             get_output_manager().write_output(
                 task_id=task_id,
                 content=f"{ANSI_COLORS.get('bright_yellow')}{msg}{ANSI_COLORS.get('reset')}",

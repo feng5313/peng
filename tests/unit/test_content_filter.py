@@ -176,7 +176,7 @@ def test_stage3_prunes_last_full_turn_from_plain_tail():
     desc = engine._content_filter_next_action(h)
     assert "裁剪" in desc and "2" in desc, desc
     assert engine._content_filter_deletions == 3
-    assert h._messages[-1]["content"].endswith("output: 回复6")  # 最后一个轮次(任务7+回复7)被裁掉
+    assert h._messages[-1]["content"] == "回复6"  # 最后一个轮次(任务7+回复7)被裁掉
 
 
 # ==================== 下限保护 ====================
