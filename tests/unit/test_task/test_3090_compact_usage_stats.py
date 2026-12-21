@@ -239,3 +239,28 @@ class TestCompactUsageStats:
         assert stats[0]["offset"] == 2 and stats[0]["chars"] == orig_len
         assert stats[1]["ok"] is True and stats[1]["orig"] == orig_len and stats[1]["new"] == 2
 
+
+    def test_ts_mode_success_parse_and_args_id(self):
+        """事务#3653：ts+part 寻址的成功消息按成功解析（id 字段=ts），失败项 id 取调用参数 ts"""
+        ok_msg = (
+            "已精简：[2026-12-22 10:00:01] thinking消息（消息#1），从1520字符精简到35字符"
+            "（force强制精简：位于1次迭代窗口之外（偏移2次迭代），该位置之后的上下文前缀缓存已失效）。"
+        )
+        err_msg = (
+            "错误：未找到时间戳 [2026-12-22 10:00:20] 开头的output消息。"
+            "请核对消息开头的时间戳（精确到秒或分钟）与 part（user/thinking/output/tool）；"
+            "无时间戳的旧消息不能按ts精简，工具结果请用 id 寻址。"
+        )
+        msgs = [
+            _assistant_tool_calls(
+                ("call_1", "compact", '{"ts": "2026-12-22 10:00:01", "part": "thinking", "replace": "x", "force": true}')
+            ),
+            _tool_result("call_1", "compact", ok_msg),
+            _assistant_tool_calls(("call_2", "compact", '{"ts": "2026-12-22 10:00:20", "part": "output", "replace": "x"}')),
+            _tool_result("call_2", "compact", err_msg),
+        ]
+        stats = _compact_usage_stats(msgs)
+        assert stats[0] == {"id": "2026-12-22 10:00:01", "ok": True, "orig": 1520, "new": 35, "message": ok_msg}
+        assert stats[1]["ok"] is False and stats[1]["id"] == "2026-12-22 10:00:20"
+        assert stats[1]["reason"] == "id未找到"
+

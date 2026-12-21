@@ -34,6 +34,7 @@ reasoning_content 的 assistant 消息都补空串（不限于带 tool_calls 者
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -47,9 +48,17 @@ def _assistant_msgs(out: list[dict]) -> list[dict]:
     return [m for m in out if m.get("role") == "assistant"]
 
 
+# 事务#3653：assistant 正文/思考前置 "[时间戳] output: "/"[时间戳] thinking: "，断言时剥离
+_BODY_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] (?:thinking: |output: )?")
+
+
+def _body(text) -> str:
+    return _BODY_RE.sub("", str(text or ""))
+
+
 def _find(out: list[dict], content_prefix: str) -> dict:
     for m in out:
-        if m.get("role") == "assistant" and str(m.get("content", "")).startswith(content_prefix):
+        if m.get("role") == "assistant" and _body(m.get("content", "")).startswith(content_prefix):
             return m
     raise AssertionError(f"未找到 content 以 {content_prefix!r} 开头的 assistant 消息")
 
@@ -123,7 +132,7 @@ def test_nonempty_reasoning_preserved():
     h.add_tool_result("c1", "read", "r", add_timestamp=False)
     out = h.to_api_format(thinking_type="thinking", vision=False)
     tc_msg = [m for m in _assistant_msgs(out) if m.get("tool_calls")][0]
-    assert tc_msg.get("reasoning_content") == "真实思考内容"
+    assert _body(tc_msg.get("reasoning_content")) == "真实思考内容"
 
 
 # ==================== 回溯合并（保留正确行为） ====================
@@ -144,7 +153,7 @@ def test_backtrack_merge_thinking_into_tool_calls():
     h.add_tool_result("c1", "read", "r", add_timestamp=False)
     out = h.to_api_format(thinking_type="thinking", vision=False)
     tc_msg = [m for m in _assistant_msgs(out) if m.get("tool_calls")][0]
-    assert tc_msg.get("reasoning_content") == "独立思考内容", "应回溯合并独立 thinking"
+    assert _body(tc_msg.get("reasoning_content")) == "独立思考内容", "应回溯合并独立 thinking"
     # 独立 thinking 消息应被合并移除
     thinking_only = [
         m

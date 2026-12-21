@@ -23,6 +23,7 @@
   当前 provider_config.preserve_thinking 序列化；_fmt_key 纳入该标志
 """
 
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,6 +64,14 @@ def _assistant_msgs(out: list[dict]) -> list[dict]:
     return [m for m in out if m.get("role") == "assistant"]
 
 
+# 事务#3653：assistant 正文/思考前置 "[时间戳] output: "/"[时间戳] thinking: "，断言时剥离
+_BODY_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] (?:thinking: |output: )?")
+
+
+def _body(text) -> str:
+    return _BODY_RE.sub("", str(text or ""))
+
+
 # ==================== 默认关闭：剥离思考内容（省token） ====================
 
 
@@ -77,7 +86,7 @@ def test_qwen_default_strips_thinking():
     # tool_calls 消息保留 tool_calls
     assert assistants[0]["tool_calls"][0]["id"] == "c1"
     # 普通回答保留 content
-    assert assistants[1]["content"] == "这是最终回答"
+    assert _body(assistants[1]["content"]) == "这是最终回答"
 
 
 def test_to_api_format_default_param_strips():
@@ -108,12 +117,12 @@ def test_qwen_preserve_keeps_reasoning_content():
     assistants = _assistant_msgs(out)
     # thinking-only 合并进相邻 assistant：c1(tool_calls+rc) + 最终回答(merged rc)
     assert len(assistants) == 2
-    assert assistants[0]["reasoning_content"] == "思考读取文件"
+    assert _body(assistants[0]["reasoning_content"]) == "思考读取文件"
     assert assistants[0]["tool_calls"][0]["id"] == "c1"
     # 分离存储的 thinking-only 与普通 assistant 合并为一条消息（后端实测
     # 独立空content的thinking消息读不到，合并形式有效）
-    assert assistants[1]["content"] == "这是最终回答"
-    assert assistants[1]["reasoning_content"] == "思考第二轮答案"
+    assert _body(assistants[1]["content"]) == "这是最终回答"
+    assert _body(assistants[1]["reasoning_content"]) == "思考第二轮答案"
     assert "tool_calls" not in assistants[1]
 
 
@@ -131,7 +140,7 @@ def test_qwen_preserve_standalone_thinking_tail():
     assert len(thinking_msgs) == 1
     assert thinking_msgs[0]["role"] == "assistant"
     assert thinking_msgs[0]["content"] == ""
-    assert thinking_msgs[0]["reasoning_content"] == "被打断的思考"
+    assert _body(thinking_msgs[0]["reasoning_content"]) == "被打断的思考"
 
 
 def test_qwen_preserve_no_empty_reasoning_backfill():
@@ -175,7 +184,7 @@ def test_deepseek_thinking_mode_unchanged():
     assistants = _assistant_msgs(out)
     # DeepSeek：全量回填（含回溯合并），thinking 不丢
     rc_values = [m.get("reasoning_content", "<missing>") for m in assistants]
-    assert "思考读取文件" in rc_values
+    assert any(_body(v) == "思考读取文件" for v in rc_values), rc_values
     assert all(m.get("reasoning_content") is not None for m in assistants), rc_values
     # preserve_thinking=True 不改变 "thinking" 风格输出
     out_p = h.to_api_format(thinking_type="thinking", vision=False, preserve_thinking=True)

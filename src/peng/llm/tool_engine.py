@@ -515,6 +515,38 @@ class MessageHistory:
     # 内部标记字段：表示此消息是纯 thinking 消息（没有 content/tool_calls）
     _THINKING_ONLY = "_thinking_only"
 
+    # 🔧 事务#3653：消息时间戳/标记格式（模型据此用compact工具按 ts+part 寻址精简）：
+    # user/tool 正文开头 "[YYYY-MM-DD HH:MM:SS] "；assistant 思考 "[ts] thinking: "、
+    # 正式输出 "[ts] output: "（thinking 存于 reasoning_content 字段，标记使之自描述）
+    _TS_FORMAT = "[%Y-%m-%d %H:%M:%S]"
+    _THINKING_MARK = "thinking: "
+    _OUTPUT_MARK = "output: "
+    # compact按ts寻址的格式：精确到秒或分钟（分钟级前缀匹配该分钟内任意秒）
+    _COMPACT_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$")
+    _COMPACT_PARTS = ("user", "thinking", "output", "tool")
+
+    @classmethod
+    def _now_ts(cls) -> str:
+        return datetime.now().strftime(cls._TS_FORMAT)
+
+    @classmethod
+    def _prefix_text(cls, content: Any, prefix: str) -> Any:
+        """给 str / 多模态列表首个 text part 前置 prefix（无 text part 则前置一个）
+
+        多模态列表原地修改（与 add_tool_result 的时间戳写入方式一致）。
+        """
+        if isinstance(content, str):
+            return f"{prefix}{content}"
+        if isinstance(content, list):
+            text_part = next(
+                (p for p in content if isinstance(p, dict) and p.get("type") == "text"), None
+            )
+            if text_part is not None:
+                text_part["text"] = f"{prefix}{text_part.get('text', '')}"
+                return content
+            return [{"type": "text", "text": prefix.rstrip()}] + list(content)
+        return content
+
     def __init__(self):
         self._messages: list[dict] = []
         self._system_message: dict | None = None
@@ -607,14 +639,22 @@ class MessageHistory:
         if len(self._iteration_marks) > 8:
             self._iteration_marks = self._iteration_marks[-8:]
 
-    def add_user(self, content: Any, merge: bool = True) -> None:
+    def add_user(
+        self, content: Any, merge: bool = True, *, add_timestamp: bool = True
+    ) -> None:
         """添加用户消息
+
+        🔧 事务#3653：新消息正文前置当前时间戳 "[YYYY-MM-DD HH:MM:SS] "（与工具结果
+        同格式；多模态列表写入首个text part），供模型按 ts+part 用compact工具精简。
+        同迭代合并的后续内容不单独加时间戳（整条消息以首段时间戳为寻址单位）。
+        从历史恢复（from_api_format）时 add_timestamp=False，避免二次加戳。
 
         Args:
             content: 用户消息内容（str 或 OpenAI 多模态 content part 列表；
                      多模态列表不参与合并，独立成消息）
             merge: 是否允许合并到上一条user消息（同一迭代内合并多条info，
                     跨迭代禁止合并以保护上下文前缀缓存）
+            add_timestamp: 是否在正文前添加时间戳（从历史恢复时应为False）
         """
         if (
             merge
@@ -627,6 +667,8 @@ class MessageHistory:
             # 同一迭代内的user消息合并
             self._messages[-1]["content"] += "\n" + content
         else:
+            if add_timestamp and content:
+                content = self._prefix_text(content, f"{self._now_ts()} ")
             self._messages.append({"role": "user", "content": content})
 
     _THINKING_MAX_LINES = 300  # 非 DeepSeek 保留最后 N 行 thinking
@@ -662,8 +704,12 @@ class MessageHistory:
             thinking = self._trim_thinking(thinking, max_lines=self._THINKING_MAX_LINES)
         if not thinking:
             return
-        # 存储为标准格式
-        msg = {"role": "assistant", "reasoning_content": thinking, self._THINKING_ONLY: True}
+        # 存储为标准格式（🔧 事务#3653：前置时间戳 + "thinking: " 标记，供compact按ts+part寻址）
+        msg = {
+            "role": "assistant",
+            "reasoning_content": f"{self._now_ts()} {self._THINKING_MARK}{thinking}",
+            self._THINKING_ONLY: True,
+        }
         self._messages.append(msg)
 
     def add_assistant(
@@ -671,18 +717,25 @@ class MessageHistory:
     ) -> None:
         """添加助手消息
 
+        🔧 事务#3653：正式输出（content）前置时间戳 + "output: " 标记，_reasoning
+        前置同一时间戳 + "thinking: " 标记（空content的纯tool_calls消息不加），
+        供模型按 ts+part 用compact工具精简任意一条输出/思考。
+
         Args:
             content: 助手消息内容
             tool_calls: 工具调用列表
             _reasoning: reasoning_content 内容（与 tool_calls 合并到同一条消息）
         """
+        ts = self._now_ts()
+        if content:
+            content = f"{ts} {self._OUTPUT_MARK}{content}"
         msg = {"role": "assistant", "content": content}
         if tool_calls:
             msg["tool_calls"] = [
                 tc.to_api_format() if hasattr(tc, "to_api_format") else tc for tc in tool_calls
             ]
         if _reasoning:
-            msg["reasoning_content"] = _reasoning
+            msg["reasoning_content"] = f"{ts} {self._THINKING_MARK}{_reasoning}"
         self._messages.append(msg)
 
     def replace_tool_call_arguments(self, tool_call_id: str, arguments: dict[str, Any]) -> bool:
@@ -798,7 +851,7 @@ class MessageHistory:
         """获取compact可精简窗口的消息索引范围 [start, end)（事务#2114；事务#2521放宽为最近N批迭代）
 
         end = 最后一次mark（当前迭代的消息——含正在执行的工具批次——全部在其后，
-        天然被排除）；start = 最近第N条 tool 消息所在迭代的起始边界
+        天然被排除）；start = 最近第N批工具结果所在迭代的起始边界
         （N = llm.compact_window_iterations，默认3，peng.json可配；N=1 即原始
         "仅上一轮迭代"行为）。
 
@@ -806,6 +859,11 @@ class MessageHistory:
         空转迭代（空响应重试/纯文本轮/中断跳过等）不产生工具结果，不应把窗口
         顶到错过最近批次；而更早批次的内容（隔着超过N次真实工具迭代）不允许
         精简（"不得跨迭代compact"，同时保护上下文前缀缓存）。
+
+        🔧 事务#3653：批次按"迭代"计而非按 tool 消息条数计——原实现倒序数第N条
+        tool 消息，并行工具调用一批产生多条 tool 消息时窗口被压缩到不足N个迭代
+        （实测一批7条结果时N=3只剩最后一批），违背"最近N次迭代"语义。现按mark
+        划分的迭代区间倒序扫描，数到第N个含 tool 消息的区间为止。
 
         Returns:
             (start, end)：可精简的消息索引范围（已按当前消息数钳制）；
@@ -818,31 +876,35 @@ class MessageHistory:
             return None
         if n is None:
             n = self._compact_window_iterations()
-        # 定位最近第N条 tool 消息（=第N批工具结果中最早一行的下标；不足N条时
-        # 循环自然结束，last_tool 停在历史中最早一条 tool 消息上）
-        last_tool = -1
-        tool_seen = 0
-        for i in range(end - 1, -1, -1):
-            if self._messages[i].get("role") == "tool":
-                tool_seen += 1
-                last_tool = i
-                if tool_seen >= n:
-                    break
-        if tool_seen == 0:
-            return None  # 历史中尚无工具结果
-        # 窗口起点 = 该消息所在迭代的起始边界（≤last_tool 的最大mark，无则钳制到最旧mark）
+        # 当前迭代之前的各迭代起点（递增），倒序逐区间检查是否含 tool 消息
+        prev_marks = [m for m in self._iteration_marks if m < end]
         start = None
-        for m in self._iteration_marks:
-            if m <= last_tool:
-                start = m
-            else:
-                break
-        if start is None:
-            # 🔧 事务#2521兜底：第N批工具迭代早于保留的最早mark（marks仅留最近8条，
-            # 如中间大量空转迭代致截断）时，钳制到最旧保留mark，避免窗口失控
-            # 覆盖到远古历史（破坏前缀缓存保护）
-            start = self._iteration_marks[0]
-        return (start, end)
+        batches = 0
+        for idx in range(len(prev_marks) - 1, -1, -1):
+            seg_start = prev_marks[idx]
+            seg_end = prev_marks[idx + 1] if idx + 1 < len(prev_marks) else end
+            if any(self._messages[k].get("role") == "tool" for k in range(seg_start, seg_end)):
+                batches += 1
+                start = seg_start
+                if batches >= n:
+                    break
+        if start is not None:
+            if batches >= n:
+                return (start, end)
+            # 保留的迭代区间内不足N批：若最旧mark之前还有 tool 消息（第N批所在的mark
+            # 已被截断挤出），钳制到最旧保留mark（纳入全部保留迭代，宁宽勿漏，
+            # 与事务#2521原语义一致）；更早的远古内容仍不放开（需模型加 force）
+            if not any(m.get("role") == "tool" for m in self._messages[: prev_marks[0]]):
+                return (start, end)
+            return (prev_marks[0], end)
+        if not any(m.get("role") == "tool" for m in self._messages[:end]):
+            return None  # 历史中尚无工具结果
+        if not prev_marks:
+            return None  # 恢复的历史尚无迭代边界（首次mark即为当前迭代）：无可精简窗口
+        # 保留的迭代区间内无 tool 消息但更早有：恢复的历史（tool消息全在首个mark之前）
+        # 或被空转挤出——不放开远古历史（破坏前缀缓存保护），需模型加 force
+        return (prev_marks[0], end)
+
 
     def compact_by_id(self, compact_id: str, replace: str, force: bool = False) -> tuple[bool, str]:
         """按id精简最近N批迭代内的工具返回结果（事务#2114；事务#2521窗口放宽为N批）
@@ -903,14 +965,26 @@ class MessageHistory:
         if target_len - len(replace) > self._COMPACT_BIG_SAVINGS_CHARS:
             n_eff = max(n_eff, self._COMPACT_BIG_SAVINGS_MAX_ITERATIONS)
         window = self.get_compact_window(n_eff)
-        if window is None:
-            return False, "错误：当前不存在可精简的上一轮迭代内容。"
-        start, end = window
+        # 终点边界：当前迭代（最后一次mark之后）的工具结果模型尚未见过，force 也不放开；
+        # 无mark时（无当前迭代概念）终点取历史末尾
+        end = min(self._iteration_marks[-1], len(self._messages)) if self._iteration_marks else len(self._messages)
         # 🔧 事务#3214：目标结果字符数与实际迭代偏移量（供统计展示）
         offset = sum(1 for m in self._iteration_marks if m > target_idx)
-        in_window = start <= target_idx < end
-        # 🔧 事务#3653：force 仅放开起点限制（更早迭代），终点边界（当前迭代）不放开
+        in_window = window is not None and window[0] <= target_idx < window[1]
+        # 🔧 事务#3653：force 仅放开起点限制（更早迭代，含恢复的历史尚无窗口边界的情形），
+        # 终点边界（当前迭代）不放开
         forced = force and not in_window and target_idx < end
+        if window is None and not forced:
+            return (
+                False,
+                "错误：当前不存在可精简的上一轮迭代内容。"
+                + (
+                    "如该工具结果属于有混淆判断风险的垃圾上下文，可加 force=true 强制精简"
+                    "（无视迭代窗口限制，代价：该位置之后的上下文前缀缓存失效）。"
+                    if target_idx < end
+                    else ""
+                ),
+            )
 
         if in_window or forced:
             msg = self._messages[target_idx]
@@ -949,6 +1023,134 @@ class MessageHistory:
             f"禁止跨迭代清理。只能精简最近{n_eff}次迭代中带compact提示的工具结果。{force_hint}",
         )
 
+    def compact_by_ts(
+        self, ts: str, part: str | None, replace: str, force: bool = False
+    ) -> tuple[bool, str]:
+        """按消息开头的时间戳（+ 标记）精简任意一条消息（事务#3653）
+
+        上下文中每条 user/tool 消息正文开头带 "[YYYY-MM-DD HH:MM:SS] "，assistant 的
+        思考（reasoning_content）带 "[ts] thinking: "、正式输出（content）带 "[ts] output: "，
+        模型据此指定精简目标（原则上上下文中任何内容都可由模型决定精简）：
+        - part=user：user 消息正文（整条替换，多模态附件一并清除）
+        - part=thinking：assistant 的 reasoning_content
+        - part=output：assistant 正式输出 content
+        - part=tool：工具结果（同秒并行结果不唯一时取最后一条；工具结果优先用 id 寻址）
+        - part 缺省：匹配 user/assistant output/tool 的正文（不含 thinking）
+        ts 精确到秒或分钟（"2026-12-22 04:30" 匹配该分钟内任意秒），多个命中取最后一条。
+        替换后保留原时间戳与标记（消息仍自描述时间/部位）。
+        窗口语义：非 force 仅限最近N批迭代窗口内（与 compact_by_id 一致）；force 无限制
+        （含当前迭代注入的 user 消息——模型已见过且知道其时间戳）。
+
+        Args:
+            ts: 消息开头的时间戳（可带方括号，精确到秒或分钟）
+            part: 部位 user/thinking/output/tool（缺省=任意正文）
+            replace: 替换文字（精简摘要或"无用信息"等标记）
+            force: True=无视迭代窗口限制强制精简
+
+        Returns:
+            (是否成功, 说明文本)
+        """
+        ts_norm = str(ts or "").strip().strip("[]").strip().replace("T", " ")
+        if not self._COMPACT_TS_RE.match(ts_norm):
+            return False, (
+                f"错误：ts 格式应为 [YYYY-MM-DD HH:MM:SS] 或 [YYYY-MM-DD HH:MM]（收到 '{ts}'）。"
+            )
+        part_norm = (part or "").strip().lower()
+        if part_norm and part_norm not in self._COMPACT_PARTS:
+            return False, f"错误：part 只能为 user/thinking/output/tool（收到 '{part}'）。"
+        part_label = part_norm or "正文"
+        replace = str(replace)
+        if not replace.strip():
+            replace = self._COMPACTED_PLACEHOLDER
+        marker = f"[{ts_norm}"
+
+        # 全历史定位候选：倒序扫描，记住最后一条命中并统计命中数（同秒并行结果等）
+        target_idx = -1
+        target_field = ""
+        target_len = 0
+        target_ts = ""
+        matches = 0
+        for i in range(len(self._messages) - 1, -1, -1):
+            msg = self._messages[i]
+            role = msg.get("role")
+            field = ""
+            if role == "user" and part_norm in ("", "user"):
+                field = "content"
+            elif role == "assistant" and part_norm in ("", "thinking", "output"):
+                if part_norm == "thinking":
+                    field = "reasoning_content" if "reasoning_content" in msg else ""
+                elif part_norm == "output" or not msg.get(self._THINKING_ONLY):
+                    field = "content"
+            elif role == "tool" and part_norm in ("", "tool"):
+                field = "content"
+            if not field:
+                continue
+            text = self._content_text(msg.get(field))
+            if not text.startswith(marker):
+                continue
+            matches += 1
+            if target_idx < 0:
+                target_idx, target_field, target_len = i, field, len(text)
+                target_ts = text[: text.index("]") + 1]  # 原始秒级时间戳 "[...]"
+        if target_idx < 0:
+            return False, (
+                f"错误：未找到时间戳 [{ts_norm}] 开头的{part_label}消息。"
+                f"请核对消息开头的时间戳（精确到秒或分钟）与 part（user/thinking/output/tool）；"
+                f"无时间戳的旧消息不能按ts精简，工具结果请用 id 寻址。"
+            )
+
+        n_eff = self._compact_window_iterations()
+        if target_len - len(replace) > self._COMPACT_BIG_SAVINGS_CHARS:
+            n_eff = max(n_eff, self._COMPACT_BIG_SAVINGS_MAX_ITERATIONS)
+        window = self.get_compact_window(n_eff)
+        offset = sum(1 for m in self._iteration_marks if m > target_idx)
+        in_window = window is not None and window[0] <= target_idx < window[1]
+        # 🔧 事务#3653：force 无限制（模型已见过的任意消息，含恢复的历史尚无窗口边界的情形）；
+        # 非 force 限窗口内
+        forced = force and not in_window
+        if not in_window and not force:
+            if window is None:
+                return (
+                    False,
+                    "错误：当前不存在可精简的上一轮迭代内容。"
+                    "如该内容属于有混淆判断风险的垃圾上下文，可加 force=true 强制精简"
+                    "（无视迭代窗口限制，代价：该位置之后的上下文前缀缓存失效）。",
+                )
+            return (
+                False,
+                f"错误：[{ts_norm}] {part_label}消息（{target_len}字符，偏移{offset}次迭代）"
+                f"不在最近{n_eff}次迭代精简窗口内（消息#{target_idx}），禁止跨迭代清理。"
+                f"如该内容属于有混淆判断风险的垃圾上下文（已被推翻/过时的结论、会误导当前判断的信息），"
+                f"可加 force=true 强制精简，无视迭代窗口限制（代价：该位置之后的上下文前缀缓存失效）。",
+            )
+
+        # 执行替换：保留原时间戳与部位标记（user/tool 无标记）
+        msg = self._messages[target_idx]
+        if target_field == "reasoning_content":
+            mark = self._THINKING_MARK
+        elif msg.get("role") == "assistant":
+            mark = self._OUTPUT_MARK
+        else:
+            mark = ""
+        new_text = f"{target_ts} {mark}{replace}" if mark else f"{target_ts} {replace}"
+        msg[target_field] = new_text
+        logger.info(
+            f"[MessageHistory] compact工具已精简{'迭代窗口外(force强制)' if forced else '迭代窗口内'}"
+            f"消息 ts={target_ts} part={part_label} (消息#{target_idx}, 原{target_len}字符, 偏移{offset}次迭代)"
+        )
+        multi_note = f"（同时间戳命中{matches}条，已精简最后一条）" if matches > 1 else ""
+        forced_note = (
+            f"（force强制精简：位于{n_eff}次迭代窗口之外（偏移{offset}次迭代），"
+            f"该位置之后的上下文前缀缓存已失效）"
+            if forced
+            else ""
+        )
+        return (
+            True,
+            f"已精简：{target_ts} {part_label}消息（消息#{target_idx}），"
+            f"从{target_len}字符精简到{len(new_text)}字符{multi_note}{forced_note}。",
+        )
+
     def from_api_format(self, messages):
         """从 API 格式加载消息，兼容旧格式（@思考记录：前缀）和标准格式（reasoning_content）"""
         self.clear()
@@ -977,7 +1179,8 @@ class MessageHistory:
                     self._user_merge_floor = 1
                     continue
                 # content 可能为多模态列表（list[dict]），add_user 直接透传（不合并）
-                self.add_user(content, merge=not isinstance(content, list))
+                # 🔧 事务#3653：持久化内容已含时间戳/标记，恢复时不加戳
+                self.add_user(content, merge=not isinstance(content, list), add_timestamp=False)
             elif role == "assistant":
                 tool_calls = msg.get("tool_calls")
                 reasoning = msg.get("reasoning_content", "")
@@ -2317,6 +2520,9 @@ class ToolExecutionEngine:
         # context_too_large是持续状态型告警，用迭代节流（每3轮一次）替代报错去重，
         # 防止单一签名永久卡死去重窗口导致一次注入后永久静默（task#2077事故）
         self._last_context_tight_iter: int = -1_000_000
+        # 🔧 事务#3653：上下文达压缩阈值80%的 compact 提醒只发一次（run_stream 重入时重置，
+        # 恢复的历史已含提醒标记则不再重复注入，见 check_progress_and_compact）
+        self._compact_force_hint_shown: bool = False
 
         # 思考过载检测：跨迭代累积thinking字节数，超阈值且无有效编辑工作时强制关闭思考模式
         self._thinking_overload_bytes: int = 0  # 累积thinking字节数
@@ -4951,6 +5157,33 @@ class ToolExecutionEngine:
         )
         task = self.task_manager.get_task(self._task_id)
         progress = task.get("progress", 0) or 0
+        # 🔧 事务#3653：上下文达压缩阈值80%时提醒**一次**——模型可用 compact 工具自行精简
+        # 历史上下文（窗口外旧内容加 force=true，无视迭代次数限制），尽量避免触发自动压缩/restart。
+        # 先于超标判断（>100% 时同样需要该提醒），run_stream 重入时恢复的历史已含提醒则跳过。
+        # getattr 容错：绕过 __init__ 手工构造的引擎（单测惯例）无该属性
+        if (
+            not getattr(self, "_compact_force_hint_shown", False)
+            and threshold > 0
+            and current >= threshold * 0.8
+        ):
+            self._compact_force_hint_shown = True
+            if not self._history_has_compact_force_hint(history):
+                content = colorize(
+                    self._prompts.compact_force_hint.format(
+                        timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        task_id=self._task_id,
+                        current_kb=current // 1024,
+                        threshold_kb=threshold // 1024,
+                        percent=int(current * 100 / threshold),
+                    ),
+                    get_colors().message("warning"),
+                )
+                history.add_user(content)
+                get_output_manager().write_output(
+                    task_id=self._task_id,
+                    content=content,
+                    source="system",
+                )
         if current > threshold:
             # 🔧 事务#2061续：context_too_large是持续状态型告警（模型执行restart
             # 前每轮迭代都超标），绝不能走_should_report_system_error去重——该机制
@@ -4976,6 +5209,18 @@ class ToolExecutionEngine:
                     source="system",
                 )
                 self._last_context_tight_iter = self._iteration
+
+    # 🔧 事务#3653：compact 80% 提醒文案中的去重标记（与 llm.prompts.compact_force_hint 对应）
+    _COMPACT_FORCE_HINT_MARK = "【上下文80%提醒】"
+
+    def _history_has_compact_force_hint(self, history: MessageHistory) -> bool:
+        """历史中是否已存在 compact 80% 提醒（恢复/resume 场景防止重复注入）"""
+        for m in history._messages:
+            if m.get("role") == "user" and self._COMPACT_FORCE_HINT_MARK in MessageHistory._content_text(
+                m.get("content")
+            ):
+                return True
+        return False
 
     async def run_stream(
         self,
@@ -5010,6 +5255,8 @@ class ToolExecutionEngine:
         self._iteration = 0
         # 🔧 事务#2061续：重置上下文紧张节流游标（run_stream重入/resume恢复时首轮即注入）
         self._last_context_tight_iter = -1_000_000
+        # 🔧 事务#3653：每次运行重新允许一次 compact 提醒（历史中已有提醒标记时不重复注入）
+        self._compact_force_hint_shown = False
         self._consecutive_blocks = 0
         self._consecutive_empty = 0  # 连续空响应计数
         _init_max_retries, _ = self._get_empty_response_config()

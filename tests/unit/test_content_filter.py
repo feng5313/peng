@@ -10,6 +10,7 @@ LLM调用触发HTTP 400内容审核拦截；旧逻辑只删user消息文本，�
 裁剪尾部轮次 / 下限保护raise / 无效动作自动跳级 / 计数器升级
 """
 
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -134,6 +135,13 @@ def test_stage2_deletes_last_user_message():
 
 # ==================== 级3+：裁剪最后一个完整轮次 ====================
 
+# 事务#3653：assistant 正文前置 "[时间戳] output: " 标记，断言正文时剥离
+_BODY_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] (?:thinking: |output: )?")
+
+
+def _body(text: str) -> str:
+    return _BODY_RE.sub("", text)
+
 
 def make_long_history_with_tool_attachment() -> MessageHistory:
     """附件轮次 + 3个补充轮次（共10条消息，高于下限6）"""
@@ -154,7 +162,7 @@ def test_stage3_prunes_tail_turn_pair():
     roles = [m["role"] for m in h._messages]
     # 尾部轮次(user+assistant)被整体裁掉，附件轮次保留
     assert roles == ["user", "assistant", "tool", "user", "assistant", "user", "assistant"]
-    assert h._messages[-1]["content"] == "回答1"
+    assert _body(h._messages[-1]["content"]) == "回答1"
 
 
 def test_stage3_prunes_last_full_turn_from_plain_tail():
@@ -168,7 +176,7 @@ def test_stage3_prunes_last_full_turn_from_plain_tail():
     desc = engine._content_filter_next_action(h)
     assert "裁剪" in desc and "2" in desc, desc
     assert engine._content_filter_deletions == 3
-    assert h._messages[-1]["content"] == "回复6"  # 最后一个轮次(任务7+回复7)被裁掉
+    assert h._messages[-1]["content"].endswith("output: 回复6")  # 最后一个轮次(任务7+回复7)被裁掉
 
 
 # ==================== 下限保护 ====================

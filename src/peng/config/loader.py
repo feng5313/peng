@@ -1591,6 +1591,18 @@ class LLMPromptsConfig(BaseModel):
         "大模型降智严重，且进展缓慢(进度记录 {progress}%)，把已完成事项，需要继续处理的事项，当前上下文内所有对继续处理的事项有用的信息，以及当前进展，相关代码位置和其他新发现的重要信息，记录到 checklist。然后用工具调用“task restart {task_id}”（禁止添加--force）重启本事务。"
     )
 
+    # 🔧 事务#3653：上下文达 compact_threshold 的80%时的一次性提醒（只提醒一次），
+    # 提示模型用 compact 工具（窗口外旧内容加 force=true，无视迭代次数限制）自行精简历史。
+    # 变量：{timestamp} {task_id} {current_kb} {threshold_kb} {percent}
+    # ⚠️ "【上下文80%提醒】"为去重标记（恢复的历史中已含该标记则不再重复注入），改文案须保留
+    compact_force_hint: str = (
+        "⚠️  [{timestamp}] 【上下文80%提醒】事务#{task_id}上下文紧张：当前约 {current_kb}K tokens，"
+        "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻用 compact 工具精简历史上下文中无用或可大幅压缩的内容"
+        "（工具结果按 id；user/assistant 消息按开头时间戳 ts+part=user/thinking/output/tool），"
+        "迭代窗口之外的旧内容确有混淆判断风险时加 force=true（无视迭代次数限制），"
+        "优先清理过时/已被推翻的信息与超长工具输出，避免上下文继续膨胀触发自动压缩或重启。本提醒只发一次。"
+    )
+
     # 即将达到迭代限制警告（{iteration} {max_iterations} 为变量）
     iteration_limit_warning: str = (
         "⚠️  @compact! 将达到系统迭代限制（{iteration}/{max_iterations}），"

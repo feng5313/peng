@@ -7,6 +7,7 @@
 """
 
 import base64
+import re
 import sys
 from pathlib import Path
 
@@ -191,7 +192,8 @@ def test_add_user_str_merge_unchanged():
     h.add_user("A")
     h.add_user("B")
     assert len(h._messages) == 1
-    assert h._messages[0]["content"] == "A\nB"
+    # 事务#3653：新消息前置时间戳，合并内容不另加戳
+    assert re.fullmatch(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] A\nB", h._messages[0]["content"])
 
 
 def test_to_api_format_vision_keeps_parts():
@@ -216,7 +218,8 @@ def test_to_api_format_non_vision_strips():
         ]
     )
     api = h.to_api_format(thinking_type="thinking", vision=False)
-    assert api[0]["content"] == "分析图"
+    # 事务#3653：时间戳写入首个text part，降级后仍保留
+    assert re.fullmatch(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] 分析图", api[0]["content"])
 
 
 def test_to_context_roundtrip_preserves_multimodal(monkeypatch):

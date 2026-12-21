@@ -32,6 +32,7 @@
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,6 +84,16 @@ def test_mode_normalization():
 
 # ==================== to_api_format 三模式 ====================
 
+# 事务#3653：user/assistant 正文前置 "[时间戳] "（assistant 另带 output: 标记），比较前剥离
+_TS_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] (?:thinking: |output: )?")
+
+
+def _no_ts(msg: dict) -> dict:
+    out = dict(msg)
+    if isinstance(out.get("content"), str):
+        out["content"] = _TS_RE.sub("", out["content"])
+    return out
+
 
 def _make_history() -> MessageHistory:
     h = MessageHistory()
@@ -103,8 +114,8 @@ def test_api_format_off(monkeypatch):
     msgs = _make_history().to_api_format()
     assert msgs[0]["role"] == "system"
     assert msgs[0]["content"] == "SYSTEM_PROMPT"
-    assert msgs[1] == {"role": "user", "content": "USER_INPUT"}
-    assert msgs[2] == {"role": "assistant", "content": "ASSISTANT_REPLY"}
+    assert _no_ts(msgs[1]) == {"role": "user", "content": "USER_INPUT"}
+    assert _no_ts(msgs[2]) == {"role": "assistant", "content": "ASSISTANT_REPLY"}
 
 
 def test_api_format_on(monkeypatch):
@@ -113,8 +124,8 @@ def test_api_format_on(monkeypatch):
     msgs = _make_history().to_api_format()
     assert msgs[0]["role"] == "user"
     assert msgs[0]["content"] == "SYSTEM_PROMPT"
-    assert msgs[1] == {"role": "user", "content": "USER_INPUT"}
-    assert msgs[2] == {"role": "assistant", "content": "ASSISTANT_REPLY"}
+    assert _no_ts(msgs[1]) == {"role": "user", "content": "USER_INPUT"}
+    assert _no_ts(msgs[2]) == {"role": "assistant", "content": "ASSISTANT_REPLY"}
     assert not any(m["role"] == "system" for m in msgs)
 
 
@@ -124,8 +135,8 @@ def test_api_format_copy(monkeypatch):
     msgs = _make_history().to_api_format()
     assert msgs[0] == {"role": "system", "content": "SYSTEM_PROMPT"}
     assert msgs[1] == {"role": "user", "content": "SYSTEM_PROMPT"}
-    assert msgs[2] == {"role": "user", "content": "USER_INPUT"}
-    assert msgs[3] == {"role": "assistant", "content": "ASSISTANT_REPLY"}
+    assert _no_ts(msgs[2]) == {"role": "user", "content": "USER_INPUT"}
+    assert _no_ts(msgs[3]) == {"role": "assistant", "content": "ASSISTANT_REPLY"}
 
 
 def test_no_system_message_untouched(monkeypatch):
@@ -135,7 +146,7 @@ def test_no_system_message_untouched(monkeypatch):
         h = MessageHistory()
         h.add_user("ONLY_USER")
         msgs = h.to_api_format()
-        assert len(msgs) == 1 and msgs[0]["content"] == "ONLY_USER", mode
+        assert len(msgs) == 1 and _no_ts(msgs[0]) == {"role": "user", "content": "ONLY_USER"}, mode
 
 
 # ==================== 事务#3328修复：任务上下文注入判断（_restored_from_context） ====================
@@ -230,7 +241,7 @@ def test_add_system_on_floor_protects_first_user(monkeypatch):
     h.add_user("TASK_CONTEXT")  # _get_task_full_context注入（mark_iteration_start之前）
     assert len(h._messages) == 2  # 独立成条，未合并
     assert h._messages[0]["content"] == "SYSTEM_PROMPT"
-    assert h._messages[1]["content"] == "TASK_CONTEXT"
+    assert _no_ts(h._messages[1]) == {"role": "user", "content": "TASK_CONTEXT"}
 
 
 def test_add_system_on_to_api_format_no_system(monkeypatch):
@@ -241,7 +252,7 @@ def test_add_system_on_to_api_format_no_system(monkeypatch):
     h.add_user("USER_INPUT")
     msgs = h.to_api_format()
     assert msgs[0] == {"role": "user", "content": "SYSTEM_PROMPT"}
-    assert msgs[1] == {"role": "user", "content": "USER_INPUT"}
+    assert _no_ts(msgs[1]) == {"role": "user", "content": "USER_INPUT"}
     assert not any(m["role"] == "system" for m in msgs)
 
 
@@ -310,14 +321,14 @@ def test_restore_on_roundtrip(monkeypatch):
     assert restored.from_str(ctx_str)
     # 恢复后内部形态：首条user独立 + 用户输入独立
     assert restored._messages[0] == {"role": "user", "content": "SYSTEM_PROMPT"}
-    assert restored._messages[1] == {"role": "user", "content": "USER_INPUT"}
+    assert _no_ts(restored._messages[1]) == {"role": "user", "content": "USER_INPUT"}
     # 恢复后运行期注入的user消息不得合并进系统提示词首条
     restored.add_user("NEW_INFO")
-    assert restored._messages[-1] == {"role": "user", "content": "NEW_INFO"}
+    assert _no_ts(restored._messages[-1]) == {"role": "user", "content": "NEW_INFO"}
     # 再序列化：形态稳定不变
     msgs = restored.to_api_format()
     assert msgs[0] == {"role": "user", "content": "SYSTEM_PROMPT"}
-    assert msgs[1] == {"role": "user", "content": "USER_INPUT"}
+    assert _no_ts(msgs[1]) == {"role": "user", "content": "USER_INPUT"}
     assert not any(m["role"] == "system" for m in msgs)
 
 

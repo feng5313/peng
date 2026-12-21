@@ -1063,6 +1063,8 @@ def _section_html(icon_title: str, content_html: str) -> str:
 
 # compact工具成功结果消息格式（tool_engine.py compact_by_id 返回），统计解析用（事务#3090）
 _COMPACT_OK_RE = re.compile(r"已精简：id\s*(\d+)\s*对应的工具返回结果，从(\d+)字符精简到(\d+)字符")
+# 🔧 事务#3653：按 ts+part 寻址的成功消息格式（tool_engine.py compact_by_ts 返回）
+_COMPACT_OK_TS_RE = re.compile(r"已精简：\[([\d\- :]+)\] (\S+?)消息[^，]*，从(\d+)字符精简到(\d+)字符")
 # compact工具失败消息中的id格式（"id#xxxx"，#用于避免构成marker子串被误精简）
 _COMPACT_ERR_ID_RE = re.compile(r"id#(\d+)")
 
@@ -1095,7 +1097,10 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
             raw_args = fn.get("arguments", "")
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                compact_id = str(args.get("id", "")) if isinstance(args, dict) else ""
+                # 🔧 事务#3653：ts+part 寻址时以 ts 作为统计项标识
+                compact_id = (
+                    str(args.get("id") or args.get("ts") or "") if isinstance(args, dict) else ""
+                )
             except Exception:
                 compact_id = ""
             call_ids[tcid] = compact_id
@@ -1113,21 +1118,29 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
         content = _content_to_text(msg.get("content"))
         m = _COMPACT_OK_RE.search(content)
         if m:
+            ok_stat = {"id": m.group(1), "orig": int(m.group(2)), "new": int(m.group(3))}
+        else:
+            # 🔧 事务#3653：ts+part 寻址的成功消息
+            tm = _COMPACT_OK_TS_RE.search(content)
+            ok_stat = (
+                {"id": tm.group(1), "orig": int(tm.group(3)), "new": int(tm.group(4))} if tm else None
+            )
+        if ok_stat:
             stats.append(
                 {
-                    "id": m.group(1),
+                    "id": ok_stat["id"],
                     "ok": True,
-                    "orig": int(m.group(2)),
-                    "new": int(m.group(3)),
+                    "orig": ok_stat["orig"],
+                    "new": ok_stat["new"],
                     "message": content,
                 }
             )
-        else:
-            em = _COMPACT_ERR_ID_RE.search(content)
-            cid = call_ids.get(tcid, "") or (em.group(1) if em else "")
-            stats.append(
-                {"id": cid, "ok": False, "orig": 0, "new": 0, "message": content, **_classify_compact_failure(content)}
-            )
+            continue
+        em = _COMPACT_ERR_ID_RE.search(content)
+        cid = call_ids.get(tcid, "") or (em.group(1) if em else "")
+        stats.append(
+            {"id": cid, "ok": False, "orig": 0, "new": 0, "message": content, **_classify_compact_failure(content)}
+        )
     # 有调用但结果消息缺失（如上下文消息被删除）时兜底列出
     for tcid in call_order:
         if tcid not in seen:
