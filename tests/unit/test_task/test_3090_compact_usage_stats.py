@@ -93,7 +93,10 @@ class TestCompactUsageStats:
             _tool_result("call_1", "compact", err),
         ]
         stats = _compact_usage_stats(msgs)
-        assert stats == [{"id": "1000", "ok": False, "orig": 0, "new": 0, "message": err}]
+        # 🔧 事务#3214：失败项附带 reason/offset/chars
+        assert stats == [
+            {"id": "1000", "ok": False, "orig": 0, "new": 0, "message": err, "reason": "超出迭代窗口", "offset": 0, "chars": 0}
+        ]
 
     def test_failed_call_id_from_error_text(self):
         """失败调用：参数无 id 时从错误消息 id#xxxx 兜底提取"""
@@ -144,7 +147,9 @@ class TestCompactUsageStats:
             _assistant_tool_calls(("call_5", "compact", '{"id": "1042", "replace": "x"}')),
         ]
         stats = _compact_usage_stats(msgs)
-        assert stats == [{"id": "1042", "ok": False, "orig": 0, "new": 0, "message": ""}]
+        assert stats == [
+            {"id": "1042", "ok": False, "orig": 0, "new": 0, "message": "", "reason": "结果缺失", "offset": 0, "chars": 0}
+        ]
 
     def test_bad_arguments_json(self):
         """arguments 为非法 JSON 时容错：id 为空串，不抛异常"""
@@ -152,7 +157,9 @@ class TestCompactUsageStats:
             _assistant_tool_calls(("call_1", "compact", "bad json")),
         ]
         stats = _compact_usage_stats(msgs)
-        assert stats == [{"id": "", "ok": False, "orig": 0, "new": 0, "message": ""}]
+        assert stats == [
+            {"id": "", "ok": False, "orig": 0, "new": 0, "message": "", "reason": "结果缺失", "offset": 0, "chars": 0}
+        ]
 
     def test_order_follows_message_flow(self):
         """统计顺序跟随消息流（结果消息顺序）"""
@@ -190,4 +197,45 @@ class TestCompactUsageStats:
         assert len(stats) == 3
         assert stats[0]["ok"] is True and stats[0]["orig"] == 2728
         assert stats[1]["ok"] is False and stats[1]["id"] == "1000"
-        assert stats[2] == {"id": "1042", "ok": False, "orig": 0, "new": 0, "message": ""}
+        assert stats[2] == {"id": "1042", "ok": False, "orig": 0, "new": 0, "message": "", "reason": "结果缺失", "offset": 0, "chars": 0}
+
+    def test_force_cross_iteration_message_contract(self, monkeypatch):
+        """事务#3653：compact_by_id(force=True) 真实产出的消息与统计解析契约兼容
+
+        - 窗口拒绝消息（追加force提示后）仍分类为"超出迭代窗口"，offset/chars正确
+        - force跨迭代成功消息（追加说明后）仍按成功解析，orig/new字符数正确
+        """
+        from peng.llm.tool_engine import MessageHistory
+
+        monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+        h = MessageHistory()
+        h.add_user("任务")
+        h.mark_iteration_start()  # 迭代1（目标所在，N=1时在窗口外）
+        h.add_assistant(
+            "",
+            tool_calls=[{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+        )
+        hint = "\n 请用compact工具清理或精简，id 1234，尽量节省上下文空间！"
+        body = "[ts] 过时结论 " + "x" * 2000
+        h.add_tool_result("c1", "bash", body + hint, add_timestamp=False)
+        h.mark_iteration_start()  # 迭代2
+        h.add_tool_result("c2", "compact", "已精简", add_timestamp=False)
+        h.mark_iteration_start()  # 迭代3（当前）
+        ok, rejected = h.compact_by_id("1234", "摘要")
+        assert ok is False and "force=true" in rejected
+        ok2, forced_ok = h.compact_by_id("1234", "摘要", force=True)
+        assert ok2 is True and "force强制精简" in forced_ok
+        orig_len = len(body) + len(hint)
+
+        msgs = [
+            _assistant_tool_calls(("call_1", "compact", '{"id": "1234", "replace": "摘要"}')),
+            _tool_result("call_1", "compact", rejected),
+            _assistant_tool_calls(("call_2", "compact", '{"id": "1234", "replace": "摘要", "force": true}')),
+            _tool_result("call_2", "compact", forced_ok),
+        ]
+        stats = _compact_usage_stats(msgs)
+        assert len(stats) == 2
+        assert stats[0]["ok"] is False and stats[0]["reason"] == "超出迭代窗口"
+        assert stats[0]["offset"] == 2 and stats[0]["chars"] == orig_len
+        assert stats[1]["ok"] is True and stats[1]["orig"] == orig_len and stats[1]["new"] == 2
+

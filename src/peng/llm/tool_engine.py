@@ -844,7 +844,7 @@ class MessageHistory:
             start = self._iteration_marks[0]
         return (start, end)
 
-    def compact_by_id(self, compact_id: str, replace: str) -> tuple[bool, str]:
+    def compact_by_id(self, compact_id: str, replace: str, force: bool = False) -> tuple[bool, str]:
         """按id精简最近N批迭代内的工具返回结果（事务#2114；事务#2521窗口放宽为N批）
 
         只允许精简最近N批工具结果所在迭代（N=llm.compact_window_iterations，
@@ -854,9 +854,16 @@ class MessageHistory:
         更早批次的结果禁止精简（不得跨迭代compact，保护上下文前缀缓存）。
         replace 为空/纯空白时回退为占位文案。
 
+        🔧 事务#3653：force=True 时无视迭代窗口的起点限制——由大模型自行判断
+        窗口外的旧结果是否属于"有混淆判断风险的垃圾上下文"（已被推翻/过时的
+        结论、会误导当前判断的信息），确有风险时强制精简，代价是该位置之后的
+        上下文前缀缓存失效。force 不放开的两条边界不变：当前迭代的工具结果
+        （模型尚未见过，id只能是猜的）与 compact 自身结果（防假目标）。
+
         Args:
             compact_id: 4位数字ID（来自工具结果末尾compact提示中的 "id xxxx"）
             replace: 替换文字（精简摘要或"无用信息"等标记）
+            force: True=无视迭代窗口限制强制精简更早迭代的工具结果（跨迭代）
 
         Returns:
             (是否成功, 说明文本)
@@ -899,27 +906,47 @@ class MessageHistory:
         if window is None:
             return False, "错误：当前不存在可精简的上一轮迭代内容。"
         start, end = window
+        # 🔧 事务#3214：目标结果字符数与实际迭代偏移量（供统计展示）
+        offset = sum(1 for m in self._iteration_marks if m > target_idx)
+        in_window = start <= target_idx < end
+        # 🔧 事务#3653：force 仅放开起点限制（更早迭代），终点边界（当前迭代）不放开
+        forced = force and not in_window and target_idx < end
 
-        if start <= target_idx < end:
+        if in_window or forced:
             msg = self._messages[target_idx]
             msg["content"] = replace
             logger.info(
-                f"[MessageHistory] compact工具已精简迭代窗口内工具结果 "
-                f"id={compact_id} (消息#{target_idx}, 原{target_len}字符)"
+                f"[MessageHistory] compact工具已精简"
+                f"{'迭代窗口外(force强制)' if forced else '迭代窗口内'}工具结果 "
+                f"id={compact_id} (消息#{target_idx}, 原{target_len}字符, 偏移{offset}次迭代)"
+            )
+            # 成功消息前缀"已精简：id X 对应的工具返回结果，从A字符精简到B字符"是
+            # 事务详情页统计解析（_task_impl._COMPACT_OK_RE）的契约，force说明只能追加在后
+            note = (
+                f"（force强制精简：位于{n_eff}次迭代窗口之外（偏移{offset}次迭代），"
+                f"该位置之后的上下文前缀缓存已失效）"
+                if forced
+                else ""
             )
             return (
                 True,
                 f"已精简：id {compact_id} 对应的工具返回结果，"
-                f"从{target_len}字符精简到{len(replace)}字符。",
+                f"从{target_len}字符精简到{len(replace)}字符{note}。",
             )
         # 窗口内未命中：区分"id不存在"与"存在但不在精简窗口内"两种情况，给出精确报错
-        # 🔧 事务#3214：记录目标结果字符数与实际迭代偏移量（供统计展示）
-        offset = sum(1 for m in self._iteration_marks if m > target_idx)
+        # 🔧 事务#3653：更早迭代的结果提示可用force强制精简（由模型判断混淆风险）；
+        # 当前迭代（offset=0）的结果模型尚未见过，force也无能为力，不给提示
+        force_hint = (
+            "如该内容属于有混淆判断风险的垃圾上下文（已被推翻/过时的结论、会误导当前判断的信息），"
+            "可加 force=true 强制精简，无视迭代窗口限制（代价：该位置之后的上下文前缀缓存失效）。"
+            if target_idx < end
+            else ""
+        )
         return (
             False,
             f"错误：id#{compact_id} 对应的工具结果（{target_len}字符，偏移{offset}次迭代）"
             f"不在最近{n_eff}次迭代精简窗口内（消息#{target_idx}），"
-            f"禁止跨迭代清理。只能精简最近{n_eff}次迭代中带compact提示的工具结果。",
+            f"禁止跨迭代清理。只能精简最近{n_eff}次迭代中带compact提示的工具结果。{force_hint}",
         )
 
     def from_api_format(self, messages):

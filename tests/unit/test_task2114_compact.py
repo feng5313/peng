@@ -117,7 +117,7 @@ def test_append_compact_hint_str_content():
     result = engine._append_compact_hint(big)
     assert result.startswith(big)
     tail = result[len(big) :]
-    assert "请用compact工具清理或精简，id " in tail
+    assert "compact工具清理或精简" in tail
     assert "尽量节省上下文空间！" in tail
     # id为4位数字
     m = re.search(r"id (\d{4})", tail)
@@ -141,7 +141,7 @@ def test_append_compact_hint_provider_override_and_disable():
     engine = make_engine(provider_config={"compact_hint_threshold": 4096})
     assert engine._append_compact_hint("z" * 2000) == "z" * 2000
     big = "z" * 5000
-    assert "请用compact工具清理或精简" in engine._append_compact_hint(big)
+    assert "compact工具清理或精简" in engine._append_compact_hint(big)
 
     # provider级0=禁用
     engine0 = make_engine(provider_config={"compact_hint_threshold": 0})
@@ -149,7 +149,7 @@ def test_append_compact_hint_provider_override_and_disable():
 
     # 全局配置回退（provider_config缺失该键）
     engine_g = make_engine(provider_config={}, global_threshold=100)
-    assert "请用compact工具清理或精简" in engine_g._append_compact_hint("z" * 200)
+    assert "compact工具清理或精简" in engine_g._append_compact_hint("z" * 200)
 
 
 def test_append_compact_hint_multimodal_list():
@@ -161,7 +161,7 @@ def test_append_compact_hint_multimodal_list():
     ]
     result = engine._append_compact_hint(parts)
     assert result is parts  # 原列表对象（原地修改text part）
-    assert "请用compact工具清理或精简，id " in result[0]["text"]
+    assert "compact工具清理或精简" in result[0]["text"]
     assert result[0]["text"].startswith("t" * 2000)
     assert result[1] == parts[1]  # 附件part不动
 
@@ -863,3 +863,154 @@ def test_compact_window_marks_truncation_clamp():
     ok, msg = h.compact_by_id("1001", "摘要")
     assert ok is False
     assert "不在最近3次迭代精简窗口内" in msg
+
+
+# ==================== force 强制精简（事务#3653） ====================
+
+
+def _make_history_3_iterations_with_old_hint():
+    """构造三轮迭代：迭代1含带id提示的工具结果（N=1时在窗口外），迭代3为当前迭代发起compact
+
+    与 test_compact_by_id_cross_iteration_blocked 同构，供 force 对照：
+    同一历史不带force被窗口拦截，带force强制精简成功。
+    """
+    h = MessageHistory()
+    h.add_user("任务")  # idx 0
+    # === 迭代1（将被窗口排除的旧批次） ===
+    h.mark_iteration_start()  # mark1 = 1
+    h.add_assistant(
+        "",
+        tool_calls=[
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "bash", "arguments": '{"command": "cat stale.log"}'},
+            }
+        ],
+    )  # idx 1
+    h.add_tool_result(
+        "c1",
+        "bash",
+        "[ts] 过时的错误结论...\n 请用compact工具清理或精简，id 1234，尽量节省上下文空间！",
+        add_timestamp=False,
+    )  # idx 2
+    # === 迭代2（N=1时的"上一轮"） ===
+    h.mark_iteration_start()  # mark2 = 3
+    h.add_tool_result("c2", "compact", "已精简", add_timestamp=False)  # idx 3
+    # === 迭代3（当前） ===
+    h.mark_iteration_start()  # mark3 = 4
+    h.add_assistant(
+        "",
+        tool_calls=[
+            {"id": "c3", "type": "function", "function": {"name": "compact", "arguments": '{"id": "1234"}'}}
+        ],
+    )  # idx 4
+    return h
+
+
+def test_compact_by_id_force_cross_iteration(monkeypatch):
+    """N=1窗口：同一目标不带force被拦截（错误提示可用force），带force无视窗口精简成功"""
+    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    h = _make_history_3_iterations_with_old_hint()
+    orig = h._messages[2]["content"]
+
+    ok, msg = h.compact_by_id("1234", "已被推翻的过时结论")
+    assert ok is False
+    assert "不在最近1次迭代精简窗口内" in msg
+    # 🔧 事务#3653：窗口拒绝时提示模型自行判断是否force强制精简
+    assert "force=true" in msg and "混淆判断风险" in msg and "前缀缓存" in msg
+    assert h._messages[2]["content"] == orig
+
+    ok2, msg2 = h.compact_by_id("1234", "已被推翻的过时结论", force=True)
+    assert ok2 is True, msg2
+    assert h._messages[2]["content"] == "已被推翻的过时结论"
+    # 成功消息保持统计解析契约前缀（_task_impl._COMPACT_OK_RE），force说明追加在后
+    assert msg2.startswith("已精简：id 1234 对应的工具返回结果，从")
+    assert "force强制精简" in msg2 and "偏移2次迭代" in msg2 and "前缀缓存" in msg2
+    # 工具调用与参数保持不变
+    assert h._messages[1]["tool_calls"][0]["function"]["arguments"] == '{"command": "cat stale.log"}'
+    assert h._messages[2]["tool_call_id"] == "c1"
+
+
+def test_compact_by_id_force_in_window_plain_message():
+    """目标本就在窗口内：force=True等同普通精简，成功消息不带force说明"""
+    h = _make_history_with_compact_hint()
+    orig_len = len(h._messages[2]["content"])
+    ok, msg = h.compact_by_id("1234", "摘要", force=True)
+    assert ok is True
+    assert msg == f"已精简：id 1234 对应的工具返回结果，从{orig_len}字符精简到2字符。"
+    assert h._messages[2]["content"] == "摘要"
+
+
+def test_compact_by_id_force_excludes_current_iteration():
+    """force不放开终点边界：当前迭代的工具结果（模型尚未见过）仍不可精简，且不给force提示"""
+    h = _make_history_with_compact_hint()
+    h.add_tool_result(
+        "c3",
+        "bash",
+        "另一批输出\n 请用compact工具清理或精简，id 1300，尽量节省上下文空间！",
+        add_timestamp=False,
+    )
+    ok, msg = h.compact_by_id("1300", "无用信息", force=True)
+    assert ok is False
+    assert "不在最近3次迭代精简窗口内" in msg
+    assert "force=true" not in msg  # 当前迭代force也无能为力，不给误导提示
+    assert h._messages[-1]["content"] != "无用信息"
+
+
+def test_compact_by_id_force_still_skips_compact_results(monkeypatch):
+    """force不放开compact自身结果排除：force成功消息含marker子串，同id重试不得命中（防假目标）"""
+    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    h = _make_history_3_iterations_with_old_hint()
+    ok, msg = h.compact_by_id("1234", "摘要", force=True)
+    assert ok is True
+    assert "id 1234 " in msg  # 成功消息构成marker子串
+    h.add_tool_result("c3", "compact", msg, add_timestamp=False)  # 模拟引擎写入compact结果
+    ok2, msg2 = h.compact_by_id("1234", "再次精简", force=True)
+    assert ok2 is False
+    assert "未找到" in msg2
+    assert all(m.get("content") != "再次精简" for m in h._messages)
+
+
+def test_compact_by_id_force_not_found():
+    """force=True对不存在的id仍报未找到（force只放开窗口，不凭空造目标）"""
+    h = _make_history_with_compact_hint()
+    ok, msg = h.compact_by_id("9999", "无用信息", force=True)
+    assert ok is False and "未找到" in msg
+
+
+def test_compact_tool_force_param(monkeypatch):
+    """CompactTool：schema含force(boolean)；execute透传force；字符串"false"/"true"正确归一"""
+    tool = CompactTool()
+    schema = tool.parameters
+    assert schema["properties"]["force"]["type"] == "boolean"
+    assert schema["required"] == ["id", "replace"]
+    assert "force" in tool.description and "混淆判断风险" in tool.description
+
+    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    # 字符串"false"不得误触force（bool("false")为真）
+    h0 = _make_history_3_iterations_with_old_hint()
+    tool.set_context(history=h0, task_id=3653)
+    r0 = asyncio.run(tool.execute(id="1234", replace="摘要", force="false"))
+    assert r0.startswith("错误") and "不在最近1次迭代精简窗口内" in r0
+    assert "id 1234，" in h0._messages[2]["content"]  # 原结果未动
+
+    # force=True 透传：跨迭代强制精简
+    h1 = _make_history_3_iterations_with_old_hint()
+    tool.set_context(history=h1)
+    r1 = asyncio.run(tool.execute(id="1234", replace="摘要", force=True))
+    assert r1.startswith("已精简") and "force强制精简" in r1
+    assert h1._messages[2]["content"] == "摘要"
+
+    # 字符串"true"等效true
+    h2 = _make_history_3_iterations_with_old_hint()
+    tool.set_context(history=h2)
+    r2 = asyncio.run(tool.execute(id="1234", replace="摘要", force="true"))
+    assert r2.startswith("已精简") and "force强制精简" in r2
+
+    # 默认不传force：普通窗口语义
+    h3 = _make_history_3_iterations_with_old_hint()
+    tool.set_context(history=h3)
+    r3 = asyncio.run(tool.execute(id="1234", replace="摘要"))
+    assert r3.startswith("错误") and "force=true" in r3
+
