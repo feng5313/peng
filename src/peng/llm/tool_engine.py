@@ -516,11 +516,22 @@ class MessageHistory:
     _THINKING_ONLY = "_thinking_only"
 
     # 🔧 事务#3653：消息时间戳/标记格式（模型据此用compact工具按 ts+part 寻址精简）：
-    # user/tool 正文开头 "[YYYY-MM-DD HH:MM:SS] "；assistant 思考 "[ts] thinking: "、
-    # 正式输出 "[ts] output: "（thinking 存于 reasoning_content 字段，标记使之自描述）
+    # user/tool 正文开头 "[YYYY-MM-DD HH:MM:SS] "；assistant 正文 "[ts] output: "
+    # （无正文的纯 tool_calls 轮仅有该头部，保证每一轮 assistant 都有可见时间戳）。
+    # ⚠️ thinking（reasoning_content）不带可见头部：preserve_thinking / "thinking" 型 provider
+    # 会把 reasoning_content 渲染回 prompt，模型会模仿开头的 "[ts] thinking: " 并幻觉时间戳，
+    # 引擎再加一层前缀 → 逐轮嵌套（事务#3657 实测 90 层嵌套链、模型陷入复读循环）。
+    # 同一轮的 thinking 用该轮 output 头部的时间戳 + part=thinking 寻址（compact_by_ts）。
     _TS_FORMAT = "[%Y-%m-%d %H:%M:%S]"
-    _THINKING_MARK = "thinking: "
+    _THINKING_MARK = "thinking: "  # 仅用于寻址语义（part=thinking），不写入 reasoning_content
     _OUTPUT_MARK = "output: "
+    # assistant 正文头部："[ts] output:" 或 "[ts] output: <正文>"
+    _OUTPUT_HEADER_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] output:(?: |$)")
+    # 模型回显的历史头部链（"[ts] " / "[ts] thinking: " / "[ts] output: " 任意组合）：
+    # 入历史前剥离，防止模型模仿格式导致逐轮嵌套（事务#3657 事故）
+    _ECHO_HEADER_RE = re.compile(
+        r"^(?:\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*(?:thinking:|output:)?\s*)+"
+    )
     # compact按ts寻址的格式：精确到秒或分钟（分钟级前缀匹配该分钟内任意秒）
     _COMPACT_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$")
     _COMPACT_PARTS = ("user", "thinking", "output", "tool")
@@ -528,6 +539,29 @@ class MessageHistory:
     @classmethod
     def _now_ts(cls) -> str:
         return datetime.now().strftime(cls._TS_FORMAT)
+
+    @classmethod
+    def _strip_echoed_headers(cls, text: str) -> str:
+        """剥离模型回显在输出开头的头部链（时间戳/thinking:/output: 任意组合，含嵌套）"""
+        if not text or not text.startswith("["):
+            return text
+        return cls._ECHO_HEADER_RE.sub("", text)
+
+    @classmethod
+    def _normalize_restored_assistant(cls, content, reasoning: str) -> tuple[Any, str]:
+        """恢复历史时清洗事务#3657事故期间写入的嵌套头部（兼容旧持久化上下文）
+
+        - reasoning_content：剥离开头所有头部链（设计修正后 thinking 不带头部）
+        - content：保留首个 "[ts] output:" 头部，剥离其后回显的头部链；无头部则整体剥离
+        """
+        reasoning = cls._strip_echoed_headers(reasoning) if reasoning else reasoning
+        if isinstance(content, str) and content.startswith("["):
+            m = cls._OUTPUT_HEADER_RE.match(content)
+            if m:
+                content = m.group(0) + cls._strip_echoed_headers(content[m.end() :])
+            else:
+                content = cls._strip_echoed_headers(content)
+        return content, reasoning
 
     @classmethod
     def _prefix_text(cls, content: Any, prefix: str) -> Any:
@@ -693,10 +727,17 @@ class MessageHistory:
 
         使用标准 reasoning_content 字段存储，兼容所有大模型 API。
 
+        🔧 事务#3653/#3657：reasoning_content 不带可见的时间戳/标记头部（模型会把渲染回
+        prompt 的 reasoning 当作可续写格式模仿，导致逐轮嵌套）；同一轮的思考用该轮
+        assistant 消息 "[ts] output:" 头部的时间戳 + part=thinking 寻址。模型回显在开头的
+        头部链在入历史前剥离。
+
         Args:
             thinking: thinking 文本内容
             is_deepseek: 是否为 DeepSeek（DeepSeek 保留完整 thinking，其他截断到最后300行）
         """
+        # 先剥离回显头部再截断（截断会在头部前置提示，导致回显头部不在开头而漏剥）
+        thinking = self._strip_echoed_headers(thinking)
         if not thinking:
             return
         # 非 DeepSeek 截断到最后 300 行
@@ -704,12 +745,8 @@ class MessageHistory:
             thinking = self._trim_thinking(thinking, max_lines=self._THINKING_MAX_LINES)
         if not thinking:
             return
-        # 存储为标准格式（🔧 事务#3653：前置时间戳 + "thinking: " 标记，供compact按ts+part寻址）
-        msg = {
-            "role": "assistant",
-            "reasoning_content": f"{self._now_ts()} {self._THINKING_MARK}{thinking}",
-            self._THINKING_ONLY: True,
-        }
+        # 存储为标准格式
+        msg = {"role": "assistant", "reasoning_content": thinking, self._THINKING_ONLY: True}
         self._messages.append(msg)
 
     def add_assistant(
@@ -717,9 +754,11 @@ class MessageHistory:
     ) -> None:
         """添加助手消息
 
-        🔧 事务#3653：正式输出（content）前置时间戳 + "output: " 标记，_reasoning
-        前置同一时间戳 + "thinking: " 标记（空content的纯tool_calls消息不加），
-        供模型按 ts+part 用compact工具精简任意一条输出/思考。
+        🔧 事务#3653：正式输出（content）前置时间戳 + "output: " 标记；无正文的纯
+        tool_calls 轮仅写 "[ts] output:" 头部，保证每一轮 assistant 都有模型可见的时间戳
+        （供 compact 按 ts+part 寻址：part=output 精简本正文，part=thinking 精简同一轮的
+        reasoning_content）。_reasoning 原样存储（不带头部，见 add_thinking 说明）。
+        模型回显在 content/_reasoning 开头的头部链先剥离，防止逐轮嵌套（事务#3657）。
 
         Args:
             content: 助手消息内容
@@ -727,15 +766,18 @@ class MessageHistory:
             _reasoning: reasoning_content 内容（与 tool_calls 合并到同一条消息）
         """
         ts = self._now_ts()
+        content = self._strip_echoed_headers(content) if isinstance(content, str) else content
         if content:
             content = f"{ts} {self._OUTPUT_MARK}{content}"
+        elif tool_calls:
+            content = f"{ts} {self._OUTPUT_MARK}".rstrip()  # 纯tool_calls轮：仅头部
         msg = {"role": "assistant", "content": content}
         if tool_calls:
             msg["tool_calls"] = [
                 tc.to_api_format() if hasattr(tc, "to_api_format") else tc for tc in tool_calls
             ]
         if _reasoning:
-            msg["reasoning_content"] = f"{ts} {self._THINKING_MARK}{_reasoning}"
+            msg["reasoning_content"] = self._strip_echoed_headers(_reasoning)
         self._messages.append(msg)
 
     def replace_tool_call_arguments(self, tool_call_id: str, arguments: dict[str, Any]) -> bool:
@@ -947,9 +989,13 @@ class MessageHistory:
 
         # 🔧 事务#3276：先全历史定位目标结果，按预期节省字符数决定窗口宽度：
         # 预期节省 > 60K 字符时窗口放宽到最多8次迭代（默认N=3）
+        # 🔧 事务#3653：倒序取最后一条命中（最新的结果）。恢复的历史中可能残留上一轮
+        # 运行的同 id 提示（引擎重启后 id 从 1000 重新分配），取最早命中会命中旧结果
+        # 而误判"不在窗口内"（事务#3653 resume 实测）；与 compact_by_ts 的"取最后一条"一致。
         target_idx = -1
         target_len = 0
-        for i, msg in enumerate(self._messages):
+        for i in range(len(self._messages) - 1, -1, -1):
+            msg = self._messages[i]
             if _is_compactable_target(msg) and marker in self._content_text(msg.get("content")):
                 target_idx = i
                 target_len = len(self._content_text(msg.get("content")))
@@ -1026,18 +1072,21 @@ class MessageHistory:
     def compact_by_ts(
         self, ts: str, part: str | None, replace: str, force: bool = False
     ) -> tuple[bool, str]:
-        """按消息开头的时间戳（+ 标记）精简任意一条消息（事务#3653）
+        """按消息开头的时间戳（+ 部位）精简任意一条消息（事务#3653）
 
-        上下文中每条 user/tool 消息正文开头带 "[YYYY-MM-DD HH:MM:SS] "，assistant 的
-        思考（reasoning_content）带 "[ts] thinking: "、正式输出（content）带 "[ts] output: "，
-        模型据此指定精简目标（原则上上下文中任何内容都可由模型决定精简）：
+        上下文中每条 user/tool 消息正文开头带 "[YYYY-MM-DD HH:MM:SS] "，assistant 消息
+        正文开头带 "[ts] output: "（无正文的纯 tool_calls 轮仅有该头部），模型据此指定
+        精简目标（原则上上下文中任何内容都可由模型决定精简）：
         - part=user：user 消息正文（整条替换，多模态附件一并清除）
-        - part=thinking：assistant 的 reasoning_content
-        - part=output：assistant 正式输出 content
+        - part=output：assistant 正式输出 content（纯 tool_calls 轮的头部后无正文，替换即写入正文）
+        - part=thinking：assistant 的 reasoning_content——思考本身不带可见头部（事务#3657：
+          模型会模仿渲染回 prompt 的头部格式导致逐轮嵌套），以同一轮 assistant 消息
+          "[ts] output:" 头部的时间戳定位：reasoning 与正文同消息则替换该消息，否则替换
+          紧邻其前的 thinking-only 消息
         - part=tool：工具结果（同秒并行结果不唯一时取最后一条；工具结果优先用 id 寻址）
         - part 缺省：匹配 user/assistant output/tool 的正文（不含 thinking）
         ts 精确到秒或分钟（"2026-12-22 04:30" 匹配该分钟内任意秒），多个命中取最后一条。
-        替换后保留原时间戳与标记（消息仍自描述时间/部位）。
+        替换后正文保留原时间戳与 output 标记（thinking 不带标记）。
         窗口语义：非 force 仅限最近N批迭代窗口内（与 compact_by_id 一致）；force 无限制
         （含当前迭代注入的 user 消息——模型已见过且知道其时间戳）。
 
@@ -1074,12 +1123,35 @@ class MessageHistory:
             msg = self._messages[i]
             role = msg.get("role")
             field = ""
+            hit_msg_idx = i  # 实际被修改的消息（part=thinking 可能是紧邻的前一条 thinking-only）
             if role == "user" and part_norm in ("", "user"):
                 field = "content"
             elif role == "assistant" and part_norm in ("", "thinking", "output"):
                 if part_norm == "thinking":
-                    field = "reasoning_content" if "reasoning_content" in msg else ""
-                elif part_norm == "output" or not msg.get(self._THINKING_ONLY):
+                    # 思考无可见头部：按同一轮 assistant 消息的 output 头部 ts 定位
+                    if msg.get(self._THINKING_ONLY):
+                        continue
+                    head = self._content_text(msg.get("content"))
+                    if not head.startswith(marker):
+                        continue
+                    if "reasoning_content" in msg:
+                        hit_msg_idx = i
+                    elif (
+                        i > 0
+                        and self._messages[i - 1].get("role") == "assistant"
+                        and self._messages[i - 1].get(self._THINKING_ONLY)
+                    ):
+                        hit_msg_idx = i - 1  # 分离存储的 thinking-only 消息（紧邻其前）
+                    else:
+                        continue  # 该轮无思考
+                    field = "reasoning_content"
+                    matches += 1
+                    if target_idx < 0:
+                        rc = self._messages[hit_msg_idx].get(field) or ""
+                        target_idx, target_field, target_len = hit_msg_idx, field, len(rc)
+                        target_ts = head[: head.index("]") + 1]
+                    continue
+                if part_norm == "output" or not msg.get(self._THINKING_ONLY):
                     field = "content"
             elif role == "tool" and part_norm in ("", "tool"):
                 field = "content"
@@ -1090,7 +1162,7 @@ class MessageHistory:
                 continue
             matches += 1
             if target_idx < 0:
-                target_idx, target_field, target_len = i, field, len(text)
+                target_idx, target_field, target_len = hit_msg_idx, field, len(text)
                 target_ts = text[: text.index("]") + 1]  # 原始秒级时间戳 "[...]"
         if target_idx < 0:
             return False, (
@@ -1124,15 +1196,14 @@ class MessageHistory:
                 f"可加 force=true 强制精简，无视迭代窗口限制（代价：该位置之后的上下文前缀缓存失效）。",
             )
 
-        # 执行替换：保留原时间戳与部位标记（user/tool 无标记）
+        # 执行替换：正文保留原时间戳与 output 标记（user/tool 无标记）；thinking 纯文本不带头部
         msg = self._messages[target_idx]
         if target_field == "reasoning_content":
-            mark = self._THINKING_MARK
+            new_text = replace
         elif msg.get("role") == "assistant":
-            mark = self._OUTPUT_MARK
+            new_text = f"{target_ts} {self._OUTPUT_MARK}{replace}"
         else:
-            mark = ""
-        new_text = f"{target_ts} {mark}{replace}" if mark else f"{target_ts} {replace}"
+            new_text = f"{target_ts} {replace}"
         msg[target_field] = new_text
         logger.info(
             f"[MessageHistory] compact工具已精简{'迭代窗口外(force强制)' if forced else '迭代窗口内'}"
@@ -1184,6 +1255,8 @@ class MessageHistory:
             elif role == "assistant":
                 tool_calls = msg.get("tool_calls")
                 reasoning = msg.get("reasoning_content", "")
+                # 🔧 事务#3657：清洗事故期间写入的嵌套头部（thinking 不带头部；正文保留首个 output 头部）
+                content, reasoning = self._normalize_restored_assistant(content, reasoning)
                 if reasoning and not tool_calls and not content:
                     # 纯 thinking 消息（标准格式）
                     self._messages.append(
@@ -4641,6 +4714,34 @@ class ToolExecutionEngine:
         self._used_compact_ids = {self._compact_id_seq}
         return f"{self._compact_id_seq:04d}"
 
+    def _seed_compact_ids_from_history(self, history: MessageHistory) -> None:
+        """按历史中已存在的 compact id 提示播种分配游标与已用集（事务#3653）
+
+        引擎重启/resume 后 `_compact_id_seq` 回到初始值 9999（新 id 从 1000 起），
+        而恢复的历史中仍残留上一轮运行的 "id xxxx" 提示 → 新旧 id 冲突，
+        compact_by_id 可能命中旧结果。播种后新分配的 id 不与历史中的提示重复。
+        """
+        try:
+            ids: set[int] = set()
+            for m in history._messages:
+                if m.get("role") != "tool" or m.get("name") == "compact":
+                    continue
+                for mm in re.finditer(r"id (\d{4})", MessageHistory._content_text(m.get("content"))):
+                    ids.add(int(mm.group(1)))
+            if not ids:
+                return
+            self._used_compact_ids |= ids
+            # 游标语义为"上一次分配的id"（分配时先自增）：播种到历史最大id，
+            # 使下一个分配值 = max+1，不与历史提示重复。初始游标 9999 是"回绕哨兵"
+            # （分配时 >9999 回绕到 1000），不能参与 max 比较，否则播种永不生效
+            seq = self._compact_id_seq
+            if seq >= 9999:  # 初始/回绕哨兵（下一次分配回绕到 1000）：视为"尚未分配"
+                seq = 999
+            self._compact_id_seq = max(seq, max(ids))
+            logger.debug(f"[ToolEngine] compact id 播种：历史中已有{len(ids)}个id，游标={self._compact_id_seq}")
+        except Exception as e:
+            logger.debug(f"[ToolEngine] compact id 播种失败(忽略): {e}")
+
     def _append_compact_hint(self, history_content):
         """超长工具结果末尾追加compact清理提示（事务#2114）
 
@@ -5262,6 +5363,9 @@ class ToolExecutionEngine:
         _init_max_retries, _ = self._get_empty_response_config()
         self._max_consecutive_empty = _init_max_retries  # 连续空响应上限（可配置，0=无限）
         self._history = history
+        # 🔧 事务#3653：恢复的历史中残留上一轮运行的 compact id 提示（引擎重启后 id 从
+        # 1000 重新分配，与旧提示冲突 → compact_by_id 命中旧结果误判窗口外），按历史播种
+        self._seed_compact_ids_from_history(history)
         self.compact_since_last_progress = 0
         self.last_progress = 0
         # Checklist调用检测初始化

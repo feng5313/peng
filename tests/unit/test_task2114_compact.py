@@ -264,6 +264,42 @@ def test_compact_by_id_success():
     assert ok2 is False
 
 
+def test_compact_by_id_prefers_latest_match():
+    """同 id 多处命中取最后一条（最新）：恢复的历史残留上一轮运行的同 id 提示时，
+    正序取首个会命中旧结果并误判"不在窗口内"（事务#3653 resume 实测）"""
+    h = _make_history_with_compact_hint()
+    # 更早迭代（窗口外）残留同 id 提示
+    h._messages.insert(
+        0,
+        {"role": "tool", "tool_call_id": "c0", "name": "bash",
+         "content": "旧运行的结果\n 请用compact工具清理或精简，id 1234，尽量节省上下文空间！"},
+    )
+    h._iteration_marks = [1, 4]  # 旧结果在首个mark之前（窗口外），目标在窗口内
+    ok, msg = h.compact_by_id("1234", "无用信息")
+    assert ok is True, msg
+    assert h._messages[3]["content"] == "无用信息"  # 最新命中（原 idx2 后移一位）
+    assert h._messages[0]["content"].endswith("id 1234，尽量节省上下文空间！")  # 旧结果未动
+
+
+def test_seed_compact_ids_from_history():
+    """引擎重启/resume 后按恢复历史播种 compact id 游标：新分配的 id 不与历史提示重复"""
+    engine = make_engine()
+    engine._compact_id_seq = 9999  # 模拟引擎重启后的初始游标
+    h = MessageHistory()
+    h.add_tool_result("c1", "bash", "旧结果\n 请用compact工具清理或精简，id 1500，尽量节省上下文空间！", add_timestamp=False)
+    h.add_tool_result("c2", "bash", "旧结果\n 请用compact工具清理或精简，id 1200，尽量节省上下文空间！", add_timestamp=False)
+    engine._seed_compact_ids_from_history(h)
+    assert engine._compact_id_seq == 1500  # 游标=历史最大id
+    assert {1200, 1500} <= engine._used_compact_ids
+    # 新分配的 id 从 1501 起，不与历史中的 1200/1500 冲突
+    assert engine._allocate_compact_id() == "1501"
+    # 无历史 id 时不改动游标
+    engine2 = make_engine()
+    engine2._compact_id_seq = 9999
+    engine2._seed_compact_ids_from_history(MessageHistory())
+    assert engine2._compact_id_seq == 9999 and engine2._used_compact_ids == set()
+
+
 def test_compact_by_id_empty_replace_fallback():
     """replace为空/纯空白：回退占位文案"""
     h = _make_history_with_compact_hint()

@@ -74,31 +74,91 @@ def test_add_user_timestamp_merge_and_restore():
     assert restored._messages[0]["content"].count("[20") == 1
 
 
+_TS_ONLY_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]")
+
+
 def test_add_assistant_and_thinking_marks():
-    """add_assistant 正文 "[ts] output: "、_reasoning "[ts] thinking: "（同一时间戳）；
-    空 content 纯 tool_calls 不加；add_thinking 独立消息 "[ts] thinking: "（截断提示在标记之后）"""
+    """add_assistant 正文 "[ts] output: "；_reasoning 纯文本（不带头部，事务#3657）；
+    纯 tool_calls 轮仅有 "[ts] output:" 头部；空响应保持空content；add_thinking 纯文本"""
     h = MessageHistory()
     h.add_assistant("正式回答", _reasoning="思考过程")
     c = h._messages[0]["content"]
-    r = h._messages[0]["reasoning_content"]
-    mc, mr = _TS_RE.match(c), _TS_RE.match(r)
-    assert mc and c == f"[{mc.group(1)}] output: 正式回答"
-    assert mr and r == f"[{mr.group(1)}] thinking: 思考过程"
-    assert mc.group(1) == mr.group(1)
+    assert re.fullmatch(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] output: 正式回答", c)
+    assert h._messages[0]["reasoning_content"] == "思考过程"
     h.add_assistant("", tool_calls=[_tc("c1", "bash")])
-    assert h._messages[1]["content"] == "" and "reasoning_content" not in h._messages[1]
+    assert re.fullmatch(
+        r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] output:", h._messages[1]["content"]
+    )
+    assert "reasoning_content" not in h._messages[1]
+    h.add_assistant("", tool_calls=[_tc("c2")], _reasoning="合并思考")
+    assert h._messages[2]["reasoning_content"] == "合并思考"
+    assert _TS_ONLY_RE.match(h._messages[2]["content"])
+    h.add_assistant("")  # 空响应（无tool_calls）保持空content，不写头部
+    assert h._messages[3]["content"] == ""
     h.add_thinking("独立思考")
-    t = h._messages[2]["reasoning_content"]
-    assert _TS_RE.match(t) and t.endswith("thinking: 独立思考")
-    assert h._messages[2][MessageHistory._THINKING_ONLY] is True
-    # 非 DeepSeek 截断：时间戳+标记始终在最前
+    assert h._messages[4]["reasoning_content"] == "独立思考"
+    assert h._messages[4][MessageHistory._THINKING_ONLY] is True
+    # 非 DeepSeek 截断：截断提示在最前（无时间戳/标记头部）
     h.add_thinking("\n".join(f"line{i}" for i in range(400)))
-    t2 = h._messages[3]["reasoning_content"]
-    assert _TS_RE.match(t2) and "thinking: [已截断前" in t2
+    assert h._messages[5]["reasoning_content"].startswith("[已截断前")
+
+
+def test_echoed_headers_stripped_on_input():
+    """模型回显历史头部（含嵌套链、幻觉时间戳）：入历史前剥离，防止逐轮嵌套（事务#3657）"""
+    h = MessageHistory()
+    echoed = f"[{D} 05:04:27] thinking: [{D} 05:04:26] thinking: [{D} 05:04:25] thinking: Confirmed:\n- item"
+    h.add_thinking(echoed, is_deepseek=True)
+    assert h._messages[0]["reasoning_content"] == "Confirmed:\n- item"
+    h.add_assistant(
+        f"[{D} 05:04:28] output: [{D} 05:04:27] output: 回答",
+        _reasoning=f"[{D} 05:04:28] thinking: 思考",
+    )
+    assert re.fullmatch(
+        r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] output: 回答", h._messages[1]["content"]
+    )
+    assert h._messages[1]["reasoning_content"] == "思考"
+    # 非回显的正常内容不受影响
+    h.add_assistant("[系统提示] 普通回答")
+    assert h._messages[2]["content"].endswith("output: [系统提示] 普通回答")
+    # 回显剥离先于截断（否则截断提示占据开头导致漏剥）
+    h.add_thinking(f"[{D} 05:04:30] thinking: " + "\n".join(f"l{i}" for i in range(400)))
+    t = h._messages[3]["reasoning_content"]
+    assert t.startswith("[已截断前") and "thinking:" not in t.split("\n")[1]
+
+
+def test_restore_cleans_nested_headers():
+    """恢复事故期间持久化的上下文：reasoning 头部链全剥；content 保留首个 output 头部、剥离其后链"""
+    polluted = [
+        {"role": "user", "content": f"[{D} 05:03:00] 任务"},
+        {
+            "role": "assistant",
+            "content": f"[{D} 05:04:24] output: [{D} 05:04:23] output: 回答",
+            "reasoning_content": (
+                f"[{D} 05:04:24] thinking: [{D} 05:04:27] thinking: [{D} 05:04:26] thinking: Confirmed: x"
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": f"[{D} 05:04:25] thinking: [{D} 05:04:24] thinking: ",
+            "tool_calls": [_tc("c9")],
+        },
+    ]
+    h = MessageHistory()
+    h.from_api_format(polluted)
+    # 无 tool_calls 的 reasoning+content 恢复时拆分为两条（thinking-only + assistant）
+    assert h._messages[1]["reasoning_content"] == "Confirmed: x"
+    assert h._messages[2]["content"] == f"[{D} 05:04:24] output: 回答"
+    assert h._messages[3].get("reasoning_content", "") == ""  # 纯回显剥空
+    assert h._messages[3]["content"] == ""
+    # 再序列化/恢复稳定（不叠加）
+    h2 = MessageHistory()
+    h2.from_api_format(h.to_api_format(thinking_type="thinking"))
+    assert h2._messages[2]["content"] == h._messages[2]["content"]
 
 
 def test_roundtrip_keeps_marks_single_copy():
-    """to_context → from_str 往返：时间戳/标记原样保留且不叠加"""
+    """to_context → from_str 往返：时间戳/标记原样保留且不叠加；thinking 不带头部"""
     h = MessageHistory()
     h.add_system("sys")
     h.add_user("任务", merge=False)
@@ -110,7 +170,8 @@ def test_roundtrip_keeps_marks_single_copy():
     # 恢复时"thinking+content无tool_calls"拆分为两条消息，时间戳/标记原样且不叠加
     restored_asst = [m for m in h2._messages if m.get("role") == "assistant"]
     assert sum(m.get("content", "").count("output: ") for m in restored_asst) == 1
-    assert sum(m.get("reasoning_content", "").count("thinking: ") for m in restored_asst) == 1
+    assert sum(bool(m.get("reasoning_content")) for m in restored_asst) == 1
+    assert all("thinking: " not in m.get("reasoning_content", "") for m in restored_asst)
     assert h2._messages[0]["content"] == h._messages[0]["content"]  # user 恢复不二次加戳
 
 
@@ -241,13 +302,15 @@ def test_compact_by_ts_window_and_force_unlimited(monkeypatch):
     assert ok is False
     assert "不在最近1次迭代精简窗口内" in msg and "force=true" in msg and "偏移2次迭代" in msg
     assert h._messages[1]["reasoning_content"].endswith("思考（很长）")
+    # thinking 以同一轮 output 头部的 ts 寻址；替换为纯文本（不带头部）
     ok, msg = h.compact_by_ts(f"{D} 10:00:01", "thinking", "思考已精简", force=True)
     assert ok is True and "force强制精简" in msg and "偏移2次迭代" in msg
-    assert h._messages[1]["reasoning_content"] == f"[{D} 10:00:01] thinking: 思考已精简"
+    assert msg.startswith(f"已精简：[{D} 10:00:01] thinking消息（消息#1），从")
+    assert h._messages[1]["reasoning_content"] == "思考已精简"
     # 同一 assistant 的 output 单独精简（部位互不影响）
     ok, _ = h.compact_by_ts(f"{D} 10:00:01", "output", "输出已精简", force=True)
     assert ok is True and h._messages[1]["content"] == f"[{D} 10:00:01] output: 输出已精简"
-    assert h._messages[1]["reasoning_content"].endswith("思考已精简")
+    assert h._messages[1]["reasoning_content"] == "思考已精简"
     # 迭代1 的任务 user 消息（窗口外）：force 可精简
     ok, _ = h.compact_by_ts(f"{D} 10:00:00", "user", "任务已精简", force=True)
     assert ok is True and h._messages[0]["content"] == f"[{D} 10:00:00] 任务已精简"
@@ -257,6 +320,64 @@ def test_compact_by_ts_window_and_force_unlimited(monkeypatch):
     ok, msg = h.compact_by_ts(f"{D} 10:00:21", "user", "注入已精简", force=True)
     assert ok is True and h._messages[7]["content"] == f"[{D} 10:00:21] 注入已精简"
     assert "force强制精简" in msg
+
+
+def test_compact_by_ts_thinking_separate_and_header_only(monkeypatch):
+    """thinking 经同一轮 output 头部 ts 寻址：分离存储的 thinking-only（紧邻其前）、纯 tool_calls
+    轮（仅头部）均可；该轮无思考 → 未找到；仅头部的轮 part=output 可补写正文"""
+    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    h = MessageHistory()
+    h._messages = [
+        {
+            "role": "assistant",
+            "reasoning_content": "独立思考",
+            MessageHistory._THINKING_ONLY: True,
+        },  # 0
+        {
+            "role": "assistant",
+            "content": f"[{D} 10:00:10] output: 第二轮输出",
+            "tool_calls": [_tc("c2")],
+        },  # 1
+        {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "name": "read",
+            "content": f"[{D} 10:00:11] 文件内容",
+        },  # 2
+        {
+            "role": "assistant",
+            "content": f"[{D} 10:00:12] output:",
+            "tool_calls": [_tc("c3")],
+            "reasoning_content": "头部轮思考",
+        },  # 3（纯tool_calls轮：仅头部）
+        {"role": "tool", "tool_call_id": "c3", "name": "read", "content": f"[{D} 10:00:13] 内容"},
+        {
+            "role": "assistant",
+            "content": f"[{D} 10:00:14] output:",
+            "tool_calls": [_tc("c4")],
+        },  # 5 无思考
+        {"role": "tool", "tool_call_id": "c4", "name": "read", "content": f"[{D} 10:00:15] 内容"},
+        {"role": "assistant", "content": "", "tool_calls": [_tc("c9", "compact")]},  # 7 当前
+    ]
+    h._iteration_marks = [0, 7]
+    # 分离存储的 thinking-only：用其后 assistant 的 output 头部 ts 寻址
+    ok, msg = h.compact_by_ts(f"{D} 10:00:10", "thinking", "思考已精简")
+    assert ok is True, msg
+    assert msg.startswith(f"已精简：[{D} 10:00:10] thinking消息（消息#0），从4字符精简到5字符")
+    assert h._messages[0]["reasoning_content"] == "思考已精简"
+    # 纯 tool_calls 轮（仅头部）的 reasoning：同消息
+    ok, _ = h.compact_by_ts(f"{D} 10:00:12", "thinking", "x")
+    assert ok is True and h._messages[3]["reasoning_content"] == "x"
+    assert h._messages[3]["content"] == f"[{D} 10:00:12] output:"  # 头部不动
+    # 仅头部的轮 part=output：补写正文（保留时间戳与标记）
+    ok, _ = h.compact_by_ts(f"{D} 10:00:12", "output", "补充正文")
+    assert ok is True and h._messages[3]["content"] == f"[{D} 10:00:12] output: 补充正文"
+    # 该轮无思考（前一条不是 thinking-only）→ 未找到
+    ok, msg = h.compact_by_ts(f"{D} 10:00:14", "thinking", "x")
+    assert ok is False and "未找到" in msg
+    # part 缺省：仅头部的 output 也算正文候选
+    ok, _ = h.compact_by_ts(f"{D} 10:00:14", None, "缺省部位")
+    assert ok is True and h._messages[5]["content"] == f"[{D} 10:00:14] output: 缺省部位"
 
 
 def test_compact_by_ts_errors_and_multimodal(monkeypatch):
@@ -311,7 +432,7 @@ def test_compact_tool_ts_routing(monkeypatch):
     r3 = asyncio.run(
         tool.execute(id="1234", ts=f"{D} 10:00:01", part="thinking", replace="y", force="true")
     )
-    assert r3.startswith("已精简") and h._messages[1]["reasoning_content"].endswith("thinking: y")
+    assert r3.startswith("已精简") and h._messages[1]["reasoning_content"] == "y"
     # 无 ts 时按 id 走原路径
     r4 = asyncio.run(tool.execute(id="1234", replace="z", force=True))
     assert r4.startswith("已精简：id 1234 ")

@@ -1598,7 +1598,8 @@ class LLMPromptsConfig(BaseModel):
     compact_force_hint: str = (
         "⚠️  [{timestamp}] 【上下文80%提醒】事务#{task_id}上下文紧张：当前约 {current_kb}K tokens，"
         "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻用 compact 工具精简历史上下文中无用或可大幅压缩的内容"
-        "（工具结果按 id；user/assistant 消息按开头时间戳 ts+part=user/thinking/output/tool），"
+        "（工具结果按 id；user/assistant 消息按开头时间戳 ts+part=user/thinking/output/tool，"
+        "thinking 用同一轮 assistant 消息 output: 头部的时间戳），"
         "迭代窗口之外的旧内容确有混淆判断风险时加 force=true（无视迭代次数限制），"
         "优先清理过时/已被推翻的信息与超长工具输出，避免上下文继续膨胀触发自动压缩或重启。本提醒只发一次。"
     )

@@ -7,10 +7,11 @@ compact 工具：清理/精简上下文中无用的超长内容（事务#2114/#2
    " 返回结果较长（NNNN字符），如果无用或可以用总结大幅精简，请用compact工具清理或精简，id xxxx，尽量节省上下文空间！"
    其中 xxxx 为该结果的唯一4位数字ID，NNNN为该结果字符数。
 2. ts+part 寻址（事务#3653，任意消息）：上下文中每条 user/assistant/tool 消息开头都带
-   "[YYYY-MM-DD HH:MM:SS]" 时间戳；assistant 的思考（reasoning_content）带 "thinking: "
-   标记、正式输出（content）带 "output: " 标记。模型原则上可自行决定对上下文中任何
-   内容精简：按 ts（精确到秒或分钟）+ part=user/thinking/output/tool 指定目标，
-   替换后保留原时间戳与标记。
+   "[YYYY-MM-DD HH:MM:SS]" 时间戳；assistant 消息正文带 "output: " 标记（无正文的纯
+   tool_calls 轮仅有该头部）。模型原则上可自行决定对上下文中任何内容精简：按 ts
+   （精确到秒或分钟）+ part=user/thinking/output/tool 指定目标。thinking 本身不带可见
+   标记（事务#3657：模型会模仿渲染回 prompt 的头部导致逐轮嵌套），用同一轮 assistant
+   消息 "[ts] output:" 头部的时间戳 + part=thinking 寻址。替换后正文保留原时间戳与标记。
 
 精简语义：
 - 命中消息的对应字段整体替换为指定精简文字（多模态附件一并清除），工具调用记录和参数保持不变
@@ -47,7 +48,7 @@ class CompactTool(Tool):
     @property
     def description(self) -> str:
         return """如果上下文中有较长无用或可被大幅精简的信息，用此工具清理或精简之，节省上下文空间。
-上下文中每条 user/assistant/tool 消息开头都带 [时间戳]；assistant 的 thinking 带 thinking: 标记、正式输出带 output: 标记。
+上下文中每条 user/assistant/tool 消息开头都带 [时间戳]；assistant 消息正文带 output: 标记（无正文的纯工具调用轮仅有该头部），同一轮的 thinking 用相同时间戳 + part=thinking 指定。
 - 寻址（二选一）：id=工具结果末尾提示中的4位数字ID；ts=消息开头的时间戳（可只到分钟，如 2026-12-22 04:30）+ part=user/thinking/output/tool（缺省=任意消息正文，不含thinking）。原则上上下文中任何内容都可由你决定精简
 - 不加force：只能精简最近3次迭代（llm.compact_window_iterations可配）内的内容，不能跨迭代精简；按id精简工具结果预期节省超过60K字符时放宽到最多8次迭代
 - force（自行判断，默认false）：无视迭代次数限制，加force无限制。仅当目标属于有混淆判断风险的垃圾上下文（已被推翻/过时的结论、误读的数据、会误导当前判断的错误信息）时置true；代价是该位置之后的上下文前缀缓存失效，单纯为了节省空间不要用
@@ -70,14 +71,15 @@ class CompactTool(Tool):
                     "type": "string",
                     "description": (
                         "按时间戳寻址（与id二选一）：要精简的消息开头的时间戳，如 2026-12-22 04:30:29"
-                        "（可只到分钟 2026-12-22 04:30，取该分钟内最后一条）；需配合 part 指定部位"
+                        "（可只到分钟 2026-12-22 04:30，取该分钟内最后一条）；需配合 part 指定部位，"
+                        "part=thinking 时给同一轮 assistant 消息 output: 头部的时间戳"
                     ),
                 },
                 "part": {
                     "type": "string",
                     "enum": ["user", "thinking", "output", "tool"],
                     "description": (
-                        "配合ts：消息部位。user=用户消息正文；thinking=assistant思考；"
+                        "配合ts：消息部位。user=用户消息正文；thinking=assistant该轮思考；"
                         "output=assistant正式输出；tool=工具结果（同秒并行结果取最后一条，工具结果优先用id）；"
                         "缺省=任意消息正文（不含thinking）"
                     ),
