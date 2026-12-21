@@ -267,6 +267,22 @@ def call_read_timeout(timeout_read: float, first_token_allowance: float) -> floa
     return max(float(timeout_read) + 1.0, float(first_token_allowance) + 1.0)
 
 
+def resolve_stall_timeout(timeout_read: float, override: float | None) -> float:
+    """🔧 事务#3616：本次请求的有效停滞阈值——ToolEngine在同请求连续停滞时可按请求放宽。
+
+    仅接受比配置timeout_read更大的override（放宽只会更宽容，绝不收紧）；None/非法值
+    一律回落timeout_read。纯函数便于测试锁死。
+    """
+    base = float(timeout_read)
+    if override is None:
+        return base
+    try:
+        val = float(override)
+    except (TypeError, ValueError):
+        return base
+    return val if val > base else base
+
+
 @dataclass
 class StreamChunk:
     """流式响应块"""
@@ -276,6 +292,10 @@ class StreamChunk:
     tool_calls: list[ToolCall] | None = None
     finish_reason: str | None = None
     usage: dict | None = None  # API返回的token用量 {prompt_tokens, completion_tokens, total_tokens}
+    # 🔧 事务#3617：工具调用参数的流式增量片段（JSON文本片段）。
+    # 此前参数流只在finish_reason时整包yield，模型在参数内退化复读（事务#3612：
+    # purpose复读175KB、持续122秒）期间引擎完全不可见，无法中途熔断。
+    tool_args: str | None = None
 
 
 # ==================== AGENTS.md 加载（事务#1672） ====================
@@ -958,6 +978,7 @@ class GLMClient:
         retry: int | None = None,
         failed: bool | None = None,
         extra_forbidden: list[str] | None = None,
+        stall_timeout_override: float | None = None,
     ) -> AsyncGenerator[StreamChunk]:
         """
         流式调用 LLM
@@ -1087,6 +1108,9 @@ class GLMClient:
                     prefer_vision_parts if _vision_return_target else prefer_vision
                 ),
                 min_context_tokens=min_context_tokens,
+                # 🔧 事务#3616：标记provider失败时把真实原因落盘（SSE停滞/连接错误…），
+                # 供冷却提示文案显示——此前启发式冷却原因全丢，提示一律误称"额度"
+                failure_reason=(self.error or "") if should_mark_failed else "",
             )
         else:
             provider_data = None
@@ -1172,6 +1196,16 @@ class GLMClient:
         # 把正常慢prefill误判为断流→重试→切换provider→缓存全量失效→更慢→
         # 必超时。首chunk之后维持timeout_read原语义（#2289不回退）。
         # tools计入估算（服务端真实prefill含工具schema，#2304实测工具定义~55KB）。
+        # 🔧 事务#3616：ToolEngine在**同一请求**连续停滞时可放宽本次请求的停滞容忍
+        # （现场取证：z-glm5.4在生成长tool_call参数期间不下发任何流式字节，固定30s
+        # 必误判为断流；#3613同一请求原样重试63次、进程崩溃重启6次）。socket read
+        # 与应用层stall两层超时必须同口径放宽（#2306教训），首token预算下限同步。
+        _stall_timeout = resolve_stall_timeout(self.config.timeout_read, stall_timeout_override)
+        if _stall_timeout > float(self.config.timeout_read):
+            logger.info(
+                f"[LLM Client] provider={self.provider} 本次请求停滞容忍"
+                f"由 {self.config.timeout_read:.0f}s 放宽至 {_stall_timeout:.0f}s（事务#3616）"
+            )
         _est_first_tokens = estimate_messages_tokens(messages)
         if tools:
             try:
@@ -1179,7 +1213,7 @@ class GLMClient:
             except (TypeError, ValueError):
                 pass
         _first_token_allowance = first_token_allowance_seconds(
-            _est_first_tokens, self.compact_threshold, floor_seconds=self.config.timeout_read
+            _est_first_tokens, self.compact_threshold, floor_seconds=_stall_timeout
         )
 
         # HTTP 客户端
@@ -1190,7 +1224,7 @@ class GLMClient:
         # 非空"正是31s read超时先炸），两层超时口径必须一致。
         timeout_config = httpx.Timeout(
             connect=self.config.timeout_connect,  # 连接超时
-            read=call_read_timeout(self.config.timeout_read, _first_token_allowance),  # 读取超时（事务#2306同口径）
+            read=call_read_timeout(_stall_timeout, _first_token_allowance),  # 读取超时（事务#2306/#3616同口径）
             write=self.config.timeout_write,  # 写入超时
             pool=self.config.timeout_pool,  # 连接池超时
         )
@@ -1637,7 +1671,7 @@ class GLMClient:
                 sse_error_pending = False  # SSE error 事件待处理标记
 
                 line_count = 0
-                stall_timeout = self.config.timeout_read
+                stall_timeout = _stall_timeout  # 事务#3616：含ToolEngine按请求放宽的override
 
                 def _effective_stall_timeout() -> float:
                     """🔧 事务#2306：首个chunk前用动态首token预算，之后维持原阈值"""
@@ -1927,6 +1961,10 @@ class GLMClient:
                                 arg_str = func["arguments"]
                                 current_tool_calls[index]["function"]["arguments"] += arg_str
                                 tc_len += len(arg_str)
+                                # 🔧 事务#3617：参数增量实时yield给引擎——模型在工具参数内
+                                # 退化复读（#3612 purpose复读175KB/122秒）此前只在finish时整包
+                                # 到达，引擎的输出有效性检查器看不到参数流，无法中途熔断
+                                yield StreamChunk(tool_args=arg_str)
                             if tc_len > 0:
                                 try:
                                     from peng.llm.throughput_tracker import get_throughput_tracker

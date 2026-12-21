@@ -41,7 +41,11 @@ from peng.service.tool_backup import ToolBackupManager
 import json
 from peng.common.colors import ANSI_COLORS, colorize, get_colors
 from peng.config import get_agent_name, get_master_name, load_config
-from peng.config.loader import AllProvidersBlockedError, parse_quota_reset_time
+from peng.config.loader import (
+    AllProvidersBlockedError,
+    AllProvidersForbiddenError,
+    parse_quota_reset_time,
+)
 from peng.llm.rate_gate import RATE_GATE_MAX_WINDOW_SECONDS, get_rate_gate, rate_domain_key
 from peng.hooks.manager import HookManager
 from peng.llm.client import (
@@ -224,6 +228,18 @@ CONTEXT_LENGTH_KEYWORDS = [
 # 即达90秒阈值触发切换；孤立偶发停滞（窗口内仅1~2次）同provider重试。
 _STALL_WINDOW_SECONDS = 180.0
 _STALL_SWITCH_THRESHOLD_SECONDS = 90.0
+
+# 🔧 事务#3616：同一请求连续停滞的停滞容忍放宽——现场取证（#3613）：z-glm5.4在生成
+# 长tool_call参数（整文件write）期间不下发任何流式字节，固定30s必判停滞；而同一请求
+# 原样重试是**确定性复现**（63次停滞、6次进程崩溃重启、零进展），毫无意义。
+#   第1次停滞：原样重试（偶发停滞可恢复）；
+#   第2次停滞：本次请求的停滞容忍放宽为 停滞阈值×倍增（上限cap），给provider完成
+#             长tool_call生成的时间（两层超时在client内同口径放宽）；
+#   放宽后仍停滞（第_STALL_OVERRIDE_BREAK_RETRY次）：判定"该provider对本请求必然停滞"
+#             →事务级禁止列表切换其他provider，不再耗满5次×30s。
+_STALL_RETRY_TIMEOUT_MULTIPLIER = 6.0
+_STALL_RETRY_TIMEOUT_MAX = 300.0
+_STALL_OVERRIDE_BREAK_RETRY = 3
 
 # 🔧 事务#2289：断流保留响应熔断阈值——连续N轮"断流但content非空保留响应"
 # （#2235路径）判定服务器持续性在tool_calls传输阶段断流，转长冷却限频重试。
@@ -1909,6 +1925,9 @@ class _StreamContentChecker:
         self.repeated_word_detected = False
         self.degenerate_detected = False
         self.content_loop_detected = False
+        # 🔧 事务#3617：工具参数流复读检测标志（参数在finish时才整包到达，检测到即
+        # 熔断整轮：tool_calls尚未产生，垃圾参数不会被执行、不会进入history）
+        self.tool_args_loop_detected = False
         self.wait_hit_count = 0
         self.thinking_duplicate_count = 0
         # 检查状态（仅后台线程读写）
@@ -1918,6 +1937,9 @@ class _StreamContentChecker:
         self.content_repeated_state: dict = {}
         self.thinking_phrase_state: dict = {}
         self.content_phrase_state: dict = {}
+        self.tool_args_repeated_state: dict = {}
+        self.tool_args_phrase_state: dict = {}
+        self.tool_args_fed = 0  # 本轮流式参数累计字符数（两级阈值切换依据）
         self.thinking_recent_lines: list = []
         self.thinking_buffer = ""
         self.content_dup_count = 0
@@ -1969,6 +1991,8 @@ class _StreamContentChecker:
             try:
                 if kind == "thinking":
                     self._check_thinking(text)
+                elif kind == "tool_args":
+                    self._check_tool_args(text)
                 else:
                     self._check_content(text)
             except Exception as e:
@@ -2134,6 +2158,66 @@ class _StreamContentChecker:
         if content_loop:
             self.content_loop_detected = True
             self._mark_stop("content_dead_loop")
+
+    def _check_tool_args(self, text: str) -> None:
+        """🔧 事务#3617：工具调用参数流复读检测（事务#3612漏检根因修复）。
+
+        模型在生成工具参数时退化复读（#3612：bash purpose 把一句中文复读成
+        157KB/175KB，第二次持续122秒才自行结束），此前参数流不经过本检查器，
+        只能靠事后 purpose 长度校验兜底——复读若发生在 write/edit 的 content 等
+        无上限字段，垃圾会被原样写盘并进入history每轮重发。
+
+        只启用复读类检测（重复词语 + 重复短语，阈值用 content_dead_loop_threshold
+        与 thinking/content 同套算法），不启用纯符号检测：文件内容/命令里合法出现
+        长串非字母字符（框线表格、数字序列、缩进）的概率远高于自然语言输出。
+        unit资格校验（首字符字母/CJK + 含词干）天然排除JSON语法与代码片段误报。
+        """
+        cfg = self._cfg
+        # 两级阈值：参数流累计 <8KB 时用 50——参数常承载文件内容/数据行，几十行完全
+        # 相同的内容（markdown表格同值行、JSON数组同构元素、CSV同值行）合法概率远高
+        # 于自然语言输出；累计 ≥8KB 后收紧回 content阈值——正常参数极少超过8KB（bash
+        # command≤4096字节；write单次建议≤500行），超长参数流里再出现8次连续复读几乎
+        # 必是退化（几百行同值表格本就该用脚本生成）。两级都能在复读开始后数KB内熔断
+        # （#3612实测175KB/122秒，损失<5%）。重复词语检测沿用全局阈值（6个连续相同
+        # 词在任何文本里都是退化）。
+        if self.tool_args_fed < 8192:
+            phrase_threshold = max(cfg["content_dead_loop_threshold"], 50)
+        else:
+            phrase_threshold = cfg["content_dead_loop_threshold"]
+        self.tool_args_fed += len(text)
+        # 1. 重复词语
+        if (
+            cfg["repeated_word_threshold"] > 0
+            and not self.repeated_word_detected
+        ):
+            if self.engine._scan_repeated_words(
+                text, self.tool_args_repeated_state, cfg["repeated_word_threshold"]
+            ):
+                self._mark_tool_args_stop(
+                    f"连续{cfg['repeated_word_threshold']}个相同词语"
+                )
+                return
+        # 2. 重复短语
+        if cfg["repeated_phrase_maxlen"] >= 2 and not self.repeated_word_detected:
+            if self.engine._scan_repeated_phrases(
+                text,
+                self.tool_args_phrase_state,
+                phrase_threshold,
+                cfg["repeated_phrase_maxlen"],
+            ):
+                self._mark_tool_args_stop(
+                    f"连续{phrase_threshold}个相同短语(≤{cfg['repeated_phrase_maxlen']}字符)"
+                )
+
+    def _mark_tool_args_stop(self, detail: str) -> None:
+        self.repeated_word_detected = True
+        self.tool_args_loop_detected = True
+        logger.warning(
+            f"⚡ [ToolEngine] 事务#{self.task_id}检测到工具参数复读无效输出"
+            f"({detail})，熔断本轮：丢弃未完成参数，保留已输出的thinking/content"
+        )
+        self._mark_stop("tool_args_loop")
+
 
 
 # ==================== 工具执行引擎 ====================
@@ -4951,6 +5035,9 @@ class ToolExecutionEngine:
         # 其他事务不受影响。provider成功服务本事务一次即清空（服务恢复自愈）。
         self._stall_banned_providers: set[str] = set()
         self._stall_breaker_rounds: int = 0
+        # 🔧 事务#3616：同请求连续停滞时放宽的本次请求停滞容忍（None=未放宽），经
+        # chat_stream(stall_timeout_override=...)传入client；流成功一次即复位。
+        self._stall_timeout_override: float | None = None
         # 🔧 事务#2235：网络瞬时错误(ReadError等)熔断计数——
         # _transient_rounds：内层5次重试耗尽的连续轮次（成功一次流即重置）。
         # content非空的断流在TransportError分支直接保留响应走正常收尾（不重试），
@@ -5256,6 +5343,8 @@ class ToolExecutionEngine:
             # 重复词语无效输出检测：thinking/content连续N个相同英文单词或中文词语判定无效
             _repeated_word_threshold = self.llm.config.repeated_word_threshold  # 0=禁用
             repeated_word_detected = False  # 重复词语无效输出检测标志（checker同步）
+            # 🔧 事务#3617：工具参数流复读检测标志（checker同步）
+            tool_args_loop_detected = False
             # 重复短语无效输出检测（单词级/行级检测的兜底，事务#1599漏检场景）
             _repeated_phrase_maxlen = self.llm.config.repeated_phrase_maxlen  # <2=禁用
             # 🔧 事务#3166：chunk循环内禁止访问self.llm.config——config是property，
@@ -5343,6 +5432,8 @@ class ToolExecutionEngine:
                             if self._stall_banned_providers
                             else None
                         ),
+                        # 🔧 事务#3616：同请求连续停滞时放宽本次请求的停滞容忍
+                        stall_timeout_override=self._stall_timeout_override,
                     )
                     logger.debug("[ToolEngine] chat_stream调用成功，开始迭代")
                     # 每次LLM调用前更新定价（provider可能切换）
@@ -5432,6 +5523,17 @@ class ToolExecutionEngine:
                                 should_skip_iteration = True
                                 break
 
+                        # 3.5 🔧 事务#3617：工具参数流增量检查——模型在参数内退化复读
+                        # （#3612 purpose复读175KB/122秒）此前参数流对本循环不可见，只能在
+                        # finish后靠purpose长度校验兜底；现在client逐段yield参数增量，
+                        # feed入检查器检测复读，命中即熔断本轮（tool_calls尚未产生，
+                        # 垃圾参数不会被执行、不会进入history）
+                        if chunk.tool_args:
+                            checker.feed("tool_args", chunk.tool_args)
+                            if checker.stop_requested():
+                                should_skip_iteration = True
+                                break
+
                         # 4. 收集工具调用
                         if chunk.tool_calls:
                             tool_calls = chunk.tool_calls
@@ -5502,6 +5604,7 @@ class ToolExecutionEngine:
                     repeated_word_detected = checker.repeated_word_detected
                     degenerate_loop_detected = checker.degenerate_detected
                     content_loop_detected = checker.content_loop_detected
+                    tool_args_loop_detected = checker.tool_args_loop_detected
                     wait_hit_count = checker.wait_hit_count
                     thinking_duplicate_count = checker.thinking_duplicate_count
                     # 🔧 事务#2178：显式关闭本次LLM调用的流生成器（紧急中断/无效输出
@@ -5546,6 +5649,15 @@ class ToolExecutionEngine:
                     # → chat_stream failed=False 禁止标记provider失败），不直接切换provider；
                     # 仅当3分钟滚动窗口内停滞累计时长占比过半（>=90秒）时判定该provider
                     # 当前不可用，才切换provider并清空窗口重新计时。
+                    # 🔧 事务#3616：同一请求的停滞是**确定性**的（#3613：模型每次都在
+                    # "一次write整文件"时停滞，同请求原样重试63次零进展、进程崩溃重启6次）：
+                    #   第1次停滞：原样重试（偶发停滞可恢复，#3607两次即恢复）；
+                    #   第2次停滞：放宽本次请求的停滞容忍（provider生成长tool_call参数期间
+                    #             不下发流式字节），而非原样再试；
+                    #   放宽后仍停滞：事务级禁止该provider并切换，不再耗满5次×停滞阈值。
+                    #   切换只写事务级禁止列表，不标记全局失败/冷却——停滞是本事务请求
+                    #   特异的，并发其他事务在同一provider上正常成功（#3613停滞期间
+                    #   #3616同provider调用全部成功，却被跨进程冷却拖累每次先等10秒）。
                     retry += 1
                     is_rate_limited = False  # 非429，重置限流标志
                     is_content_filtered = False  # 非内容审核错误，重置标志
@@ -5554,43 +5666,94 @@ class ToolExecutionEngine:
                     stall_switched, window_stall_seconds = self._register_stall_event(
                         stall_events, e.timeout
                     )
+                    _override_just_set, _stall_ban_now, _stall_break = self._plan_stall_retry(
+                        retry, e.timeout, provider_name, stall_switched
+                    )
+                    # 🔧 事务#3616：停滞路径**绝不**标记全局失败/冷却（切换已由事务级禁止
+                    # 列表承担）。此前漏设此标志→failed=None→retry>0即should_mark_failed
+                    # →每次停滞重试都写跨进程冷却且倍增，所有同provider事务每次调用先等10秒。
+                    is_transient_error = True
+                    if _override_just_set:
+                        # 第2次停滞：放宽本次请求的停滞容忍（事务#3616）
+                        _stall_msg = (
+                            f"⏳  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
+                            f"{ANSI_COLORS.get('bright_yellow')}"
+                            f"事务#{task_id} provider={provider_name} 同一请求连续{retry}次SSE流停滞"
+                            f"（每次静默{e.timeout:.0f}秒，常见于provider生成长tool_call参数期间"
+                            f"不下发流式字节），本次请求停滞容忍放宽至"
+                            f"{self._stall_timeout_override:.0f}秒后重试，再停滞则切换provider。"
+                            f"{ANSI_COLORS.get('reset')}\n"
+                        )
+                        logger.warning(
+                            f"⏳ [ToolEngine] 事务#{task_id} provider={provider_name} 同请求连续"
+                            f"{retry}次SSE停滞，停滞容忍 {e.timeout:.0f}s→"
+                            f"{self._stall_timeout_override:.0f}s 后重试（事务#3616）"
+                        )
+                        get_output_manager().write_output(
+                            task_id=task_id,
+                            content=_stall_msg,
+                            source="system",
+                        )
                     if stall_switched:
                         logger.warning(
                             f"🤖 事务#{task_id}SSE流停滞3分钟窗口累计{window_stall_seconds:.0f}秒"
                             f"占比过半，切换provider重试(第{retry}次)。"
                         )
-                        is_transient_error = False  # 允许切换provider
                     else:
-                        is_transient_error = True  # 禁止切换provider，同provider重新请求
                         logger.info(
                             f"🤖 事务#{task_id}大模型SSE流停滞超过{e.timeout}秒"
                             f"provider={provider_name}，同provider重新请求"
                             f"(3分钟窗口内停滞累计{window_stall_seconds:.0f}秒)。"
                         )
                     self.llm.error = f"SSE流停滞超过{e.timeout}秒 (provider={provider_name})"
-                    if retry >= 5:
+                    if _stall_ban_now and provider_name not in self._stall_banned_providers:
+                        self._stall_banned_providers.add(provider_name)
+                        logger.warning(
+                            f"🤖 事务#{task_id} provider={provider_name}对本请求持续SSE停滞"
+                            f"（第{retry}次），加入本事务禁止列表（事务级熔断，不写全局冷却，"
+                            f"不影响其他事务），切换其他provider。"
+                        )
+                    if _stall_break:
                         logger.error(
                             f"🤖 事务#{task_id}SSE流停滞已重试{retry}次仍失败，跳出重试循环。"
                         )
-                        # 🔧 事务#2695：停滞重试轮次熔断——连续2轮（10次停滞）
-                        # 耗尽说明该provider对本事务的请求模式（上下文大小/附件）
-                        # 持续流中断，与其他事务的成功无关（全局failure_count会被
-                        # 小请求成功洗白，冷却机制对此无效）。加入本事务禁止列表
-                        # 强制fallback其他provider，且本事务不再回头。
-                        self._stall_breaker_rounds += 1
-                        if self._stall_breaker_rounds >= 2 and provider_name not in (
-                            "unknown",
-                            "",
-                        ):
-                            if provider_name not in self._stall_banned_providers:
-                                self._stall_banned_providers.add(provider_name)
-                                logger.warning(
-                                    f"🤖 事务#{task_id} provider={provider_name}连续"
-                                    f"{self._stall_breaker_rounds}轮SSE停滞耗尽，"
-                                    f"加入本事务禁止列表（事务级熔断，不影响其他事务），"
-                                    f"强制切换其他provider。"
-                                )
                         break
+                    self.exit_on_unexpected_status()
+                    continue
+                except AllProvidersForbiddenError as e:
+                    # 🔧 事务#3616：启用中的provider全部被本事务停滞禁止列表排除（锁定/
+                    # 唯一启用的provider）。此前get_provider在此处sys.exit(1)杀死事务进程
+                    # →heartbeat强制重启→禁止列表随进程清空→同一请求再停滞（#3613循环
+                    # 6次、每次重发72K上下文）。现在：放宽禁止列表（这些provider本身可用，
+                    # 只是对本请求停滞），保持已放宽的停滞容忍重试，并把现状醒目写入事务
+                    # 输出——风主可紧急info让模型分块输出/激活其他provider/暂停取消。
+                    _fb_names = list(getattr(e, "forbidden", []) or [])
+                    for _fb in _fb_names:
+                        self._stall_banned_providers.discard(_fb)
+                    if self._stall_timeout_override is None:
+                        self._stall_timeout_override = self._stall_override_for(
+                            self.llm.config.timeout_read
+                        )
+                    _fb_msg = (
+                        f"⛔  [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
+                        f"{ANSI_COLORS.get('bright_red')}"
+                        f"事务#{task_id} 无其他可用provider可切换（{', '.join(_fb_names) or '当前provider'}"
+                        f"是唯一启用的provider，且对当前请求持续SSE流停滞），已取消事务级禁止，"
+                        f"以放宽的停滞容忍{self._stall_timeout_override:.0f}秒继续重试。"
+                        f"若持续停滞：可紧急info指示模型把大文件拆成多次小批量写入，"
+                        f"或激活其他provider、暂停/取消事务。{ANSI_COLORS.get('reset')}\n"
+                    )
+                    logger.error(
+                        f"⛔ [ToolEngine] 事务#{task_id} provider全部被事务级禁止列表排除："
+                        f"{_fb_names}，放宽禁止并以停滞容忍{self._stall_timeout_override:.0f}s重试（事务#3616）"
+                    )
+                    if self._should_report_system_error(_fb_msg):
+                        get_output_manager().write_output(
+                            task_id=task_id,
+                            content=_fb_msg,
+                            source="system",
+                        )
+                    self.llm.error = f"无其他可用provider切换（{','.join(_fb_names)}对本请求停滞）"
                     self.exit_on_unexpected_status()
                     continue
                 except AllProvidersBlockedError as e:
@@ -6265,6 +6428,8 @@ class ToolExecutionEngine:
                 # 🔧 事务#2695：流完整成功，重置停滞熔断计数；当前provider成功
                 # 服务本事务一次即从禁止列表移除（服务恢复自愈，允许重新尝试）
                 self._stall_breaker_rounds = 0
+                # 🔧 事务#3616：流完整成功，复位同请求停滞容忍放宽
+                self._stall_timeout_override = None
                 if self.llm.provider in self._stall_banned_providers:
                     self._stall_banned_providers.discard(self.llm.provider)
                     logger.info(
@@ -6333,9 +6498,19 @@ class ToolExecutionEngine:
                         self._provider_switch_pending = True
                         # 不continue：落入下方公共provider失败等待路径
                     else:
+                        # 🔧 事务#3616：停滞熔断已把当前provider加入事务级禁止列表时，
+                        # 下一次get_provider会**切换**而非重试同一provider——旧日志在此
+                        # 仍写"继续重试同一provider"，与同一秒前的"强制切换其他provider"
+                        # 自相矛盾（#3613现场日志）。
+                        _banned_now = self.llm.provider in self._stall_banned_providers
                         logger.info(
                             f"🌐 [ToolEngine] 事务#{task_id} 网络瞬时错误重试耗尽"
-                            f"(第{self._transient_rounds}轮)，5秒后继续重试同一provider={self.llm.provider}"
+                            f"(第{self._transient_rounds}轮)，"
+                            + (
+                                f"5秒后切换其他provider重试（{self.llm.provider}已入本事务禁止列表）"
+                                if _banned_now
+                                else f"5秒后继续重试同一provider={self.llm.provider}"
+                            )
                         )
                         await asyncio.sleep(5)
                         continue  # 回到外层 while True 循环，重试同一provider（未被标记失败）
@@ -6557,6 +6732,40 @@ class ToolExecutionEngine:
             # 直接进入下一轮迭代，下一轮会重新获取新消息/info并注入到历史中
             if should_skip_iteration:
                 logger.info(f"⚡ [ToolEngine] 事务#{task_id}因中断信号跳过本次迭代，重新开始新一轮")
+
+                # 🔧 事务#3617：工具参数复读熔断（事务#3612：purpose复读175KB/122秒
+                # 未被检测）。参数流被丢弃（tool_calls尚未产生，垃圾不会执行/进history），
+                # 已输出的thinking/content是有效内容：截掉末尾不完整行后保存，注入干预
+                # 提醒后继续下一轮。不走下方"丢弃最后2行"分支——被复读的是参数而非
+                # thinking/content，且该分支的提示文案（最后2行已丢弃）不符合实际。
+                if tool_args_loop_detected:
+                    intervention = self._prompts.tool_args_loop_intervention
+                    get_output_manager().write_output(
+                        task_id=task_id,
+                        content=f"{ANSI_COLORS.get('bright_red')}{intervention}{ANSI_COLORS.get('reset')}\n",
+                        source="system",
+                    )
+                    thinking_to_save = thinking
+                    if thinking_to_save and not thinking_to_save.endswith("\n"):
+                        last_nl = thinking_to_save.rfind("\n")
+                        if last_nl >= 0:
+                            thinking_to_save = thinking_to_save[: last_nl + 1]
+                    if thinking_to_save:
+                        _is_deepseek = "deepseek" in (self.llm.provider or "")
+                        history.add_thinking(thinking_to_save, is_deepseek=_is_deepseek)
+                        if content:
+                            history.add_assistant(content)
+                    elif content:
+                        history.add_assistant(content)
+                    history.add_user(intervention)
+                    self._save_history(history)
+                    logger.info(
+                        f"⚡ [ToolEngine] 事务#{task_id}工具参数复读已熔断"
+                        f"(thinking保留{len(thinking_to_save)}字符, content保留{len(content)}字符)，"
+                        f"注入提醒继续迭代"
+                    )
+                    self._iteration += 1
+                    continue
 
                 # 纯符号/重复词语无效输出：丢弃最后2行，保留其余有效内容到history，
                 # 注入提醒后继续下一轮迭代，避免垃圾流污染上下文但保留已消耗token的有效部分
@@ -8058,6 +8267,53 @@ class ToolExecutionEngine:
             logger.debug(f"[ToolEngine] 事务#{self._task_id}关闭LLM流生成器时被取消(忽略)")
         except Exception as e:
             logger.debug(f"[ToolEngine] 关闭LLM流生成器失败(忽略): {e}")
+
+    def _stall_override_for(self, stall_timeout: float) -> float:
+        """按请求放宽后的停滞容忍（事务#3616）：停滞阈值×倍增，上限cap"""
+        return min(
+            max(float(stall_timeout), 1.0) * _STALL_RETRY_TIMEOUT_MULTIPLIER,
+            _STALL_RETRY_TIMEOUT_MAX,
+        )
+
+    def _plan_stall_retry(
+        self, retry: int, stall_timeout: float, provider_name: str, stall_switched: bool
+    ) -> tuple[bool, bool, bool]:
+        """SSE停滞重试决策（事务#3616；#3613现场：同请求原样重试63次零进展）
+
+        同一请求的停滞是**确定性**的（模型每次都在"一次write整文件"时停滞）：
+        - 第1次（retry==1）：原样重试（偶发停滞可恢复，#3607两次即恢复）；
+        - 第2次（retry==2）：放宽本次请求的停滞容忍（_stall_timeout_override，经
+          chat_stream(stall_timeout_override=...)传入client，两层超时同口径放宽）；
+        - 放宽后仍停滞（retry>=_STALL_OVERRIDE_BREAK_RETRY）：事务级熔断，切换provider。
+        - 3分钟窗口累计占比过半（stall_switched）：同样事务级熔断切换。
+
+        切换只写事务级禁止列表，不标记全局失败/冷却：停滞是本事务请求特异的，并发
+        其他事务在同一provider上正常成功（#3613停滞期间#3616同provider调用全部成功，
+        却被跨进程冷却拖累每次先等10秒）。
+
+        Returns:
+            (override_just_set, ban_now, should_break)
+        """
+        named = provider_name not in ("unknown", "")
+        override_just_set = False
+        ban_now = False
+        if named and self._stall_timeout_override is None and retry >= 2:
+            self._stall_timeout_override = self._stall_override_for(stall_timeout)
+            override_just_set = True
+        elif (
+            named
+            and self._stall_timeout_override is not None
+            and retry >= _STALL_OVERRIDE_BREAK_RETRY
+        ):
+            ban_now = True
+        if stall_switched and named:
+            ban_now = True
+        should_break = (
+            ban_now
+            and self._stall_timeout_override is not None
+            and retry >= _STALL_OVERRIDE_BREAK_RETRY
+        ) or retry >= 5
+        return override_just_set, ban_now, should_break
 
     def _register_stall_event(
         self, stall_events: list[tuple[float, float]], timeout_seconds: float | None

@@ -193,6 +193,25 @@ class AllProvidersBlockedError(Exception):
         super().__init__(message)
 
 
+class AllProvidersForbiddenError(Exception):
+    """启用中的 provider 全部被**调用方禁止列表**（forbidden）排除
+
+    与 AllProvidersBlockedError 不同：这些 provider 本身可用（无硬阻塞），只是被
+    事务级熔断排除（如事务#2695停滞禁止列表）。典型场景：锁定/唯一启用的provider
+    对本事务某请求持续停滞→被加入禁止列表→无其他provider可选。此前此处直接
+    sys.exit(1) 杀死事务进程→heartbeat强制重启→禁止列表随进程清空→同一请求再次
+    停滞（事务#3613：循环6次崩溃重启，每次重发72K上下文）。
+    调用方应放宽禁止列表、调整请求策略后重试，而不是退出进程。
+
+    Attributes:
+        forbidden: 被禁止列表排除掉的本可使用的provider名
+    """
+
+    def __init__(self, message: str, forbidden: list[str]):
+        self.forbidden = list(forbidden)
+        super().__init__(message)
+
+
 def _quota_epoch_sane(epoch: float, now: float) -> bool:
     """恢复时刻合理性校验：必须落在 (now, now+QUOTA_BLOCK_MAX_SECONDS] 内"""
     return now < epoch <= now + QUOTA_BLOCK_MAX_SECONDS
@@ -1549,6 +1568,13 @@ class LLMPromptsConfig(BaseModel):
         "立即用正常的中英文语言继续思考或回复，并调用工具执行实际操作！"
     )
 
+    # 🔧 事务#3617：工具参数复读干预（模型生成工具调用参数时退化复读，参数流被熔断丢弃）
+    tool_args_loop_intervention: str = (
+        "⚠️ 你刚才生成工具调用参数时陷入了复读循环（同一段文字无限重复），"
+        "该工具调用已被系统丢弃、未执行！请保持参数简短精炼（purpose不超过200字符、"
+        "长内容先写临时文件），立即重新发起该工具调用。"
+    )
+
     # 死循环干预提示池（随机选取，差异大、具体可操作）
     dead_loop_hints: list[str] = Field(
         default_factory=lambda: [
@@ -2290,7 +2316,7 @@ class LLMConfig(BaseModel):
         for provider in expired:
             del self.failed_providers[provider]
 
-    def _record_failure(self, provider: str) -> None:
+    def _record_failure(self, provider: str, reason: str = "") -> None:
         """
         记录 provider 失败（自适应冷却时间：失败加倍）
 
@@ -2298,8 +2324,13 @@ class LLMConfig(BaseModel):
         - 首次失败：30 秒（default_cooldown）
         - 再次失败：冷却时间 * 2
         - 最大冷却时间：3600 秒（1 小时）
+
+        🔧 事务#3616：reason 为本次失败的真实原因（SSE流停滞/连接错误/HTTP状态…），
+        落盘到 blocked_reason 供冷却提示文案显示——此前启发式冷却不记原因，
+        _announce_provider_wait 把一切冷却都说成"额度"，误导排障（#3613实为流停滞）。
         """
         info = self._get_failure_info(provider)
+        _reason = (reason or "").strip()[:200]
 
         if info is None:
             # 首次失败
@@ -2313,6 +2344,8 @@ class LLMConfig(BaseModel):
             info.failure_count += 1
             info.last_failure_time = time.time()
             info.cooldown = min(info.cooldown * 2, self.max_cooldown)
+        if _reason:
+            info.blocked_reason = _reason
 
         self._set_failure_info(provider, info)
 
@@ -2360,6 +2393,16 @@ class LLMConfig(BaseModel):
         if info is None or info.unavailable_until <= now:
             return None
         return info.unavailable_until, info.blocked_reason
+
+    def cooldown_reason(self, provider: str, now: float | None = None) -> str:
+        """启发式冷却的原因文案（事务#3616）：处于冷却中（非硬阻塞）时返回最近一次失败原因，否则"""""
+        now = now if now is not None else time.time()
+        if self.provider_blocked(provider, now) is not None:
+            return ""
+        info = self._get_failure_info(provider)
+        if info is None or info.cooldown - (now - info.last_failure_time) <= 0:
+            return ""
+        return info.blocked_reason or ""
 
     def blocked_snapshot(
         self, forbidden: list[str] | None = None, now: float | None = None
@@ -2429,20 +2472,27 @@ class LLMConfig(BaseModel):
             return 0.0
         wait_needed = min(remaining, LOCKED_PROVIDER_WAIT_CAP)
         blocked_detail = self.provider_blocked(provider)
+        # 🔧 事务#3616：区分"额度硬阻塞"（服务端声明、带恢复时刻）与"请求失败后的
+        # 启发式冷却"（SSE流停滞/连接错误…），并显示真实原因——此前一律写
+        # "冷却/额度硬阻塞"，#3613实为流停滞却被当额度问题排查1小时。
+        cooldown_reason = "" if blocked_detail else self.cooldown_reason(provider)
+        _kind = "额度硬阻塞" if blocked_detail else "请求失败后启发式冷却"
         logger.warning(
-            f"[LLMConfig] {provider} 不可用（冷却/额度硬阻塞，剩余 {remaining:.1f} 秒），"
+            f"[LLMConfig] {provider} 不可用（{_kind}，剩余 {remaining:.1f} 秒），"
             f"等待 {wait_needed:.1f} 秒后返回（上限 {LOCKED_PROVIDER_WAIT_CAP:.0f} 秒，事务#3145）"
             + (
                 f"（额度恢复时刻 "
                 f"{time.strftime('%m-%d %H:%M:%S', time.localtime(blocked_detail[0]))}"
                 f"{('，' + blocked_detail[1]) if blocked_detail[1] else ''}）"
                 if blocked_detail
-                else ""
+                else (f"（最近失败：{cooldown_reason}）" if cooldown_reason else "")
             )
         )
         # 🔧 事务#3009：等待必须在**事务输出**里可见。旧实现只写 server logger，
         # WebUI 侧一片空白——风主看到的是"事务卡死半小时"却毫不知原因。
-        self._announce_provider_wait(provider, task_id, wait_needed, blocked_detail)
+        self._announce_provider_wait(
+            provider, task_id, wait_needed, blocked_detail, cooldown_reason
+        )
 
         # 🔧 事务#3009：小步睡眠 + 每轮复查。旧实现每30秒才醒一次且从不复查：
         # ① 其他事务落盘的更早恢复时刻不能及时生效；② 暂停/重启/紧急info完全打
@@ -2499,11 +2549,15 @@ class LLMConfig(BaseModel):
         task_id: int | None,
         wait_needed: float,
         blocked_detail: tuple[float, str] | None,
+        cooldown_reason: str = "",
     ) -> None:
-        """把"锁定provider额度冷却等待"写入事务输出（事务#3009）
+        """把"锁定provider冷却/额度等待"写入事务输出（事务#3009）
 
-        额度等待不是卡死，但静默等待在 WebUI 上与卡死无法区分；必须写明等什么、
+        等待不是卡死，但静默等待在 WebUI 上与卡死无法区分；必须写明等什么、
         等到几点、能否打断。失败绝不阻塞等待主流程。
+
+        🔧 事务#3616：硬阻塞（额度耗尽，带恢复时刻）与启发式冷却（请求失败后
+        回避试探）文案分开，后者显示最近失败原因，不再误称"额度"。
         """
         if task_id is None:
             return
@@ -2517,17 +2571,20 @@ class LLMConfig(BaseModel):
             from peng.llm.tool_engine import fmt_wait_duration
             from peng.task.output_manager import get_output_manager
 
-            detail = ""
             if blocked_detail:
                 detail = (
                     f"，恢复时刻 "
                     f"{time.strftime('%m-%d %H:%M:%S', time.localtime(blocked_detail[0]))}"
                     + (f"（{blocked_detail[1]}）" if blocked_detail[1] else "")
                 )
+                head = f"⏳ [LLMConfig] 锁定provider {provider} 额度硬阻塞"
+                tail = "——这是额度等待而非卡死，暂停/取消/紧急info可立刻打断\n"
+            else:
+                detail = f"（最近失败：{cooldown_reason}）" if cooldown_reason else ""
+                head = f"⏳ [LLMConfig] 锁定provider {provider} 请求失败后冷却中"
+                tail = "——这是冷却等待而非卡死，暂停/取消/紧急info可立刻打断\n"
             msg = (
-                f"⏳ [LLMConfig] 锁定provider {provider} 不可用（冷却/额度硬阻塞），"
-                f"等待约{fmt_wait_duration(wait_needed)}后继续{detail}"
-                f"——这是额度等待而非卡死，暂停/取消/紧急info可立刻打断\n"
+                f"{head}{detail}，等待约{fmt_wait_duration(wait_needed)}后继续{tail}"
             )
             get_output_manager().write_output(
                 task_id=task_id,
@@ -2829,6 +2886,7 @@ class LLMConfig(BaseModel):
         prefer_vision: bool = False,
         min_context_tokens: int | None = None,
         wait_for_usable: bool = True,
+        failure_reason: str = "",
     ) -> dict[str, any] | None:
         """
         获取 provider 配置（统一入口）
@@ -3116,9 +3174,9 @@ class LLMConfig(BaseModel):
 
         # 处理失败标记
         if failed:
-            # 记录失败（自适应冷却时间）
+            # 记录失败（自适应冷却时间，事务#3616：连同真实原因落盘）
             if current and current in self.providers:
-                self._record_failure(current)
+                self._record_failure(current, failure_reason)
 
         # 🔧 核心原则：没有出错就不切换！
         # 当 failed=False 且 current provider 存在且可用时，直接返回 current
@@ -3361,6 +3419,22 @@ class LLMConfig(BaseModel):
                         f"所有provider均处于额度耗尽/硬阻塞，不发起注定失败的请求："
                         f"{_fmt_block_detail(blocked_all)}",
                         {p: u for p, (u, _r) in blocked_all.items()},
+                    )
+                # 🔧 事务#3616：启用中的provider若仅因调用方禁止列表（事务级停滞熔断）
+                # 被排除，绝不能 sys.exit 杀死事务进程——进程一死禁止列表随进程清空，
+                # heartbeat强制重启后同一请求再次停滞（#3613循环6次）。改为抛出
+                # 可恢复异常，由调用方放宽禁止列表/调整请求策略后继续。
+                _forbidden_set = set(forbidden or [])
+                forbidden_only = [
+                    p
+                    for p in self._get_enabled_providers_sorted(balanced=False)
+                    if p in _forbidden_set and self.blocked_remaining(p) <= 0
+                ]
+                if forbidden_only:
+                    raise AllProvidersForbiddenError(
+                        f"启用中的provider全部被本事务禁止列表排除（无硬阻塞，本身可用）："
+                        f"{', '.join(forbidden_only)}",
+                        forbidden_only,
                     )
                 logger.error("❌ [LLMConfig] config/peng.json中没有可用的provider配置！")
                 sys.exit(1)
