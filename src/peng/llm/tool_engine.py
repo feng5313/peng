@@ -2157,6 +2157,12 @@ class ToolExecutionEngine:
         # Checklist调用检测
         self._checklist_reminded_id = -1
 
+        # 🔧 事务#3598：子事务→父事务info通知支持。
+        # _parent_task_id 在run_stream入口从task缓存（子事务被删除后db查不到父id，仍需能通知父事务）；
+        # _parent_notified 保证每个处理进程最多向父事务发送一次结束/状态变化通知（多条退出路径去重）。
+        self._parent_task_id: int = 0
+        self._parent_notified: bool = False
+
         # 迭代备份去重：上次成功备份的指纹（sha256(history_context+NUL+checklist)）。
         # 下一轮迭代开始时若指纹相同（如API受限重试期间history无任何变化），
         # 跳过回滚备份记录等操作。None 表示尚无成功备份基线。
@@ -2951,6 +2957,8 @@ class ToolExecutionEngine:
             )
             self._save_history(history)
             self.task_manager.db.update_tasks([task_id], status="failed", process_id=None)
+            # 🔧 事务#3598：自写failed属于状态变化，退出前通知父事务
+            self._notify_parent_status_change()
             time.sleep(3)
             sys.exit(1)
 
@@ -4853,6 +4861,10 @@ class ToolExecutionEngine:
         self._message_id = message_id
         self._task_id = task_id
         self._task = self.task_manager.get_task(task_id)
+        # 🔧 事务#3598：缓存父事务id并重置通知标记（run_stream可重入/resume，每次运行重新建立）。
+        # 子事务被删除后db查不到记录，缓存保证退出时仍能把状态变化通知到父事务。
+        self._parent_task_id = int((self._task or {}).get("parent_task_id") or 0)
+        self._parent_notified = False
         self._iteration = 0
         # 🔧 事务#2061续：重置上下文紧张节流游标（run_stream重入/resume恢复时首轮即注入）
         self._last_context_tight_iter = -1_000_000
@@ -4986,6 +4998,9 @@ class ToolExecutionEngine:
             except Exception as e:
                 logger.debug(f"[ToolEngine] provider临时变量预热失败(忽略): {e}")
         history_list = []  # 增量异常检测用
+        # 🔧 事务#3598：本进程结束前插入的控制信号（空响应耗尽走熔断器时为"restart"/"pause"），
+        # 决定正常出口处向父事务发送的结束通知措辞（存在控制信号时事务不会直接进入completed）
+        exit_control: str | None = None
         while True:
             self._task = self.task_manager.get_task(task_id)
             self.exit_on_unexpected_status()
@@ -5471,12 +5486,16 @@ class ToolExecutionEngine:
                     # 🔧 事务#2178：run_stream自身被关闭（yield处收到GeneratorExit）时，
                     # 进行中的流生成器不会被自动关闭，显式清理后再传播退出
                     await self._aclose_llm_stream(stream)
+                    # 🔧 事务#3598：生成器被外部关闭（多为stop/cancel），退出前通知父事务状态变化
+                    self._notify_parent_status_change()
                     raise
                 except asyncio.CancelledError as e:
                     text = f"⚠️  事务#{task_id} [ToolEngine]检测到中断，立刻结束大模型处理{e}。\n"
                     logger.info(text)
                     # 🔧 事务#2178：取消可能发生在yield处（生成器不会自动关闭），显式清理
                     await self._aclose_llm_stream(stream)
+                    # 🔧 事务#3598：取消属于状态变化，退出前通知父事务
+                    self._notify_parent_status_change()
                     return
                 except TaskCancelledError as e:
                     # 🔧 事务#2081（风主#11675）：事务在首token前（长prefill）被取消/
@@ -5489,6 +5508,8 @@ class ToolExecutionEngine:
                         f"连接已关闭: {e}"
                     )
                     await self._aclose_llm_stream(stream)
+                    # 🔧 事务#3598：取消/暂停属于状态变化，退出前通知父事务
+                    self._notify_parent_status_change()
                     return
                 except StreamStallError as e:
                     # 🔧 事务#2277：SSE流停滞默认同provider重新请求（is_transient_error=True
@@ -7465,8 +7486,14 @@ class ToolExecutionEngine:
                         content=f"{ANSI_COLORS.get('bright_yellow')}{warn_msg}{ANSI_COLORS.get('reset')}\n",
                         source="system",
                     )
-                    self._engine_restart_with_breaker(
-                        task_id, detail=f"空响应重试耗尽(tokens={est_tokens})"
+                    # 🔧 事务#3598：记录控制信号类型（True=restart，False=熔断pause），
+                    # 供正常出口处向父事务发送准确的结束通知
+                    exit_control = (
+                        "restart"
+                        if self._engine_restart_with_breaker(
+                            task_id, detail=f"空响应重试耗尽(tokens={est_tokens})"
+                        )
+                        else "pause"
                     )
                     should_complete = True
             elif not content.strip() and not tool_calls and thinking.strip() and not should_quit:
@@ -7556,6 +7583,9 @@ class ToolExecutionEngine:
                         break
             if should_complete:
                 self._save_history(history)
+                # 🔧 事务#3598：子事务处理正常结束，把report通过info发送给父事务（根事务/无父则忽略）。
+                # 此时状态仍为running（completed由服务在进程退出后标记），因此不能靠状态检测，必须在此显式发送。
+                self._notify_parent_finished(content, exit_control=exit_control)
                 # 无钩子提示，正常结束（使用钩子可能修改过的 response）
                 yield CompleteEvent(content=content, iterations=self._iteration)
                 return
@@ -7971,6 +8001,9 @@ class ToolExecutionEngine:
             text = f"🚩 事务 #{self._task_id} 已被停止或被删除，立刻结束处理进程#{pid}🟥\n"
             text = f"{ANSI_COLORS.get('bright_yellow')}{text}{ANSI_COLORS.get('reset')}"
             logger.info(text)
+            # 🔧 事务#3598：子事务状态已离开running/accepting（paused/cancelled/failed/completed/删除），
+            # 退出前把状态变化（completed则补发report）通知父事务
+            self._notify_parent_status_change()
             # 事务进入终态时清理nest端agent-browser浏览器进程
             self._cleanup_browser_if_terminal()
             sys.exit(1)
@@ -7979,9 +8012,11 @@ class ToolExecutionEngine:
             text = f"🚩 事务 #{self._task_id} 的父进程已结束，立刻结束处理进程#{pid}🟥\n"
             text = f"{ANSI_COLORS.get('bright_yellow')}{text}{ANSI_COLORS.get('reset')}"
             logger.info(text)
+            self._notify_parent_status_change()
             sys.exit(1)
 
         if self.duplicated_process():
+            self._notify_parent_status_change()
             sys.exit(1)
 
     def _cleanup_browser_if_terminal(self):
@@ -8029,3 +8064,114 @@ class ToolExecutionEngine:
                     thread.start()
         except Exception as e:
             logger.debug(f"检查事务终态清理浏览器失败: {e}")
+
+    # 🔧 事务#3598：子事务→父事务info通知 ==============================================
+    # 注入父事务的report/最终回复最大字符数（保护父事务上下文，超长时提示用report工具读全文）
+    _PARENT_NOTICE_MAX_CHARS = 6000
+    _STATUS_LABELS = {
+        "paused": "已暂停",
+        "cancelled": "已取消",
+        "failed": "已失败",
+        "deleted": "已被删除",
+    }
+
+    def _send_parent_info(self, content: str) -> bool:
+        """向父事务注入一条info（根事务/无父事务直接忽略），返回是否成功送达。
+
+        与_check_workdir_conflicts一致直接走db.add_task_info：sender标识"事务#N"，
+        父事务侧_get_task_info会显示为"[来自 事务#N]"；dedup=True避免同内容重复堆积。
+        非紧急（不以"!"开头），不会打断父事务当前工具执行，在其下一轮迭代注入。
+        任何失败只记日志，绝不影响事务主流程与退出路径。
+        """
+        task_id = self._task_id
+        parent_id = self._parent_task_id
+        if not task_id or not parent_id or not self.task_manager:
+            return False
+        try:
+            self.task_manager.db.add_task_info(
+                task_id=parent_id,
+                info_content=content,
+                sender=f"事务#{task_id}",
+                dedup=True,
+            )
+            logger.info(f"[ToolEngine] 事务#{task_id} 已向父事务#{parent_id} 发送info通知")
+            return True
+        except Exception as e:
+            logger.warning(f"[ToolEngine] 事务#{task_id} 向父事务#{parent_id} 发送info失败(忽略): {e}")
+            return False
+
+    @classmethod
+    def _clip_for_parent(cls, text: str) -> str:
+        """截断注入父事务的长文本，超限时提示用report工具读全文"""
+        text = (text or "").strip()
+        if len(text) <= cls._PARENT_NOTICE_MAX_CHARS:
+            return text
+        return (
+            text[: cls._PARENT_NOTICE_MAX_CHARS]
+            + f"\n…（已截断，原文共{len(text)}字符，完整内容请用 report 工具 action=read id=… 查看）"
+        )
+
+    def _notify_parent_finished(self, final_content: str, exit_control: str | None = None) -> None:
+        """子事务处理正常结束（run_stream正常出口）时，把report通过info发送给父事务。
+
+        report取自report工具写入的report字段；未提交report时附最终回复摘要。
+        exit_control为结束前插入的控制信号："restart"（事务将清空上下文重启）/"pause"
+        （空响应熔断，事务将被暂停），此时事务不会直接进入completed，通知中需如实说明。
+        每个处理进程最多发送一次。
+        """
+        if self._parent_notified:
+            return
+        task_id = self._task_id
+        if not task_id or not self._parent_task_id:
+            self._parent_notified = True
+            return
+        try:
+            task = self.task_manager.db.get_task(task_id) or {}
+            report = str(task.get("report") or "").strip()
+            if report:
+                body = f"report（progress={task.get('progress')}）：\n{self._clip_for_parent(report)}"
+            else:
+                body = f"未提交report，最终回复：\n{self._clip_for_parent(final_content) or '(空)'}"
+            if exit_control == "pause":
+                head = f"📋 子事务#{task_id} 因反复空响应触发熔断，处理进程已退出，事务将被自动暂停（pause），等待resume"
+            elif exit_control == "restart":
+                head = f"📋 子事务#{task_id} 处理已结束，但存在restart控制信号，事务将被清空上下文重启"
+            else:
+                head = f"📋 子事务#{task_id} 已正常结束（即将completed）"
+            self._parent_notified = True
+            self._send_parent_info(f"{head}。{body}")
+        except Exception as e:
+            self._parent_notified = True
+            logger.warning(f"[ToolEngine] 事务#{task_id} 向父事务发送结束报告失败(忽略): {e}")
+
+    def _notify_parent_status_change(self) -> None:
+        """子事务处理进程因自身状态变化退出前，把状态变化通过info报告给父事务。
+
+        覆盖离开running/accepting的所有状态：paused/cancelled/failed/completed/被删除。
+        状态仍为running/accepting（如服务关停导致的中止、被重启后的旧进程）不构成状态变化，不通知。
+        状态已是completed（如心跳监控补标记后进程才退出）则转为补发report。
+        每个处理进程最多发送一次。
+        """
+        if self._parent_notified:
+            return
+        task_id = self._task_id
+        if not task_id or not self._parent_task_id:
+            self._parent_notified = True
+            return
+        try:
+            task = self.task_manager.db.get_task(task_id)
+            status = str(task.get("status") or "") if task else "deleted"
+            if status in ("", "running", "accepting"):
+                return
+            if status == "completed":
+                self._notify_parent_finished("")
+                return
+            self._parent_notified = True
+            label = self._STATUS_LABELS.get(status, status)
+            self._send_parent_info(
+                f"📋 子事务#{task_id} 状态变化：running → {status}（{label}），"
+                f"处理进程#{os.getpid()}已退出，详情请用 task output/tree 查看"
+            )
+        except Exception as e:
+            self._parent_notified = True
+            logger.warning(f"[ToolEngine] 事务#{task_id} 向父事务发送状态变化通知失败(忽略): {e}")
