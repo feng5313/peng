@@ -131,3 +131,24 @@ class TestResolveStallTimeout:
         assert resolve_stall_timeout(30.0, 10.0) == 30.0
         assert resolve_stall_timeout(30.0, "x") == 30.0
 
+
+
+class TestDefaultStallTolerance180:
+    """风主指示：默认停滞容忍180s；切换仍按"连续3次停滞"而非单次"""
+
+    def test_provider_config_default_timeout_read_is_180(self):
+        assert LLMConfig().timeout_read == 180.0
+
+    def test_window_logic_scales_with_tolerance(self):
+        eng = object.__new__(ToolExecutionEngine)
+        events: list = []
+        # 180s容忍：单次停滞不切换，累计3次才切换
+        assert eng._register_stall_event(events, 180.0)[0] is False
+        assert eng._register_stall_event(events, 180.0)[0] is False
+        assert eng._register_stall_event(events, 180.0)[0] is True
+        # 30s容忍：保持原设计（3次=90s切换）
+        events = []
+        assert eng._register_stall_event(events, 30.0)[0] is False
+        assert eng._register_stall_event(events, 30.0)[0] is False
+        assert eng._register_stall_event(events, 30.0)[0] is True
+

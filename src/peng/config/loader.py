@@ -1645,7 +1645,11 @@ class LLMConfig(BaseModel):
     timeout: float = 120.0
     # HTTP 超时配置（细粒度控制）
     timeout_connect: float = 30.0  # 连接超时
-    timeout_read: float = 30.0  # 读取超时
+    timeout_read: float = 180.0  # 读取超时=默认SSE停滞容忍（事务#3616风主指示：30→180，见下）
+    # 🔧 事务#3616（风主指示）：z-glm5.4在生成长tool_call参数（整文件write）期间不下发
+    # 任何流式字节，30s必判停滞→重试→再停滞（#3613/#3652反复出现）；默认停滞容忍改为
+    # 180s，给provider完成长tool_call生成的时间。首个chunk前的首token预算下限、socket
+    # read超时、应用层stall阈值三层同口径联动（client.chat_stream）。
     timeout_write: float = 30.0  # 写入超时
     timeout_pool: float = 30.0  # 连接池超时
     # 并发控制

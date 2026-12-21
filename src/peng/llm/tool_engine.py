@@ -228,6 +228,7 @@ CONTEXT_LENGTH_KEYWORDS = [
 # 即达90秒阈值触发切换；孤立偶发停滞（窗口内仅1~2次）同provider重试。
 _STALL_WINDOW_SECONDS = 180.0
 _STALL_SWITCH_THRESHOLD_SECONDS = 90.0
+_STALL_SWITCH_MIN_STALLS = 3  # 事务#3616：切换阈值=max(90s, 3×停滞容忍)，窗口随之缩放
 
 # 🔧 事务#3616：同一请求连续停滞的停滞容忍放宽——现场取证（#3613）：z-glm5.4在生成
 # 长tool_call参数（整文件write）期间不下发任何流式字节，固定30s必判停滞；而同一请求
@@ -8324,14 +8325,21 @@ class ToolExecutionEngine:
         （>= _STALL_SWITCH_THRESHOLD_SECONDS）判定该provider当前不可用：
         清空窗口重新计时并返回 (True, 窗口累计秒数) → 调用方允许切换provider；
         否则返回 (False, 窗口累计秒数) → 调用方同provider重新请求。
-        每次停滞消耗时长=停滞检测阈值（timeout_read，默认30s）。
+        每次停滞消耗时长=停滞检测阈值（timeout_read）。
+        🔧 事务#3616（风主指示默认停滞容忍30→180s）：阈值与窗口按"连续3次停滞"等价
+        缩放（threshold=max(90s, 3×timeout)，window=max(180s, threshold)），30s时与原
+        设计完全一致；180s时单次停滞不再误触发切换，仍需累计3次。
         """
         now = time.monotonic()
         stall_events.append((now, float(timeout_seconds or 0.0)))
-        while stall_events and now - stall_events[0][0] > _STALL_WINDOW_SECONDS:
+        _threshold = max(
+            _STALL_SWITCH_THRESHOLD_SECONDS, _STALL_SWITCH_MIN_STALLS * float(timeout_seconds or 0.0)
+        )
+        _window = max(_STALL_WINDOW_SECONDS, _threshold)
+        while stall_events and now - stall_events[0][0] > _window:
             stall_events.pop(0)
         window_stall_seconds = sum(d for _, d in stall_events)
-        if window_stall_seconds >= _STALL_SWITCH_THRESHOLD_SECONDS:
+        if window_stall_seconds >= _threshold:
             stall_events.clear()
             return True, window_stall_seconds
         return False, window_stall_seconds
