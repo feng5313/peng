@@ -34,7 +34,14 @@ from typing import Any
 from peng.common.colors import get_bash_colors
 from peng.common.paths import *
 from peng.nest.protocol import NestError
-from peng.tools.base import DualOutput, Tool, ToolError
+from peng.tools.base import (
+    COMMAND_MAX_BYTES,
+    DualOutput,
+    Tool,
+    ToolError,
+    validate_command_length,
+    validate_purpose,
+)
 from peng.common.truncation import truncate_output
 
 logger = logging.getLogger(__name__)
@@ -66,6 +73,9 @@ class BashTool(Tool):
     # 工具别名：在注册表中自动注册为 "bash" 的别名
     # 当 Windows nest 的事务调用 "cmd" 时，注册表通过别名找到此工具
     ALIASES = ("cmd",)
+
+    # command 最大 4096 字节（UTF-8）：引擎执行前统一拦截超长命令，拒绝执行并压缩历史参数
+    ARG_BYTE_LIMITS = {"command": COMMAND_MAX_BYTES}
 
     # 禁止的危险命令模式
     BLOCKED_PATTERNS = [
@@ -169,6 +179,7 @@ class BashTool(Tool):
 调用的命令必须有持续stdout/stderr输出，如果长时间（3分钟）无输出会被认定为卡死，导致心跳超时强制结束！
 如果无法保证命令进程有持续stdout/stderr输出，也应该定时检测命令进程CPU占用，确认运行正常，以免心跳超时强制结束！
 ⚠️ 运行命令必须说明目的（purpose参数），要简明扼要（4-200个字符），否则将被拒绝执行！
+⚠️ command 最长 4096 字节（UTF-8），超长将被拒绝执行！长脚本/长内容请先用 write 工具写入临时文件后再执行，或拆分为多条短命令。
 内置命令 stop：停止daemon工具启动的后台进程。用法： stop <daemon_id>（可多个id）或 stop all 清理全部。
   长时间运行的命令建议改用daemon工具（非阻塞后台运行）。
 """
@@ -181,7 +192,7 @@ class BashTool(Tool):
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": f"要执行的shell命令（当前平台: {platform_name}）。stop <daemon_id> 为停止daemon的内置命令",
+                    "description": f"要执行的shell命令（当前平台: {platform_name}）。stop <daemon_id> 为停止daemon的内置命令。最长 4096 字节（UTF-8），超长将被拒绝执行",
                 },
                 "purpose": {
                     "type": "string",
@@ -317,14 +328,11 @@ class BashTool(Tool):
         """执行shell命令（通过 nest 远程执行）"""
         command: str = kwargs.get("command", "")
         timeout: int = kwargs.get("timeout", 120000)
-        purpose: str = kwargs.get("purpose", "").strip()
 
-        # 目的说明检查：大模型必须说明运行命令的目的
-        if not purpose or len(purpose) < 4 or len(purpose) > 200:
-            raise ToolError(
-                "命令被拒绝：必须通过 purpose 参数简明扼要地说明运行该命令的目的（4-200字符）。"
-                "请说明你为什么要执行这个命令，例如 purpose='查看当前目录下的文件列表'。"
-            )
+        # 目的说明检查：大模型必须说明运行命令的目的（4-200字符）
+        purpose: str = validate_purpose(kwargs.get("purpose"), "命令", "运行该命令", "查看当前目录下的文件列表")
+        # 命令行长度检查：超过 4096 字节拒绝执行（引擎层已先行拦截，此处是直接调用时的防线）
+        validate_command_length(command, self.name)
 
         # 安全检查
         if not self._is_command_safe(command):
@@ -1406,6 +1414,7 @@ class DaemonTool(BashTool):
 启动多个daemon时逐个启动并记录id，任务完成后务必stop清理！
 🔔 daemon进程自动结束时系统会自动注入结束提醒（含daemon id、命令、返回值、日志路径），注意查收处理！
 ⚠️ 运行命令必须说明目的（purpose参数），要简明扼要（4-200个字符），否则将被拒绝执行！
+⚠️ command 最长 4096 字节（UTF-8），超长将被拒绝执行！长脚本/长内容请先用 write 工具写入临时文件后再执行，或拆分为多条短命令。
 """
 
     @property
@@ -1416,7 +1425,7 @@ class DaemonTool(BashTool):
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": f"要后台运行的shell命令（当前平台: {platform_name}）。stop <daemon_id> 为停止daemon的内置命令",
+                    "description": f"要后台运行的shell命令（当前平台: {platform_name}）。stop <daemon_id> 为停止daemon的内置命令。最长 4096 字节（UTF-8），超长将被拒绝执行",
                 },
                 "purpose": {
                     "type": "string",
@@ -1535,14 +1544,11 @@ class DaemonTool(BashTool):
         """非阻塞启动daemon进程，立刻返回daemon id"""
         command: str = kwargs.get("command", "")
         timeout: int = kwargs.get("timeout", 30000)
-        purpose: str = kwargs.get("purpose", "").strip()
 
-        # 目的说明检查（同bash工具）
-        if not purpose or len(purpose) < 4 or len(purpose) > 200:
-            raise ToolError(
-                "命令被拒绝：必须通过 purpose 参数简明扼要地说明运行该命令的目的（4-200字符）。"
-                "请说明你为什么要运行这个命令，例如 purpose='后台启动训练任务'。"
-            )
+        # 目的说明检查（同bash工具，4-200字符）
+        purpose: str = validate_purpose(kwargs.get("purpose"), "命令", "运行该命令", "后台启动训练任务")
+        # 命令行长度检查：超过 4096 字节拒绝执行
+        validate_command_length(command, "daemon")
 
         # 安全检查（同bash工具）
         if not self._is_command_safe(command):

@@ -53,7 +53,14 @@ from peng.llm.client import (
 )
 from peng.task.info import is_urgent_content
 from peng.task.output_manager import get_output_manager
-from peng.tools.base import DualOutput, Tool, ToolError
+from peng.tools.base import (
+    DualOutput,
+    Tool,
+    ToolError,
+    check_args_too_long,
+    is_error_result,
+    shrink_args_to_budget,
+)
 from peng.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -660,6 +667,29 @@ class MessageHistory:
         if _reasoning:
             msg["reasoning_content"] = _reasoning
         self._messages.append(msg)
+
+    def replace_tool_call_arguments(self, tool_call_id: str, arguments: dict[str, Any]) -> bool:
+        """把指定 tool_call 在历史 assistant 消息中的参数替换为 arguments
+
+        用于超长参数占位（参数超长被拒绝/目的超长被拒绝）和错误调用的参数截断，
+        避免超长参数每次请求都占用上下文。
+
+        Args:
+            tool_call_id: 工具调用ID
+            arguments: 新参数（将按历史存储格式序列化为 function.arguments）
+
+        Returns:
+            是否找到并替换
+        """
+        if not tool_call_id:
+            return False
+        serialized = json.dumps(arguments, ensure_ascii=False)
+        for msg in reversed(self._messages):
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict) and tc.get("id") == tool_call_id:
+                    tc.setdefault("function", {})["arguments"] = serialized
+                    return True
+        return False
 
     def add_tool_result(
         self,
@@ -7612,12 +7642,21 @@ class ToolExecutionEngine:
 
         # 处理异常结果
         final_results: list[str | DualOutput] = []
-        for result in results:
+        for tool_call, result in zip(tool_calls, results, strict=True):
             if isinstance(result, Exception):
                 # 所有异常都返回错误消息给大模型
-                final_results.append(json.dumps({"error": str(result)}, ensure_ascii=False))
-            else:
-                final_results.append(result)
+                result = json.dumps({"error": str(result)}, ensure_ascii=False)
+            # 返回错误的调用：历史中的参数总量超过上限则截断为"超长已截断..."，避免占用上下文
+            if is_error_result(result):
+                self._shrink_error_tool_call_args(tool_call)
+            final_results.append(result)
+
+        # 参数被占位/截断后立即持久化：历史在 add_assistant 后已落库，不补存则进程中断重启后
+        # 超长参数会重新回到上下文
+        if getattr(self, "_tool_args_shrunk", False):
+            self._tool_args_shrunk = False
+            if self._history is not None:
+                self._save_history(self._history)
 
         return final_results
 
@@ -7739,14 +7778,15 @@ class ToolExecutionEngine:
             # lark_oapi 庞大依赖链（实测 5.97s），拖慢事务首次工具调用。事务暂停的真实
             # 机制是 DB status + interrupt_monitor/心跳检测。
             # 提取工具名称和参数
-            if hasattr(tool_call, "name"):
-                name = tool_call.name
-                arguments = tool_call.arguments
-            else:
-                # 字典格式
-                func = tool_call.get("function", {})
-                name = func.get("name", "")
-                arguments = json.loads(func.get("arguments", "{}"))
+            name, arguments = self._get_tool_call_name_and_args(tool_call)
+
+            # 执行前统一拦截超长参数：拒绝执行，并把历史中的参数替换为
+            # "参数超长被拒绝"/"目的超长被拒绝"（bash/daemon command ≤ 4096 字节，purpose ≤ 200 字符）
+            rejected = check_args_too_long(self._lookup_tool(name), arguments)
+            if rejected is not None:
+                error, shrunk_args = rejected
+                self._replace_tool_call_args(tool_call, shrunk_args)
+                return DualOutput(summary=error, display=error)
 
             # line_edit 前置检查：必须先 read 同一文件的相关行号区域
             if name == "line_edit" and self._history:
@@ -7767,6 +7807,55 @@ class ToolExecutionEngine:
             # 所有异常都返回错误消息给大模型，而不是抛出异常
             # 这样大模型可以知道工具执行失败并继续处理
             return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+    @staticmethod
+    def _get_tool_call_name_and_args(tool_call: Any) -> tuple[str, dict[str, Any]]:
+        """从 ToolCall 对象或 api 字典格式中提取 (工具名, 参数dict)；参数非法时返回空dict"""
+        if hasattr(tool_call, "name"):
+            arguments = tool_call.arguments
+            return tool_call.name, arguments if isinstance(arguments, dict) else {}
+        if isinstance(tool_call, dict):
+            func = tool_call.get("function") or {}
+            raw = func.get("arguments", "{}")
+            try:
+                arguments = json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                arguments = {}
+            return func.get("name", ""), arguments if isinstance(arguments, dict) else {}
+        return "", {}
+
+    def _lookup_tool(self, name: str) -> Tool | None:
+        """按名称（含别名）查找工具对象，注册表不支持查找时返回 None"""
+        getter = getattr(self.tools, "get", None)
+        if getter is None:
+            return None
+        try:
+            return getter(name)
+        except Exception:
+            return None
+
+    def _replace_tool_call_args(self, tool_call: Any, new_args: dict[str, Any]) -> None:
+        """用 new_args 替换工具调用的参数（同时更新 ToolCall 对象与已写入历史的 assistant 消息）
+
+        替换后置位 _tool_args_shrunk，由 _execute_tools_parallel 在批次结束后统一补存历史。
+        """
+        if hasattr(tool_call, "arguments"):
+            tool_call.arguments = new_args
+            call_id = getattr(tool_call, "id", None)
+        elif isinstance(tool_call, dict):
+            tool_call.setdefault("function", {})["arguments"] = json.dumps(new_args, ensure_ascii=False)
+            call_id = tool_call.get("id")
+        else:
+            return
+        self._tool_args_shrunk = True
+        if call_id and self._history is not None:
+            self._history.replace_tool_call_arguments(call_id, new_args)
+
+    def _shrink_error_tool_call_args(self, tool_call: Any) -> None:
+        """返回错误的工具调用：参数总量超过 ERROR_ARGS_MAX_BYTES 字节时截断为"超长已截断..." """
+        shrunk = shrink_args_to_budget(self._get_tool_call_name_and_args(tool_call)[1])
+        if shrunk is not None:
+            self._replace_tool_call_args(tool_call, shrunk)
 
     # 工具类型映射常量（避免每次调用创建字典）
     _TOOL_TYPE_NAMES: dict[str, str] = {

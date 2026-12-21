@@ -29,7 +29,7 @@ from typing import Any
 from peng.common.utils import generate_colored_diff
 from peng.common.colors import get_file_colors
 from peng.common.media import is_raster_image_mime, is_raster_image_path
-from peng.tools.base import DualOutput, Tool, ToolError
+from peng.tools.base import DualOutput, Tool, ToolError, validate_purpose
 
 logger = logging.getLogger(__name__)
 
@@ -1618,13 +1618,8 @@ class WriteTool(Tool):
         file_path: str = kwargs.get("filePath", "")
         content: str = kwargs.get("content", "")
 
-        # 目的说明检查：大模型必须说明写入文件的目的（参考 bash 工具 purpose 校验）
-        purpose: str = (kwargs.get("purpose") or "").strip()
-        if not purpose or len(purpose) < 4 or len(purpose) > 200:
-            raise ToolError(
-                "写入被拒绝：必须通过 purpose 参数简明扼要地说明写入该文件的目的（4-200字符）。"
-                "例如 purpose='初始化配置文件'。"
-            )
+        # 目的说明检查：大模型必须说明写入文件的目的（4-200字符，规则与 bash 工具共用）
+        validate_purpose(kwargs.get("purpose"), "写入", "写入该文件", "初始化配置文件")
 
         # 🔧 data/ 目录文件始终写入本地项目目录（跨 nest 共享数据）
         from peng.common.paths import resolve_local_data_path
@@ -1825,13 +1820,8 @@ class EditTool(Tool):
         newString: str = kwargs.get("newString", "")
         replace_all: bool = kwargs.get("replaceAll", False)
 
-        # 目的说明检查：大模型必须说明编辑文件的目的（参考 bash 工具 purpose 校验）
-        purpose: str = (kwargs.get("purpose") or "").strip()
-        if not purpose or len(purpose) < 4 or len(purpose) > 200:
-            raise ToolError(
-                "编辑被拒绝：必须通过 purpose 参数简明扼要地说明本次编辑的目的（4-200字符）。"
-                "例如 purpose='修复空指针异常'。"
-            )
+        # 目的说明检查：大模型必须说明编辑文件的目的（4-200字符，规则与 bash 工具共用）
+        validate_purpose(kwargs.get("purpose"), "编辑", "本次编辑", "修复空指针异常")
 
         # 参数验证
         if not file_path:
@@ -2120,13 +2110,8 @@ class LineEditTool(Tool):
         content: str = kwargs.get("content", "")
         position: str = kwargs.get("position", "after")
 
-        # 目的说明检查：大模型必须说明行编辑的目的（参考 bash 工具 purpose 校验）
-        purpose: str = (kwargs.get("purpose") or "").strip()
-        if not purpose or len(purpose) < 4 or len(purpose) > 200:
-            raise ToolError(
-                "行编辑被拒绝：必须通过 purpose 参数简明扼要地说明本次编辑的目的（4-200字符）。"
-                "例如 purpose='删除冗余日志代码'。"
-            )
+        # 目的说明检查：大模型必须说明行编辑的目的（4-200字符，规则与 bash 工具共用）
+        validate_purpose(kwargs.get("purpose"), "行编辑", "本次编辑", "删除冗余日志代码")
 
         # 归一化：LLM 有时用 <br> 代替换行符，统一替换为 \n
         if content:

@@ -4,7 +4,10 @@
 定义工具的基本接口。
 支持双通道输出：summary（返回给 LLM）和 display（打印到终端）。
 """
+from __future__ import annotations
 
+import copy
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
@@ -57,6 +60,188 @@ class DualOutput:
 REPORT_SUCCESS_SUMMARY = "✅  report工具调用成功。"
 
 
+# ---------------------------------------------------------------------------
+# 工具参数长度限制（单一事实源：工具层与引擎层共用同一套常量和规则）
+#
+# 超长参数在引擎执行前统一拦截：拒绝执行 + 把历史中的超长参数替换为占位符，
+# 避免每次请求都把几十 KB 的命令行/purpose 原样塞进上下文。
+# ---------------------------------------------------------------------------
+PURPOSE_MIN_LEN = 4  # purpose 最少字符数
+PURPOSE_MAX_LEN = 200  # purpose 最多字符数
+COMMAND_MAX_BYTES = 4096  # bash/daemon 的 command 最大 UTF-8 字节数
+
+ARGS_TOO_LONG_PLACEHOLDER = "参数超长被拒绝"  # 超长参数字段在历史中的占位符
+PURPOSE_TOO_LONG_PLACEHOLDER = "目的超长被拒绝"  # 超长 purpose 在历史中的占位符
+
+
+def validate_purpose(purpose: Any, action: str, target: str, example: str) -> str:
+    """校验 purpose 是否为 4-200 个字符（非字符串视为空），不合法抛 ToolError
+
+    Args:
+        purpose: 大模型传入的 purpose 参数
+        action: 被拒绝的动作名，如 "命令"/"写入"/"编辑"/"行编辑"
+        target: 动作对象，如 "运行该命令"/"写入该文件"/"本次编辑"
+        example: 正确示例，如 "查看当前目录下的文件列表"
+
+    Returns:
+        strip 后的 purpose
+    """
+    text = purpose.strip() if isinstance(purpose, str) else ""
+    if len(text) < PURPOSE_MIN_LEN or len(text) > PURPOSE_MAX_LEN:
+        raise ToolError(
+            f"{action}被拒绝：必须通过 purpose 参数简明扼要地说明{target}的目的"
+            f"（{PURPOSE_MIN_LEN}-{PURPOSE_MAX_LEN}字符）。"
+            f"请说明你为什么要{target}，例如 purpose='{example}'。"
+        )
+    return text
+
+
+def validate_command_length(command: str, tool_name: str = "bash") -> None:
+    """校验命令行不超过 COMMAND_MAX_BYTES 字节（UTF-8），超长抛 ToolError
+
+    引擎层已先行拦截超长命令；本函数是工具被直接调用时的最后一道防线。
+    """
+    size = len(command.encode("utf-8"))
+    if size > COMMAND_MAX_BYTES:
+        raise ToolError(
+            f"{tool_name} 拒绝执行：command 长度 {size} 字节超过上限 {COMMAND_MAX_BYTES} 字节（UTF-8）。"
+            "请把长脚本/长内容先用 write 工具写入临时文件再执行，或拆分为多条短命令。"
+        )
+
+
+def check_args_too_long(tool: Tool | None, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """引擎执行前的统一超长检查（只查"超长"；缺失/过短由各工具自行校验）
+
+    规则：
+        - 任意工具的 purpose：字符数 > PURPOSE_MAX_LEN
+        - 工具 ARG_BYTE_LIMITS 声明的字段（bash/daemon 的 command）：UTF-8 字节数 > 上限
+
+    Returns:
+        None 表示通过；否则返回 (给大模型的报错, 替换为占位符后的参数副本)
+    """
+    errors: list[str] = []
+    shrunk: dict[str, Any] = dict(arguments)
+    for arg_name, limit in (tool.ARG_BYTE_LIMITS if tool is not None else {}).items():
+        value = arguments.get(arg_name)
+        if isinstance(value, str):
+            size = len(value.encode("utf-8"))
+            if size > limit:
+                shrunk[arg_name] = ARGS_TOO_LONG_PLACEHOLDER
+                errors.append(f"{arg_name} 长度 {size} 字节超过上限 {limit} 字节（UTF-8）")
+    purpose = arguments.get("purpose")
+    if isinstance(purpose, str) and len(purpose) > PURPOSE_MAX_LEN:
+        shrunk["purpose"] = PURPOSE_TOO_LONG_PLACEHOLDER
+        errors.append(
+            f"purpose 长度 {len(purpose)} 字符超过上限 {PURPOSE_MAX_LEN} 字符"
+            f"（{PURPOSE_MIN_LEN}-{PURPOSE_MAX_LEN}字符）"
+        )
+    if not errors:
+        return None
+    tool_name = getattr(tool, "name", None) or "工具"
+    error = (
+        f"❌ {tool_name} 拒绝执行：" + "；".join(errors) + "。"
+        "请精简参数后重试（长脚本/长内容先用 write 工具写入临时文件再执行，或拆分为多条短命令）。"
+    )
+    return error, shrunk
+
+
+ERROR_ARGS_MAX_BYTES = 2048  # 返回错误的工具调用：保存在上下文中的参数总量上限（字节）
+ARGS_TRUNCATED_MARK = "超长已截断..."  # 错误调用超长参数截断后的尾部标记
+
+
+def args_bytes(arguments: Any) -> int:
+    """参数按历史存储格式（json.dumps ensure_ascii=False）序列化后的 UTF-8 字节数"""
+    return len(json.dumps(arguments, ensure_ascii=False).encode("utf-8"))
+
+
+def _collect_strings(node: Any, path: tuple) -> list[tuple[tuple, str]]:
+    """递归收集 node 中所有字符串叶子及其路径"""
+    found: list[tuple[tuple, str]] = []
+    if isinstance(node, str):
+        found.append((path, node))
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, (str, dict, list)):
+                found.extend(_collect_strings(value, path + (key,)))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            if isinstance(value, (str, dict, list)):
+                found.extend(_collect_strings(value, path + (index,)))
+    return found
+
+
+def _set_path(root: Any, path: tuple, value: Any) -> None:
+    """按路径设置嵌套结构中的叶子值"""
+    node = root
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+
+
+def shrink_args_to_budget(arguments: dict[str, Any], max_bytes: int = ERROR_ARGS_MAX_BYTES) -> dict[str, Any] | None:
+    """把参数总量压缩到 max_bytes 字节以内；未超预算返回 None，否则返回压缩后的新副本
+
+    策略：递归收集所有字符串叶子，按字节长度降序先把最长的替换为 ARGS_TRUNCATED_MARK 直到达标；
+    再按同样顺序把被截断的字段在剩余预算内恢复最长前缀（尾部保留标记，按字符切分不破坏多字节字符）。
+    非字符串内容保持不变。若所有字符串都只剩标记仍超预算（极少见），整体替换为 {"参数": 标记}。
+    """
+    if args_bytes(arguments) <= max_bytes:
+        return None
+    shrunk = copy.deepcopy(arguments)
+    strings = sorted(_collect_strings(shrunk, ()), key=lambda kv: len(kv[1].encode("utf-8")), reverse=True)
+    truncated: list[tuple[tuple, str]] = []
+    for path, text in strings:
+        if args_bytes(shrunk) <= max_bytes:
+            break
+        _set_path(shrunk, path, ARGS_TRUNCATED_MARK)
+        truncated.append((path, text))
+    for path, text in truncated:
+        room = max_bytes - args_bytes(shrunk)  # 标记本身已计入当前大小
+        if len(text.encode("utf-8")) <= room:
+            _set_path(shrunk, path, text)  # 预算足够则完整恢复
+            continue
+        # 二分：在 room 字节内保留最长前缀
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(text[:mid].encode("utf-8")) <= room:
+                lo = mid
+            else:
+                hi = mid - 1
+        _set_path(shrunk, path, text[:lo] + ARGS_TRUNCATED_MARK)
+    if args_bytes(shrunk) > max_bytes:
+        return {"参数": ARGS_TRUNCATED_MARK}
+    return shrunk
+
+
+def is_error_result(result: Any) -> bool:
+    """判断工具返回结果是否为错误（用于决定是否压缩该调用在历史中的参数）
+
+    约定：
+        - DualOutput：summary 或 display 命中字符串规则
+        - str：以 ❌ 开头 / 含 "工具执行失败" / 可解析为含 error 键的 JSON 对象
+    """
+    texts: list[str] = []
+    if isinstance(result, DualOutput):
+        texts = [result.summary or "", result.display or ""]
+    elif isinstance(result, str):
+        texts = [result]
+    for text in texts:
+        stripped = text.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("❌") or "工具执行失败" in stripped:
+            return True
+        if stripped.startswith("{"):
+            try:
+                obj = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and "error" in obj:
+                return True
+    return False
+
+
 class Tool(ABC):
     """工具基类"""
 
@@ -64,6 +249,10 @@ class Tool(ABC):
     # 别名用于在注册表中注册多个名称指向同一个工具实例
     # 例如 BashTool 在 Windows 平台暴露为 "cmd"，但注册主名称为 "bash"
     ALIASES: tuple[str, ...] = ()
+
+    # 参数字节上限（字段名 → 最大 UTF-8 字节数），引擎执行前统一拦截超长参数。
+    # 例如 bash/daemon: {"command": COMMAND_MAX_BYTES}；未声明的字段不限制（write 的 content 可合法超长）。
+    ARG_BYTE_LIMITS: dict[str, int] = {}
 
     def __init__(self):
         """初始化工具基类"""
