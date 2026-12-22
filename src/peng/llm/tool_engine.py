@@ -5244,6 +5244,24 @@ class ToolExecutionEngine:
 
         return default
 
+    def _compact_hint_ratios(self) -> tuple[float, float]:
+        """上下文紧张提醒的触发/清除比例（llm.compact_hint_high_ratio / low_ratio，热更新读配置）
+
+        风主#17298：默认 0.8 / 0.6（compact_threshold 的倍数）。非法值回退默认；
+        high 钳制到 (0, 1]，low 钳制到 (0, high)。
+        """
+        try:
+            llm_cfg = load_config().llm
+            high = float(getattr(llm_cfg, "compact_hint_high_ratio", 0.8))
+            low = float(getattr(llm_cfg, "compact_hint_low_ratio", 0.6))
+        except Exception:
+            high, low = 0.8, 0.6
+        if not (0 < high <= 1):
+            high = 0.8
+        if not (0 < low < high):
+            low = 0.6 if 0.6 < high else high / 2
+        return high, low
+
     def check_progress_and_compact(self, threshold: int, history: MessageHistory):
         # 🔧 事务#2061：上下文紧张检测取「API真实值」与「估算值」的较大者。
         # 事务#2002曾从 get_token_count(estimate=False) 改为纯 estimate_tokens()
@@ -5273,17 +5291,19 @@ class ToolExecutionEngine:
         # 🔧 风主#17298：精简后上下文回落到压缩阈值60%以下 → 清除"已提醒"标记，
         # 再次到达80%时可再次提醒（resume 时由 run_stream 按历史标记播种该标记）。
         # getattr 容错：绕过 __init__ 手工构造的引擎（单测惯例）无该属性
-        if threshold > 0 and current < threshold * 0.6:
+        # 🔧 风主#17298：比例可配（llm.compact_hint_high_ratio/low_ratio，默认0.8/0.6）
+        high_ratio, low_ratio = self._compact_hint_ratios()
+        if threshold > 0 and current < threshold * low_ratio:
             if getattr(self, "_compact_force_hint_shown", False):
                 self._compact_force_hint_shown = False
                 logger.info(
-                    f"[ToolEngine] 事务#{self._task_id} 上下文回落到压缩阈值60%以下"
-                    f"（{current}/{threshold}），清除80%提醒标记，再次达80%可再次提醒"
+                    f"[ToolEngine] 事务#{self._task_id} 上下文回落到压缩阈值{low_ratio:.0%}以下"
+                    f"（{current}/{threshold}），清除提醒标记，再次达{high_ratio:.0%}可再次提醒"
                 )
         if (
             not getattr(self, "_compact_force_hint_shown", False)
             and threshold > 0
-            and current >= threshold * 0.8
+            and current >= threshold * high_ratio
         ):
             self._compact_force_hint_shown = True
             content = colorize(

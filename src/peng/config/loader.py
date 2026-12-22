@@ -1599,7 +1599,7 @@ class LLMPromptsConfig(BaseModel):
         "必须加参数 force=true（无视迭代次数限制）（工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；"
         "assistant 输出/思考用该轮之后最近一条带时间戳消息（工具结果或user消息）的 ts + part=thinking/output），"
         "优先清理过时/已被推翻的信息与超长工具输出，避免上下文继续膨胀触发自动压缩或重启。"
-        "本提醒在上下文回落到压缩阈值60%以下前不会重复（回落60%以下后再次达80%会再次提醒）。"
+        "本提醒在上下文明显回落到较低比例前不会重复（回落后再次紧张会再次提醒）。"
     )
 
     # 即将达到迭代限制警告（{iteration} {max_iterations} 为变量）
@@ -1674,6 +1674,11 @@ class LLMConfig(BaseModel):
     # 1=仅上一轮迭代（原始行为）；窗口覆盖模型视角最近N批工具结果所在迭代，
     # 中间无工具的空转迭代不顶掉批次；更早批次禁止精简（保护上下文前缀缓存）
     compact_window_iterations: int = 3
+    # 🔧 风主#17298：上下文80%提醒的触发/清除比例（compact_threshold 的倍数，peng.json llm 内可调）。
+    # 达到 high 比例：提醒大模型可用 compact（必要时 force）精简历史；
+    # 回落到 low 比例以下：清除"已提醒"标记（再次达 high 可再次提醒）
+    compact_hint_high_ratio: float = 0.8
+    compact_hint_low_ratio: float = 0.6
     # 向后兼容：顶层 model 字段（将从 current_provider 获取）
     model: str = ""
     # 向后兼容：顶层 model 字段（将从 current_provider 获取）

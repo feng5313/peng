@@ -511,6 +511,43 @@ def test_hint_rearmed_after_below_60_percent(monkeypatch):
     assert count() == 2
 
 
+def test_hint_ratios_configurable(monkeypatch):
+    """风主#17298：80%/60% 比例可配（llm.compact_hint_high_ratio/low_ratio）"""
+    from peng.config.loader import LLMConfig
+
+    cfg = LLMConfig()
+    assert cfg.compact_hint_high_ratio == 0.8
+    assert cfg.compact_hint_low_ratio == 0.6
+
+    def _cfg(high, low):
+        return SimpleNamespace(
+            llm=SimpleNamespace(
+                compact_hint_high_ratio=high, compact_hint_low_ratio=low, prompts=cfg.prompts
+            )
+        )
+
+    # 非法值回退默认；low >= high 时钳制
+    eng = _make_check_engine(monkeypatch)
+    monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(0.7, 0.4))
+    assert eng._compact_hint_ratios() == (0.7, 0.4)
+    monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(2, 0.9))
+    assert eng._compact_hint_ratios() == (0.8, 0.6)  # high非法回退0.8 → low 0.9>=0.8 → 钳制0.6
+    # 自定义 0.7/0.4：70% 触发，40% 以下清除
+    monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(0.7, 0.4))
+    assert eng._compact_hint_ratios() == (0.7, 0.4)
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h._prompt_tokens = 230000  # 72% ≥ 70%
+    eng.check_progress_and_compact(320000, h)
+    assert len(_hints(h)) == 1
+    h._prompt_tokens = 130000  # 41%（未低于40%）：不清除
+    eng.check_progress_and_compact(320000, h)
+    assert eng._compact_force_hint_shown is True
+    h._prompt_tokens = 120000  # 37.5% < 40%：清除
+    eng.check_progress_and_compact(320000, h)
+    assert eng._compact_force_hint_shown is False
+
+
 def test_hint_with_over_threshold_both_once(monkeypatch):
     """超阈值时：80% 提醒仍只一次，restart 型提醒按每3轮节流照常"""
     h = MessageHistory()
