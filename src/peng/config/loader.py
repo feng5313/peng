@@ -1608,10 +1608,8 @@ class LLMPromptsConfig(BaseModel):
         "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻按顺序执行："
         "① 先用 checklist 工具详细记录当前所有重要决策依据和结论（下一步会清空历史思考内容，思考中的推理过程清空后不可恢复，必须先记录）；"
         "② 记录完成后调用 compact 工具并加参数 clear_thinking=true，一次性清空全部历史思考内容（替换为空字符串），该模式无需 id/ts/replace；"
-        "③ 同时并发调用 compact 精简其他无用或可大幅压缩的内容：工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；"
+        "③ 同时并发调用 compact工具加 force=true 强制精简其他过时、已被推翻、确定无用或可大幅压缩的内容：工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；"
         "assistant 输出用该轮之后最近一条带时间戳消息（工具结果或user消息）的 ts + part=output；"
-        "必须加 force=true（无视迭代次数限制），"
-        "优先精简过时/已被推翻的信息与超长工具输出，避免上下文继续膨胀触发自动压缩或重启。"
         "提醒后 {nag_iters} 轮迭代内未调用 clear_thinking 会再次提醒，直到调用为止。"
     )
 
