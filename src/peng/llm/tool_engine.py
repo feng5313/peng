@@ -5267,33 +5267,41 @@ class ToolExecutionEngine:
         )
         task = self.task_manager.get_task(self._task_id)
         progress = task.get("progress", 0) or 0
-        # 🔧 事务#3653：上下文达压缩阈值80%时提醒**一次**——模型可用 compact 工具自行精简
+        # 🔧 事务#3653：上下文达压缩阈值80%时提醒一次——模型可用 compact 工具自行精简
         # 历史上下文（窗口外旧内容加 force=true，无视迭代次数限制），尽量避免触发自动压缩/restart。
-        # 先于超标判断（>100% 时同样需要该提醒），run_stream 重入时恢复的历史已含提醒则跳过。
+        # 先于超标判断（>100% 时同样需要该提醒）。
+        # 🔧 风主#17298：精简后上下文回落到压缩阈值60%以下 → 清除"已提醒"标记，
+        # 再次到达80%时可再次提醒（resume 时由 run_stream 按历史标记播种该标记）。
         # getattr 容错：绕过 __init__ 手工构造的引擎（单测惯例）无该属性
+        if threshold > 0 and current < threshold * 0.6:
+            if getattr(self, "_compact_force_hint_shown", False):
+                self._compact_force_hint_shown = False
+                logger.info(
+                    f"[ToolEngine] 事务#{self._task_id} 上下文回落到压缩阈值60%以下"
+                    f"（{current}/{threshold}），清除80%提醒标记，再次达80%可再次提醒"
+                )
         if (
             not getattr(self, "_compact_force_hint_shown", False)
             and threshold > 0
             and current >= threshold * 0.8
         ):
             self._compact_force_hint_shown = True
-            if not self._history_has_compact_force_hint(history):
-                content = colorize(
-                    self._prompts.compact_force_hint.format(
-                        timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        task_id=self._task_id,
-                        current_kb=current // 1024,
-                        threshold_kb=threshold // 1024,
-                        percent=int(current * 100 / threshold),
-                    ),
-                    get_colors().message("warning"),
-                )
-                history.add_user(content)
-                get_output_manager().write_output(
+            content = colorize(
+                self._prompts.compact_force_hint.format(
+                    timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     task_id=self._task_id,
-                    content=content,
-                    source="system",
-                )
+                    current_kb=current // 1024,
+                    threshold_kb=threshold // 1024,
+                    percent=int(current * 100 / threshold),
+                ),
+                get_colors().message("warning"),
+            )
+            history.add_user(content)
+            get_output_manager().write_output(
+                task_id=self._task_id,
+                content=content,
+                source="system",
+            )
         if current > threshold:
             # 🔧 事务#2061续：context_too_large是持续状态型告警（模型执行restart
             # 前每轮迭代都超标），绝不能走_should_report_system_error去重——该机制
@@ -5365,8 +5373,10 @@ class ToolExecutionEngine:
         self._iteration = 0
         # 🔧 事务#2061续：重置上下文紧张节流游标（run_stream重入/resume恢复时首轮即注入）
         self._last_context_tight_iter = -1_000_000
-        # 🔧 事务#3653：每次运行重新允许一次 compact 提醒（历史中已有提醒标记时不重复注入）
-        self._compact_force_hint_shown = False
+        # 🔧 事务#3653 + 风主#17298：80% compact 提醒的"已提醒"标记——
+        # 每次运行按恢复的历史播种（历史中已有提醒标记且未被 60% 清除 → 视为已提醒），
+        # 上下文回落到压缩阈值60%以下时由 check_progress_and_compact 清除，再次到80%可再次提醒
+        self._compact_force_hint_shown = self._history_has_compact_force_hint(history)
         self._consecutive_blocks = 0
         self._consecutive_empty = 0  # 连续空响应计数
         _init_max_retries, _ = self._get_empty_response_config()

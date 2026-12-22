@@ -468,15 +468,47 @@ def test_hint_not_below_80_percent(monkeypatch):
 
 
 def test_hint_skipped_when_history_already_has_marker(monkeypatch):
-    """恢复的历史已含提醒标记（resume/新进程）：不再重复注入"""
+    """恢复的历史已含提醒标记（resume/新进程）：run_stream 据此播种标记 → 不重复注入"""
     h = MessageHistory()
     h.add_user(f"[{D} 10:00:00] 恢复的任务", merge=False)
     h._messages[0]["content"] += "\n⚠️  【上下文80%提醒】事务#3653上下文紧张：..."
     h._prompt_tokens = 300000
     eng = _make_check_engine(monkeypatch)
+    # run_stream 启动时的播种行为（风主#17298）
+    eng._compact_force_hint_shown = eng._history_has_compact_force_hint(h)
+    assert eng._compact_force_hint_shown is True
     eng.check_progress_and_compact(320000, h)
     assert len(_hints(h)) == 1
-    assert eng._compact_force_hint_shown is True
+
+
+def test_hint_rearmed_after_below_60_percent(monkeypatch):
+    """风主#17298：精简后上下文回落到阈值60%以下 → 清除已提醒标记，再次到80%可再次提醒"""
+    MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
+
+    def count() -> int:  # 同迭代 add_user 会合并，按标记出现次数计数
+        return sum(x.count(MARK) for x in _hints(h))
+
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h._prompt_tokens = 260000  # 81%
+    eng = _make_check_engine(monkeypatch)
+    eng.check_progress_and_compact(320000, h)
+    assert count() == 1 and eng._compact_force_hint_shown is True
+    # 仍在 60%~80% 之间（63%）：不重复提醒也不清除
+    h._prompt_tokens = 200000
+    eng.check_progress_and_compact(320000, h)
+    assert count() == 1 and eng._compact_force_hint_shown is True
+    # 回落到 60% 以下（56%）：清除已提醒标记
+    h._prompt_tokens = 180000
+    eng.check_progress_and_compact(320000, h)
+    assert eng._compact_force_hint_shown is False and count() == 1
+    # 再次升到 80% 以上：可再次提醒（即使历史中旧提醒消息仍在）
+    h._prompt_tokens = 265000
+    eng.check_progress_and_compact(320000, h)
+    assert count() == 2 and eng._compact_force_hint_shown is True
+    # 未再回落 → 不再重复
+    eng.check_progress_and_compact(320000, h)
+    assert count() == 2
 
 
 def test_hint_with_over_threshold_both_once(monkeypatch):

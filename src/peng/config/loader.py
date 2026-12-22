@@ -1598,7 +1598,8 @@ class LLMPromptsConfig(BaseModel):
         "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻用 compact 工具精简历史上下文中无用或可大幅压缩的内容"
         "必须加参数 force=true（无视迭代次数限制）（工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；"
         "assistant 输出/思考用该轮之后最近一条带时间戳消息（工具结果或user消息）的 ts + part=thinking/output），"
-        "优先清理过时/已被推翻的信息与超长工具输出，避免上下文继续膨胀触发自动压缩或重启。本提醒只发一次。"
+        "优先清理过时/已被推翻的信息与超长工具输出，避免上下文继续膨胀触发自动压缩或重启。"
+        "本提醒在上下文回落到压缩阈值60%以下前不会重复（回落60%以下后再次达80%会再次提醒）。"
     )
 
     # 即将达到迭代限制警告（{iteration} {max_iterations} 为变量）
