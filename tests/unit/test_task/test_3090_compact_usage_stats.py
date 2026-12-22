@@ -87,21 +87,70 @@ class TestCompactUsageStats:
 
     def test_clear_thinking_call(self):
         """事务#3679：clear_thinking=true 清空全部历史思考——标识为 clear_thinking，orig=清空字符数、new=0；
-        无需清空的非错误文案按失败归类但标识仍为 clear_thinking"""
+        历史已无思考的空操作计为成功（noop，0 字符）"""
         ok_msg = (
             "已清空全部历史思考内容：2 条 assistant 消息的 reasoning_content，从600字符清空到0字符。"
             "精简后上下文约 146K tokens（压缩阈值 312K 的 46%），已低于压缩阈值的 60%，提醒标记已清除（再次紧张会再次提醒）。"
         )
+        noop_msg = "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。"
         msgs = [
             _assistant_tool_calls(("call_1", "compact", '{"clear_thinking": true}')),
             _tool_result("call_1", "compact", "[2026-12-22 11:30:07] " + ok_msg),
             _assistant_tool_calls(("call_2", "compact", '{"clear_thinking": "true", "id": "1234"}')),
-            _tool_result("call_2", "compact", "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。"),
+            _tool_result("call_2", "compact", noop_msg),
         ]
         stats = _compact_usage_stats(msgs)
         assert stats[0] == {"id": "clear_thinking", "ok": True, "orig": 600, "new": 0, "message": "[2026-12-22 11:30:07] " + ok_msg}
-        assert stats[1]["id"] == "clear_thinking" and stats[1]["ok"] is False
-        assert stats[1]["reason"] == "其他失败"
+        assert stats[1] == {"id": "clear_thinking", "ok": True, "orig": 0, "new": 0, "message": noop_msg, "noop": True}
+
+    def test_section_html_lists_all_records(self):
+        """事务#3679（风主#17314）：统计 section 列出全部使用记录（含 clear_thinking），总计含 clear_thinking 次数/清空字符"""
+        from peng.cli._task_impl import _compact_stats_section_html
+
+        ok_msg = "已精简：id 1001 对应的工具返回结果，从2728字符精简到227字符。"
+        err = "错误：id#1000 对应的工具结果不在最近3次迭代精简窗口内（消息#3），禁止跨迭代清理。"
+        clear_msg = "已清空全部历史思考内容：130 条 assistant 消息的 reasoning_content，从464323字符清空到0字符。"
+        noop_msg = "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。"
+        stats = _compact_usage_stats(
+            [
+                _assistant_tool_calls(("c1", "compact", '{"id": "1001", "replace": "x"}')),
+                _tool_result("c1", "compact", ok_msg),
+                _assistant_tool_calls(("c2", "compact", '{"id": "1000", "replace": "x"}')),
+                _tool_result("c2", "compact", err),
+                _assistant_tool_calls(("c3", "compact", '{"clear_thinking": true}')),
+                _tool_result("c3", "compact", clear_msg),
+                _assistant_tool_calls(("c4", "compact", '{"clear_thinking": true}')),
+                _tool_result("c4", "compact", noop_msg),
+            ]
+        )
+        html = _compact_stats_section_html(stats)
+        assert "共4次调用：成功3次，失败1次" in html
+        assert "其中 clear_thinking 2 次（清空 464,323 字符历史思考，1 次无需清空）" in html
+        assert "累计从467,051字符精简到227字符" in html  # 2728 + 464323
+        assert html.count('<tr><td style="text-align:center">') == 4  # 4 条明细记录
+        assert "<code>1001</code>" in html and "<code>1000</code>" in html
+        assert html.count("<code>clear_thinking</code>") == 2
+        assert "2,728 → 227（节省 2,501）" in html
+        assert "清空历史思考 464,323 字符" in html
+        assert "无需清空（历史已无思考内容）" in html
+        assert "超出迭代窗口" in html and "失败原因汇总" in html
+        # 返回消息截断显示，悬停 title 为转义后的全文
+        assert 'title="已清空全部历史思考内容' in html
+        # 文案中的引号/尖括号被转义
+        stats_x = [
+            {
+                "id": 'a"<b>',
+                "ok": False,
+                "orig": 0,
+                "new": 0,
+                "message": 'x"<y>',
+                "reason": "其他失败",
+                "offset": 0,
+                "chars": 0,
+            }
+        ]
+        html_x = _compact_stats_section_html(stats_x)
+        assert '<code>a"&lt;b&gt;</code>' in html_x and 'title="x&quot;&lt;y&gt;"' in html_x
 
     def test_failed_call_id_from_arguments(self):
         """失败调用：id 取自调用参数（优先于错误消息文本）"""

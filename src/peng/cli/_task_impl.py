@@ -1064,9 +1064,13 @@ def _section_html(icon_title: str, content_html: str) -> str:
 # compact工具成功结果消息格式（tool_engine.py compact_by_id 返回），统计解析用（事务#3090）
 _COMPACT_OK_RE = re.compile(r"已精简：id\s*(\d+)\s*对应的工具返回结果，从(\d+)字符精简到(\d+)字符")
 # 🔧 事务#3653：按 ts+part 寻址的成功消息格式（tool_engine.py compact_by_ts 返回）
-_COMPACT_OK_TS_RE = re.compile(r"已精简：\[([\d\- :]+)\] (\S+?)消息[^，]*，从(\d+)字符精简到(\d+)字符")
+_COMPACT_OK_TS_RE = re.compile(
+    r"已精简：\[([\d\- :]+)\] (\S+?)消息[^，]*，从(\d+)字符精简到(\d+)字符"
+)
 # 🔧 事务#3679：clear_thinking=true 清空全部历史思考的成功消息格式（MessageHistory.clear_all_thinking 返回）
 _COMPACT_OK_CLEAR_RE = re.compile(r"已清空全部历史思考内容：(\d+) 条.*?从(\d+)字符清空到(\d+)字符")
+# 🔧 事务#3679（风主#17314）：clear_thinking 时历史已无思考内容的空操作消息（计为成功，0 字符）
+_COMPACT_NOOP_CLEAR_RE = re.compile(r"历史中无需清空的思考内容")
 # compact工具失败消息中的id格式（"id#xxxx"，#用于避免构成marker子串被误精简）
 _COMPACT_ERR_ID_RE = re.compile(r"id#(\d+)")
 
@@ -1081,6 +1085,8 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
         按消息流顺序的统计列表，每项：
         {"id": str, "ok": bool, "orig": int, "new": int, "message": str}
         - ok=True: 成功精简，orig/new 为精简前/后字符数，message 为工具返回原文
+          （id 为工具结果id / ts / "clear_thinking"；clear_thinking 时 orig=清空的思考字符数、new=0；
+          历史已无思考的空操作另含 "noop": True）
         - ok=False: 失败调用，message 为错误原文；结果消息缺失时 message 为空串；
           另含 reason/offset/chars（事务#3214：失败原因、迭代偏移量、未compact字符数）
     """
@@ -1110,7 +1116,9 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
                     compact_id = "clear_thinking"
                 else:
                     compact_id = (
-                        str(args.get("id") or args.get("ts") or "") if isinstance(args, dict) else ""
+                        str(args.get("id") or args.get("ts") or "")
+                        if isinstance(args, dict)
+                        else ""
                     )
             except Exception:
                 compact_id = ""
@@ -1138,36 +1146,58 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
             else:
                 # 🔧 事务#3679：clear_thinking 清空全部历史思考的成功消息（清空条数不展示，orig=清空字符数）
                 cm = _COMPACT_OK_CLEAR_RE.search(content)
-                ok_stat = (
-                    {
+                if cm:
+                    ok_stat = {
                         "id": call_ids.get(tcid) or "clear_thinking",
                         "orig": int(cm.group(2)),
                         "new": int(cm.group(3)),
                     }
-                    if cm
-                    else None
-                )
+                elif _COMPACT_NOOP_CLEAR_RE.search(content):
+                    # 🔧 事务#3679（风主#17314）：clear_thinking 时历史已无思考 → 空操作，计为成功（0 字符）
+                    ok_stat = {
+                        "id": call_ids.get(tcid) or "clear_thinking",
+                        "orig": 0,
+                        "new": 0,
+                        "noop": True,
+                    }
+                else:
+                    ok_stat = None
         if ok_stat:
-            stats.append(
-                {
-                    "id": ok_stat["id"],
-                    "ok": True,
-                    "orig": ok_stat["orig"],
-                    "new": ok_stat["new"],
-                    "message": content,
-                }
-            )
+            item = {
+                "id": ok_stat["id"],
+                "ok": True,
+                "orig": ok_stat["orig"],
+                "new": ok_stat["new"],
+                "message": content,
+            }
+            if ok_stat.get("noop"):
+                item["noop"] = True  # 空操作：历史已无思考内容
+            stats.append(item)
             continue
         em = _COMPACT_ERR_ID_RE.search(content)
         cid = call_ids.get(tcid, "") or (em.group(1) if em else "")
         stats.append(
-            {"id": cid, "ok": False, "orig": 0, "new": 0, "message": content, **_classify_compact_failure(content)}
+            {
+                "id": cid,
+                "ok": False,
+                "orig": 0,
+                "new": 0,
+                "message": content,
+                **_classify_compact_failure(content),
+            }
         )
     # 有调用但结果消息缺失（如上下文消息被删除）时兜底列出
     for tcid in call_order:
         if tcid not in seen:
             stats.append(
-                {"id": call_ids.get(tcid, ""), "ok": False, "orig": 0, "new": 0, "message": "", **_classify_compact_failure("")}
+                {
+                    "id": call_ids.get(tcid, ""),
+                    "ok": False,
+                    "orig": 0,
+                    "new": 0,
+                    "message": "",
+                    **_classify_compact_failure(""),
+                }
             )
     return stats
 
@@ -1298,6 +1328,92 @@ def _context_thinking_ratio(messages: list) -> int | None:
     if total <= 0:
         return None
     return round(thinking / total * 100)
+
+
+def _compact_stats_section_html(compact_stats: list[dict]) -> str:
+    """渲染"🧹 compact使用统计" section：总计 + **全部**使用记录明细（含 clear_thinking）+ 失败原因汇总
+
+    🔧 事务#3090：compact 工具使用统计（列在当前上下文下方）。
+    🔧 事务#3214：按失败原因分组列出次数/未compact字符数/最大偏移。
+    🔧 事务#3679（风主#17314）：不再只显示总计——按消息流顺序列出每次调用：目标
+    （工具结果 id / ts / clear_thinking）、结果、字符变化、失败原因、返回消息（截断，悬停看全文）。
+
+    Args:
+        compact_stats: _compact_usage_stats 的返回列表（非空）
+    """
+    ok_count = sum(1 for s in compact_stats if s["ok"])
+    fail_count = len(compact_stats) - ok_count
+    total_orig = sum(s["orig"] for s in compact_stats)
+    total_new = sum(s["new"] for s in compact_stats)
+    clear_calls = [s for s in compact_stats if s["id"] == "clear_thinking"]
+    clear_ok = [s for s in clear_calls if s["ok"] and not s.get("noop")]
+    summary = f"共{len(compact_stats)}次调用：成功{ok_count}次，失败{fail_count}次"
+    if ok_count:
+        summary += (
+            f"；累计从{total_orig:,}字符精简到{total_new:,}字符，节省{total_orig - total_new:,}字符"
+        )
+    if clear_calls:
+        summary += (
+            f"；其中 clear_thinking {len(clear_calls)} 次"
+            f"（清空 {sum(s['orig'] for s in clear_ok):,} 字符历史思考"
+            + (
+                f"，{len(clear_calls) - len(clear_ok)} 次无需清空"
+                if len(clear_calls) > len(clear_ok)
+                else ""
+            )
+            + "）"
+        )
+    rows = []
+    for i, s in enumerate(compact_stats, 1):
+        msg = s["message"]
+        short = msg if len(msg) <= 110 else msg[:110] + "…"
+        if s["ok"]:
+            result = "✅"
+            reason = "-"
+            if s.get("noop"):
+                change = "无需清空（历史已无思考内容）"
+            elif s["id"] == "clear_thinking":
+                change = f"清空历史思考 {s['orig']:,} 字符"
+            else:
+                change = f"{s['orig']:,} → {s['new']:,}（节省 {s['orig'] - s['new']:,}）"
+        else:
+            result = "❌"
+            change = "-"
+            off = s.get("offset", 0)
+            reason = s.get("reason", "其他失败") + (f"（偏移{off}次迭代）" if off else "")
+        rows.append(
+            f'<tr><td style="text-align:center">{i}</td><td><code>{_h(s["id"] or "-")}</code></td>'
+            f'<td style="text-align:center">{result}</td><td style="white-space:nowrap">{change}</td>'
+            f"<td>{_h(reason)}</td>"
+            f'<td style="max-width:520px;white-space:normal;font-size:0.8rem;color:#8b949e" '
+            f'title="{_html_module.escape(msg, quote=True)}">{_h(short)}</td></tr>'
+        )
+    html = (
+        '<table class="kv-table"><tr><th>#</th><th>目标</th><th>结果</th><th>字符变化</th>'
+        "<th>失败原因</th><th>返回消息</th></tr>" + "".join(rows) + "</table>"
+    )
+    if fail_count:
+        groups: dict[str, dict] = {}
+        for s in compact_stats:
+            if s["ok"]:
+                continue
+            g = groups.setdefault(
+                s.get("reason", "其他失败"), {"count": 0, "chars": 0, "max_offset": 0}
+            )
+            g["count"] += 1
+            g["chars"] += s.get("chars", 0)
+            g["max_offset"] = max(g["max_offset"], s.get("offset", 0))
+        frows = "".join(
+            f"<tr><th>{_h(reason)}</th><td>{g['count']}次</td>"
+            f"<td>{g['chars']:,}字符</td><td>{g['max_offset']}</td></tr>"
+            for reason, g in groups.items()
+        )
+        html += (
+            '<div style="margin-top:8px;font-weight:600;color:#f85149">失败原因汇总</div>'
+            '<table class="kv-table"><tr><th>失败原因</th><th>次数</th>'
+            "<th>未compact字符数</th><th>最大偏移(迭代)</th></tr>" + frows + "</table>"
+        )
+    return _section_html(f"🧹 compact使用统计 ({summary})", html)
 
 
 def render_task_detail_html(
@@ -1837,39 +1953,11 @@ def render_task_detail_html(
             <div class="context-full" style="display:none">{messages_html}{collapse_html}</div>
         </div>""")
 
-        # ── compact使用统计（事务#3090）：统计compact工具调用情况，列在当前上下文下方（仅总计） ──
+        # ── compact使用统计（事务#3090）：统计compact工具调用情况，列在当前上下文下方 ──
+        # 🔧 事务#3679（风主#17314）：列出**全部**使用记录（含 clear_thinking），不再只显示总计
         compact_stats = _compact_usage_stats(messages)
         if compact_stats:
-            ok_count = sum(1 for s in compact_stats if s["ok"])
-            fail_count = len(compact_stats) - ok_count
-            total_orig = sum(s["orig"] for s in compact_stats)
-            total_new = sum(s["new"] for s in compact_stats)
-            summary = f"共{len(compact_stats)}次调用：成功{ok_count}次，失败{fail_count}次"
-            if ok_count:
-                summary += f"；累计从{total_orig:,}字符精简到{total_new:,}字符，节省{total_orig - total_new:,}字符"
-            # 🔧 事务#3214：按失败原因分组列出次数/未compact字符数/最大偏移
-            fail_html = ""
-            if fail_count:
-                groups: dict[str, dict] = {}
-                for s in compact_stats:
-                    if s["ok"]:
-                        continue
-                    g = groups.setdefault(
-                        s.get("reason", "其他失败"), {"count": 0, "chars": 0, "max_offset": 0}
-                    )
-                    g["count"] += 1
-                    g["chars"] += s.get("chars", 0)
-                    g["max_offset"] = max(g["max_offset"], s.get("offset", 0))
-                rows = "".join(
-                    f"<tr><th>{_h(reason)}</th><td>{g['count']}次</td>"
-                    f"<td>{g['chars']:,}字符</td><td>{g['max_offset']}</td></tr>"
-                    for reason, g in groups.items()
-                )
-                fail_html = (
-                    '<table class="kv-table"><tr><th>失败原因</th><th>次数</th>'
-                    "<th>未compact字符数</th><th>最大偏移(迭代)</th></tr>" + rows + "</table>"
-                )
-            parts.append(_section_html(f"🧹 compact使用统计 ({summary})", fail_html))
+            parts.append(_compact_stats_section_html(compact_stats))
 
     # ── Info ──
     if task.get("info") and task.get("info") != "[]":
