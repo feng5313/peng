@@ -125,14 +125,19 @@ class TestCompactUsageStats:
         )
         html = _compact_stats_section_html(stats)
         assert "共4次调用：成功3次，失败1次" in html
-        assert "其中 clear_thinking 2 次（清空 464,323 字符历史思考，1 次无需清空）" in html
+        assert "其中 clear_thinking 2 次（单独列出）" in html
         assert "累计从467,051字符精简到227字符" in html  # 2728 + 464323
-        assert html.count('<tr><td style="text-align:center">') == 4  # 4 条明细记录
-        assert "<code>1001</code>" in html and "<code>1000</code>" in html
-        assert html.count("<code>clear_thinking</code>") == 2
-        assert "2,728 → 227（节省 2,501）" in html
-        assert "清空历史思考 464,323 字符" in html
-        assert "无需清空（历史已无思考内容）" in html
+        # 两张表：精简记录（id/ts）2 条 + clear_thinking 记录 2 条，前者在前
+        assert html.count('<tr><td style="text-align:center">') == 4
+        i_tbl = html.index("精简记录（按 id / ts+part 寻址）")
+        i_clr = html.index("clear_thinking 清空历史思考记录（2 次，清空 464,323 字符）")
+        assert i_tbl < i_clr
+        tbl, clr = html[:i_clr], html[i_clr:]
+        assert "<code>1001</code>" in tbl and "<code>1000</code>" in tbl and "clear_thinking" not in tbl.split("<table")[1]
+        assert "2,728 → 227（节省 2,501）" in tbl
+        assert clr.count('<tr><td style="text-align:center">') == 2
+        assert "清空 464,323 字符" in clr and "无需清空（历史已无思考内容）" in clr
+        assert "<code>" not in clr  # clear_thinking 表无"目标"列
         assert "超出迭代窗口" in html and "失败原因汇总" in html
         # 返回消息截断显示，悬停 title 为转义后的全文
         assert 'title="已清空全部历史思考内容' in html

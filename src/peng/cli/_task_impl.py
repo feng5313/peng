@@ -1331,12 +1331,13 @@ def _context_thinking_ratio(messages: list) -> int | None:
 
 
 def _compact_stats_section_html(compact_stats: list[dict]) -> str:
-    """渲染"🧹 compact使用统计" section：总计 + **全部**使用记录明细（含 clear_thinking）+ 失败原因汇总
+    """渲染"🧹 compact使用统计" section：总计 + 精简记录（id/ts）+ clear_thinking 记录（单独列出）+ 失败原因汇总
 
     🔧 事务#3090：compact 工具使用统计（列在当前上下文下方）。
     🔧 事务#3214：按失败原因分组列出次数/未compact字符数/最大偏移。
     🔧 事务#3679（风主#17314）：不再只显示总计——按消息流顺序列出每次调用：目标
-    （工具结果 id / ts / clear_thinking）、结果、字符变化、失败原因、返回消息（截断，悬停看全文）。
+    （工具结果 id / ts）、结果、字符变化、失败原因、返回消息（截断，悬停看全文）。
+    🔧 事务#3679（风主#17315）：clear_thinking 调用单独列出为独立表格（清空字符/无需清空/返回消息）。
 
     Args:
         compact_stats: _compact_usage_stats 的返回列表（非空）
@@ -1353,45 +1354,59 @@ def _compact_stats_section_html(compact_stats: list[dict]) -> str:
             f"；累计从{total_orig:,}字符精简到{total_new:,}字符，节省{total_orig - total_new:,}字符"
         )
     if clear_calls:
-        summary += (
-            f"；其中 clear_thinking {len(clear_calls)} 次"
-            f"（清空 {sum(s['orig'] for s in clear_ok):,} 字符历史思考"
-            + (
-                f"，{len(clear_calls) - len(clear_ok)} 次无需清空"
-                if len(clear_calls) > len(clear_ok)
-                else ""
-            )
-            + "）"
-        )
-    rows = []
-    for i, s in enumerate(compact_stats, 1):
+        summary += f"；其中 clear_thinking {len(clear_calls)} 次（单独列出）"
+
+    def _msg_cell(s: dict) -> str:
         msg = s["message"]
         short = msg if len(msg) <= 110 else msg[:110] + "…"
+        return (
+            f'<td style="max-width:520px;white-space:normal;font-size:0.8rem;color:#8b949e" '
+            f'title="{_html_module.escape(msg, quote=True)}">{_h(short)}</td>'
+        )
+
+    def _reason(s: dict) -> str:
+        off = s.get("offset", 0)
+        return s.get("reason", "其他失败") + (f"（偏移{off}次迭代）" if off else "")
+
+    # ① 精简记录（按 id / ts+part 寻址）——按消息流顺序
+    rows = []
+    for i, s in enumerate((x for x in compact_stats if x["id"] != "clear_thinking"), 1):
         if s["ok"]:
-            result = "✅"
-            reason = "-"
-            if s.get("noop"):
-                change = "无需清空（历史已无思考内容）"
-            elif s["id"] == "clear_thinking":
-                change = f"清空历史思考 {s['orig']:,} 字符"
-            else:
-                change = f"{s['orig']:,} → {s['new']:,}（节省 {s['orig'] - s['new']:,}）"
+            result, reason = "✅", "-"
+            change = f"{s['orig']:,} → {s['new']:,}（节省 {s['orig'] - s['new']:,}）"
         else:
-            result = "❌"
-            change = "-"
-            off = s.get("offset", 0)
-            reason = s.get("reason", "其他失败") + (f"（偏移{off}次迭代）" if off else "")
+            result, change, reason = "❌", "-", _reason(s)
         rows.append(
             f'<tr><td style="text-align:center">{i}</td><td><code>{_h(s["id"] or "-")}</code></td>'
             f'<td style="text-align:center">{result}</td><td style="white-space:nowrap">{change}</td>'
-            f"<td>{_h(reason)}</td>"
-            f'<td style="max-width:520px;white-space:normal;font-size:0.8rem;color:#8b949e" '
-            f'title="{_html_module.escape(msg, quote=True)}">{_h(short)}</td></tr>'
+            f"<td>{_h(reason)}</td>{_msg_cell(s)}</tr>"
         )
     html = (
+        '<div style="font-weight:600;margin-bottom:4px">精简记录（按 id / ts+part 寻址）</div>'
         '<table class="kv-table"><tr><th>#</th><th>目标</th><th>结果</th><th>字符变化</th>'
         "<th>失败原因</th><th>返回消息</th></tr>" + "".join(rows) + "</table>"
     )
+    # ② clear_thinking 清空历史思考记录——单独列出（风主#17315）
+    if clear_calls:
+        crows = []
+        for i, s in enumerate(clear_calls, 1):
+            if s["ok"]:
+                result, reason = "✅", "-"
+                change = "无需清空（历史已无思考内容）" if s.get("noop") else f"清空 {s['orig']:,} 字符"
+            else:
+                result, change, reason = "❌", "-", _reason(s)
+            crows.append(
+                f'<tr><td style="text-align:center">{i}</td><td style="text-align:center">{result}</td>'
+                f'<td style="white-space:nowrap">{change}</td><td>{_h(reason)}</td>{_msg_cell(s)}</tr>'
+            )
+        html += (
+            '<div style="font-weight:600;margin:10px 0 4px">clear_thinking 清空历史思考记录'
+            f'（{len(clear_calls)} 次，清空 {sum(s["orig"] for s in clear_ok):,} 字符）</div>'
+            '<table class="kv-table"><tr><th>#</th><th>结果</th><th>清空思考</th>'
+            "<th>失败原因</th><th>返回消息（含精简后上下文与提醒标记状态）</th></tr>"
+            + "".join(crows)
+            + "</table>"
+        )
     if fail_count:
         groups: dict[str, dict] = {}
         for s in compact_stats:
