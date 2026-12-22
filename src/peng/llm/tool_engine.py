@@ -579,6 +579,9 @@ class MessageHistory:
         self._messages: list[dict] = []
         self._system_message: dict | None = None
         self._prompt_tokens: int = 0  # API返回的真实prompt token数（最近一次LLM调用）
+        # 🔧 事务#3679：最近一次 clear_all_thinking 的前后估算 token（含思考口径），供引擎折算精简后
+        # 上下文并校正过期的 _prompt_tokens（事务#3684：过期 API 值导致提醒立刻重复触发）
+        self._last_clear_thinking_est: dict[str, int] | None = None
         self._total_tokens_consumed: int = 0  # 事务累计总token消耗（所有LLM调用的total_tokens之和）
         # 费用和分项token统计
         self._total_cost: float = 0.0  # 事务累计费用（元）
@@ -1327,13 +1330,22 @@ class MessageHistory:
         """
         count = 0
         saved = 0
+        before_est = self.estimate_tokens(thinking_type="thinking")  # 含思考口径的精简前估算
         for m in self._messages:
             if m.get("role") == "assistant" and m.get("reasoning_content"):
                 saved += len(m["reasoning_content"])
                 count += 1
                 m["reasoning_content"] = ""
         if not count:
-            return False, "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。"
+            self._last_clear_thinking_est = None
+            return (
+                False,
+                "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。",
+            )
+        self._last_clear_thinking_est = {
+            "before": before_est,
+            "after": self.estimate_tokens(thinking_type="thinking"),
+        }
         return (
             True,
             f"已清空全部历史思考内容：{count} 条 assistant 消息的 reasoning_content，从{saved}字符清空到0字符。",
@@ -1650,6 +1662,7 @@ class MessageHistory:
                 # 旧格式：[...] 纯消息数组
                 messages = data
                 self._prompt_tokens = 0
+                self._last_clear_thinking_est = None
             self.from_api_format(messages)
             self.remove_empty_tail()
             # 🔧 事务#3328修复：仅恢复后有实际消息才置标志。restart场景context为
@@ -2071,6 +2084,7 @@ class MessageHistory:
         self._messages.clear()
         self._system_message = None
         self._prompt_tokens = 0  # 重置当前上下文token数（统计是累计的）
+        self._last_clear_thinking_est = None
         # 迭代边界随之失效（事务#2114）
         self._iteration_marks = []
         self._restored_from_context = False  # 🔧 事务#3328：重启清空后非恢复态
@@ -5350,8 +5364,8 @@ class ToolExecutionEngine:
         # 执行后精简上下文估算低于 low 比例时清除（_after_compact_clear_thinking），再次达 high 可再次提醒。
         # 当前 provider 不回传思考内容时：提醒中注明可跳过②，且不催促（清空不减少请求 token）。
         # getattr 容错：绕过 __init__ 手工构造的引擎（单测惯例）无该属性
-        # （low 比例仅用于 _after_compact_clear_thinking 的标记清除判断）
-        high_ratio, _ = self._compact_hint_ratios()
+        # （low 比例用于催促待办的结束判断，以及 _after_compact_clear_thinking 的标记清除判断）
+        high_ratio, low_ratio = self._compact_hint_ratios()
         nag_iters = self._compact_hint_nag_iterations()
         keep_thinking = self._keeps_reasoning_in_context()
         shown = getattr(self, "_compact_force_hint_shown", False)
@@ -5371,14 +5385,19 @@ class ToolExecutionEngine:
             if not keep_thinking:
                 text += self._prompts.compact_hint_no_thinking_note
             self._compact_hint_pending_iter = self._iteration if keep_thinking else None
-        elif shown and pending_iter is not None and self._iteration - pending_iter >= nag_iters:
-            # 催促：模型在 nag_iters 轮内未调用 clear_thinking 的 compact（直到调用为止）
-            self._compact_hint_pending_iter = self._iteration
-            logger.info(
-                f"[ToolEngine] 事务#{self._task_id} 提醒后{self._iteration - pending_iter}轮迭代未调用 "
-                f"clear_thinking，再次催促（当前 {current}/{threshold}）"
-            )
-            text = self._prompts.compact_clear_thinking_nag.format(**fmt)
+        elif shown and pending_iter is not None:
+            if current < threshold * low_ratio:
+                # 🔧 事务#3684：上下文已回落到 low 比例以下（如 clear_thinking 后的真实值/其他精简生效）
+                # → 提醒目的已达，结束催促待办，不再催促（"已提醒"标记仍按规则仅由 clear_thinking 清除）
+                self._compact_hint_pending_iter = None
+            elif self._iteration - pending_iter >= nag_iters:
+                # 催促：模型在 nag_iters 轮内未调用 clear_thinking 的 compact（直到调用为止）
+                self._compact_hint_pending_iter = self._iteration
+                logger.info(
+                    f"[ToolEngine] 事务#{self._task_id} 提醒后{self._iteration - pending_iter}轮迭代未调用 "
+                    f"clear_thinking，再次催促（当前 {current}/{threshold}）"
+                )
+                text = self._prompts.compact_clear_thinking_nag.format(**fmt)
         if text is not None:
             content = colorize(text, get_colors().message("warning"))
             history.add_user(content)
@@ -5453,10 +5472,13 @@ class ToolExecutionEngine:
         """compact(clear_thinking=true) 执行后的提醒标记处理（事务#3679，风主#17302）
 
         - 结束催促待办（模型已按要求调用）
-        - 统计精简后的上下文：用 estimate_tokens（按当前 provider 序列化语义估算内存中最新历史）。
-          不能用 get_token_count(estimate=False)——那是上一次请求的 API 真实值，仍含刚清空的
-          思考内容。低于 compact_threshold × compact_hint_low_ratio → 清除"已提醒"标记，再次达
-          high 比例可再次提醒（替换原"按上下文比例回落清除"的逻辑）
+        - 统计精简后的上下文（事务#3684）：思考内容随请求回传的 provider 下，按比例折算 API 真实值
+          after ≈ api_before × est_after/est_before（估算对中文偏低且不含 tools schema；API 真实值
+          含刚清空的思考），并把过期的 _prompt_tokens 校正为该值——否则下一轮 check 的
+          max(API过期值, 估算) 仍 ≥ high 比例，提醒会立刻重复触发；不回传思考的 provider 下
+          清空不改变请求体积，直接用 estimate_tokens 且不动 _prompt_tokens
+        - 低于 compact_threshold × compact_hint_low_ratio → 清除"已提醒"标记，再次达 high 比例
+          可再次提醒（替换原"按上下文比例回落清除"的逻辑）
         - 结果为字符串时在末尾附上精简后上下文与标记状态，让模型知晓
         """
         if not self._is_truthy_arg(arguments.get("clear_thinking")):
@@ -5464,10 +5486,25 @@ class ToolExecutionEngine:
         self._compact_hint_pending_iter = None
         threshold = self._get_effective_compact_threshold()
         _, low_ratio = self._compact_hint_ratios()
-        after = self._history.estimate_tokens(
-            thinking_type=self.llm.thinking_type,
-            preserve_thinking=self._provider_preserve_thinking(),
-        )
+        hist = self._history
+        est = getattr(hist, "_last_clear_thinking_est", None)
+        api_before = hist.get_token_count(estimate=False)
+        if self._keeps_reasoning_in_context() and est and est["before"] > 0:
+            # 🔧 事务#3684：精简后上下文按比例折算 API 真实值——after ≈ api_before × est_after/est_before
+            # （估算值对中文偏低且不含 tools schema，纯估算会把仍紧张误判为已回落；API 真实值含刚清空的
+            # 思考，直接用会把已回落误判为仍紧张）。同时把过期的 _prompt_tokens 校正为该值：否则下一轮
+            # check_progress_and_compact 的 max(API过期值, 估算) 仍 ≥ high 比例，提醒立刻重复触发
+            after = (
+                max(est["after"], int(api_before * est["after"] / est["before"]))
+                if api_before > 0
+                else est["after"]
+            )
+            hist._prompt_tokens = after
+        else:
+            after = hist.estimate_tokens(
+                thinking_type=self.llm.thinking_type,
+                preserve_thinking=self._provider_preserve_thinking(),
+            )
         pct = (
             f"（压缩阈值 {threshold // 1024}K 的 {int(after * 100 / threshold)}%）"
             if threshold > 0

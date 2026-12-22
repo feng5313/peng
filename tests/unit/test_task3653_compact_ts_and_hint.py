@@ -431,6 +431,10 @@ def test_clear_all_thinking():
     before = h.estimate_tokens(thinking_type="thinking")
     ok, msg = h.clear_all_thinking()
     assert ok is True
+    assert h._last_clear_thinking_est == {
+        "before": before,
+        "after": h.estimate_tokens(thinking_type="thinking"),
+    }
     assert msg == (
         "已清空全部历史思考内容：2 条 assistant 消息的 reasoning_content，"
         f"从{len('思考A' * 100) + len('思考B' * 100)}字符清空到0字符。"
@@ -456,11 +460,12 @@ def test_clear_all_thinking():
     assert h2.from_str(__import__("json").dumps(ctx, ensure_ascii=False))
     assert not any(m.get("reasoning_content") for m in h2._messages)
     assert h2.to_api_format(thinking_type="thinking") == api
-    # 再次清空：无需清空
+    # 再次清空：无需清空（统计置 None，引擎不会用过期统计折算）
     assert h.clear_all_thinking() == (
         False,
         "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。",
     )
+    assert h._last_clear_thinking_est is None
 
 
 def test_compact_tool_clear_thinking_routing():
@@ -718,6 +723,76 @@ def test_hint_no_thinking_provider_no_nag(monkeypatch):
     eng2.check_progress_and_compact(320000, h2)
     assert "已剥离历史思考内容" not in _hints(h2)[0] and eng2._compact_hint_pending_iter == 0
     assert eng2._keeps_reasoning_in_context() is True and eng._keeps_reasoning_in_context() is False
+
+
+def test_hint_nag_cancelled_when_context_drops(monkeypatch):
+    """事务#3684：提醒后未调用 clear_thinking 但上下文已回落到 low 比例以下 → 结束催促待办、不再催促
+    （催促文案不该在 42% 时出现）；"已提醒"标记按规则保留（仅 clear_thinking 清除）"""
+    MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h._prompt_tokens = 260000
+    eng = _thinking_engine(monkeypatch)
+    eng.check_progress_and_compact(320000, h)
+    assert eng._compact_hint_pending_iter == 0 and sum(x.count(MARK) for x in _hints(h)) == 1
+    h._prompt_tokens = 130000  # 41%（其他精简生效）
+    for it in range(1, 40):
+        eng._iteration = it
+        eng.check_progress_and_compact(320000, h)
+    assert sum(x.count(MARK) for x in _hints(h)) == 1 and eng._compact_hint_pending_iter is None
+    assert eng._compact_force_hint_shown is True
+    # 回升到 81%：标记未清除 → 不重复提醒
+    h._prompt_tokens = 260000
+    eng.check_progress_and_compact(320000, h)
+    assert sum(x.count(MARK) for x in _hints(h)) == 1
+
+
+def test_clear_thinking_no_duplicate_hint_after_stale_api_tokens(monkeypatch):
+    """事务#3684：clear_thinking 后 API _prompt_tokens 仍是含思考的过期值（259K/82%），若不校正，
+    下一轮 check 的 max(过期值, 估算) ≥ 80% 会立刻再次触发完整提醒；应按比例折算精简后上下文并校正"""
+    MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    for i in range(20):  # 大量思考（与#3684量级一致：数十万字符）
+        h.add_assistant(f"回答{i}", tool_calls=[_tc(f"c{i}", "read")], _reasoning="思考" * 2000)
+        h.add_tool_result(f"c{i}", "read", "结果" * 200)
+    h._prompt_tokens = 259000  # API 真实值（含思考）
+    eng = _thinking_engine(monkeypatch)
+    eng._history = h
+    eng._get_effective_compact_threshold = lambda: 320000
+    eng.check_progress_and_compact(320000, h)  # 首次提醒（81%）
+    assert sum(x.count(MARK) for x in _hints(h)) == 1 and eng._compact_hint_pending_iter == 0
+    est_before = h.estimate_tokens(thinking_type="thinking")
+    assert est_before < 250000  # 估算明显低于真实值（中文偏低、不含 tools schema）
+    # 模型按要求调用 clear_thinking → 折算 after = api × est_after/est_before，并校正过期的 API 值
+    ok, msg = h.clear_all_thinking()
+    assert ok
+    r = eng._after_compact_clear_thinking({"clear_thinking": True}, msg)
+    expected = int(259000 * h._last_clear_thinking_est["after"] / est_before)
+    assert h.get_token_count(estimate=False) == expected
+    assert "提醒标记已清除" in r and f"{expected // 1024}K" in r
+    assert eng._compact_force_hint_shown is False and eng._compact_hint_pending_iter is None
+    # 下一轮起：不再重复触发完整提醒，也不催促
+    for it in range(1, 40):
+        eng._iteration = it
+        eng.check_progress_and_compact(320000, h)
+    assert sum(x.count(MARK) for x in _hints(h)) == 1
+
+
+def test_clear_thinking_no_keep_provider_keeps_api_tokens(monkeypatch):
+    """事务#3684：provider 不回传思考时清空不改变请求体积 → 不按统计折算、不动 API 真实值"""
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h.add_assistant("回答", _reasoning="思考" * 1000)
+    h._prompt_tokens = 260000
+    ok, msg = h.clear_all_thinking()
+    eng = _make_check_engine(monkeypatch)  # thinking_type=None, provider_config=None
+    eng._compact_force_hint_shown = True
+    eng._history = h
+    eng._get_effective_compact_threshold = lambda: 320000
+    r = eng._after_compact_clear_thinking({"clear_thinking": True}, msg)
+    assert h.get_token_count(estimate=False) == 260000
+    assert eng._compact_force_hint_shown is False and "提醒标记已清除" in r  # 估算本身极小
 
 
 def test_hint_nag_iterations_config(monkeypatch):
