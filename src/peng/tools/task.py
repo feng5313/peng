@@ -967,7 +967,7 @@ class TaskTool(Tool):
      示例：rollback 5 --list（列出事务#5全部可用回滚快照ID）
      示例：rollback 5 R12（回滚事务#5到快照R12，需确认）
      示例：rollback 5 R12 -y（跳过确认直接回滚）
-13. 查看、修改各类属性： nest | workdir <id> [<nest> | <workdir>]
+13. 查看、修改各类属性： nest  workdir 
 14. 查看事务需遵守的开发规范：rules <id>
 
 注意：
