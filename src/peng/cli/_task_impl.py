@@ -1187,6 +1187,97 @@ def _classify_compact_failure(content: str) -> dict:
 _AGENTS_MD_NOT_PROVIDED: Final[object] = object()
 
 
+# 🔧 事务#3677：思考内容占比估算——中英文分权重。CJK（含中文标点/全角）约 0.6
+# token/字（DeepSeek/GLM/Qwen 实测量级），其余约 1/3.5 token/字符（与
+# MessageHistory.estimate_tokens 的混合比率一致）。思考内容以中文为主而
+# 工具结果/代码以英文为主，统一按字符数会系统性低估思考占比。
+_EST_CJK_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
+_EST_CJK_TOKENS_PER_CHAR = 0.6
+_EST_OTHER_CHARS_PER_TOKEN = 3.5
+
+
+def _est_text_tokens(text: str) -> float:
+    """估算文本 token 数（中英文分权重，事务#3677）"""
+    cjk_chars = len(text) - len(_EST_CJK_RE.sub("", text))
+    return cjk_chars * _EST_CJK_TOKENS_PER_CHAR + (len(text) - cjk_chars) / _EST_OTHER_CHARS_PER_TOKEN
+
+
+def _provider_keeps_thinking(provider_name: str | None) -> bool:
+    """provider 是否在请求/持久化上下文中保留思考内容（事务#3677）
+
+    与 MessageHistory.to_api_format 的 keep_reasoning 判定一致：
+    thinking_type="thinking"（DeepSeek/OpenAI 风格，API 强制携带 reasoning_content）
+    或 preserve_thinking=True（事务#2111，qwen 系列）。其余模式序列化时已剥离
+    reasoning_content，上下文中不含思考内容，占比无意义。
+    直接读配置对象而非 get_provider(locked=True)：后者在 provider 已从配置
+    删除时会回退到其他 provider，判定失真。
+    """
+    if not provider_name:
+        return False
+    try:
+        from peng.config.loader import load_config
+
+        prov = load_config().llm.providers.get(provider_name)
+    except Exception as e:
+        logger.warning(f"读取 provider {provider_name} 的 thinking 配置失败: {e}")
+        return False
+    return bool(prov and (prov.thinking_type == "thinking" or prov.preserve_thinking))
+
+
+def _context_thinking_ratio(messages: list) -> int | None:
+    """估算思考内容（reasoning_content）占上下文的比例（事务#3677）
+
+    遍历实际持久化的消息（即详情页展开显示、to_api_format 序列化结果，剔除 `_`
+    前缀内部字段）：分母为全部内容（含 tool_calls 参数、多模态附件固定 token），
+    分子仅 reasoning_content。
+
+    Returns:
+        百分比整数；上下文无可估算内容时返回 None
+    """
+    total = 0.0
+    thinking = 0.0
+    part_tokens: int | None = None  # 多模态附件固定 token（懒导入，避免 CLI/WebUI 进程加载 tool_engine）
+
+    def _walk(obj: Any, in_thinking: bool) -> None:
+        nonlocal total, thinking
+        if isinstance(obj, str):
+            n = _est_text_tokens(obj)
+            total += n
+            if in_thinking:
+                thinking += n
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str) and k.startswith("_"):
+                    continue
+                _walk(v, in_thinking or k == "reasoning_content")
+        elif isinstance(obj, list):
+            for v in obj:
+                _walk(v, in_thinking)
+        # 数值/布尔等标量的结构开销可忽略
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            # 多模态 content part：text part 按字符估算，附件 part 按固定 token（与 estimate_tokens 口径一致）
+            if part_tokens is None:
+                from peng.llm.tool_engine import MessageHistory
+
+                part_tokens = MessageHistory._MULTIMODAL_PART_ESTIMATED_TOKENS
+            _walk({k: v for k, v in msg.items() if k != "content"}, False)
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    _walk(part.get("text", ""), False)
+                else:
+                    total += part_tokens
+        else:
+            _walk(msg, False)
+    if total <= 0:
+        return None
+    return round(thinking / total * 100)
+
+
 def render_task_detail_html(
     task_id: int, task_agents_md_override: str | None | object = _AGENTS_MD_NOT_PROVIDED
 ) -> str | None:
@@ -1705,9 +1796,21 @@ def render_task_detail_html(
                 ⬆️ 折叠上下文
             </span>
         </div>"""
+        # 🔧 事务#3677：保留思考模式的 provider（thinking_type=thinking / preserve_thinking）
+        # 在括号中显示思考内容占当前上下文的比例
+        _thinking_pct = (
+            _context_thinking_ratio(messages)
+            if _provider_keeps_thinking(task.get("provider"))
+            else None
+        )
+        _thinking_html = (
+            f', <span title="思考内容（reasoning_content）占当前上下文的估算比例（中英文分权重按字符估算）">思考占比 {_thinking_pct}%</span>'
+            if _thinking_pct is not None
+            else ""
+        )
         parts.append(f"""<div class="task-section" id="context-section-{task["id"]}">
             <h3 class="context-toggle" onclick="toggleContext({task["id"]}, this)" style="cursor:pointer;text-decoration:underline;color:#58a6ff;">
-                <span class="toggle-title">📜 当前上下文</span> <span style="font-size:0.85em;color:#8b949e">({tokens // 1000}K tokens, {len(messages)} 条消息)</span> <span class="toggle-hint" style="font-size:0.75em;color:#58a6ff;">(点击展开)</span>
+                <span class="toggle-title">📜 当前上下文</span> <span style="font-size:0.85em;color:#8b949e">({tokens // 1000}K tokens, {len(messages)} 条消息{_thinking_html})</span> <span class="toggle-hint" style="font-size:0.75em;color:#58a6ff;">(点击展开)</span>
             </h3>
             <div class="context-full" style="display:none">{messages_html}{collapse_html}</div>
         </div>""")
