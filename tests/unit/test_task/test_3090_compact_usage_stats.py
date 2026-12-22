@@ -85,6 +85,24 @@ class TestCompactUsageStats:
         assert stats[0]["orig"] == 1363
         assert stats[0]["new"] == 342
 
+    def test_clear_thinking_call(self):
+        """事务#3679：clear_thinking=true 清空全部历史思考——标识为 clear_thinking，orig=清空字符数、new=0；
+        无需清空的非错误文案按失败归类但标识仍为 clear_thinking"""
+        ok_msg = (
+            "已清空全部历史思考内容：2 条 assistant 消息的 reasoning_content，从600字符清空到0字符。"
+            "精简后上下文约 146K tokens（压缩阈值 312K 的 46%），已低于压缩阈值的 60%，提醒标记已清除（再次紧张会再次提醒）。"
+        )
+        msgs = [
+            _assistant_tool_calls(("call_1", "compact", '{"clear_thinking": true}')),
+            _tool_result("call_1", "compact", "[2026-12-22 11:30:07] " + ok_msg),
+            _assistant_tool_calls(("call_2", "compact", '{"clear_thinking": "true", "id": "1234"}')),
+            _tool_result("call_2", "compact", "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。"),
+        ]
+        stats = _compact_usage_stats(msgs)
+        assert stats[0] == {"id": "clear_thinking", "ok": True, "orig": 600, "new": 0, "message": "[2026-12-22 11:30:07] " + ok_msg}
+        assert stats[1]["id"] == "clear_thinking" and stats[1]["ok"] is False
+        assert stats[1]["reason"] == "其他失败"
+
     def test_failed_call_id_from_arguments(self):
         """失败调用：id 取自调用参数（优先于错误消息文本）"""
         err = "错误：id#1000 对应的工具结果不在最近3次迭代精简窗口内（消息#3），禁止跨迭代清理。"

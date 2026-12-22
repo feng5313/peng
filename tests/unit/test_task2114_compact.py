@@ -1020,7 +1020,7 @@ def test_compact_tool_force_param(monkeypatch):
     tool = CompactTool()
     schema = tool.parameters
     assert schema["properties"]["force"]["type"] == "boolean"
-    assert schema["required"] == ["replace"]  # 🔧 事务#3653：id 与 ts 二选一，仅 replace 必填
+    assert schema["required"] == []  # 🔧 事务#3653：id 与 ts 二选一；事务#3679：clear_thinking 模式无需 replace，由 execute 校验
     assert "force" in tool.description and "混淆判断风险" in tool.description
 
     monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)

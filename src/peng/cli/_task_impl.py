@@ -1065,6 +1065,8 @@ def _section_html(icon_title: str, content_html: str) -> str:
 _COMPACT_OK_RE = re.compile(r"已精简：id\s*(\d+)\s*对应的工具返回结果，从(\d+)字符精简到(\d+)字符")
 # 🔧 事务#3653：按 ts+part 寻址的成功消息格式（tool_engine.py compact_by_ts 返回）
 _COMPACT_OK_TS_RE = re.compile(r"已精简：\[([\d\- :]+)\] (\S+?)消息[^，]*，从(\d+)字符精简到(\d+)字符")
+# 🔧 事务#3679：clear_thinking=true 清空全部历史思考的成功消息格式（MessageHistory.clear_all_thinking 返回）
+_COMPACT_OK_CLEAR_RE = re.compile(r"已清空全部历史思考内容：(\d+) 条.*?从(\d+)字符清空到(\d+)字符")
 # compact工具失败消息中的id格式（"id#xxxx"，#用于避免构成marker子串被误精简）
 _COMPACT_ERR_ID_RE = re.compile(r"id#(\d+)")
 
@@ -1098,9 +1100,18 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 # 🔧 事务#3653：ts+part 寻址时以 ts 作为统计项标识
-                compact_id = (
-                    str(args.get("id") or args.get("ts") or "") if isinstance(args, dict) else ""
-                )
+                # 🔧 事务#3679：clear_thinking=true 时标识为 clear_thinking（无 id/ts）
+                if isinstance(args, dict) and str(args.get("clear_thinking")).strip().lower() in (
+                    "true",
+                    "1",
+                    "yes",
+                    "on",
+                ):
+                    compact_id = "clear_thinking"
+                else:
+                    compact_id = (
+                        str(args.get("id") or args.get("ts") or "") if isinstance(args, dict) else ""
+                    )
             except Exception:
                 compact_id = ""
             call_ids[tcid] = compact_id
@@ -1122,9 +1133,20 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
         else:
             # 🔧 事务#3653：ts+part 寻址的成功消息
             tm = _COMPACT_OK_TS_RE.search(content)
-            ok_stat = (
-                {"id": tm.group(1), "orig": int(tm.group(3)), "new": int(tm.group(4))} if tm else None
-            )
+            if tm:
+                ok_stat = {"id": tm.group(1), "orig": int(tm.group(3)), "new": int(tm.group(4))}
+            else:
+                # 🔧 事务#3679：clear_thinking 清空全部历史思考的成功消息（清空条数不展示，orig=清空字符数）
+                cm = _COMPACT_OK_CLEAR_RE.search(content)
+                ok_stat = (
+                    {
+                        "id": call_ids.get(tcid) or "clear_thinking",
+                        "orig": int(cm.group(2)),
+                        "new": int(cm.group(3)),
+                    }
+                    if cm
+                    else None
+                )
         if ok_stat:
             stats.append(
                 {

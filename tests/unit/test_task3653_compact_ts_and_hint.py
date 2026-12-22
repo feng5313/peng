@@ -17,6 +17,10 @@
 - get_compact_window 按"迭代批次"计数（并行工具调用一批多条 tool 消息仍算一个迭代）
 - compact_by_ts：user/tool 按可见 ts，thinking/output 按锚点 ts；窗口/force；替换语义
 - CompactTool：id 与 ts 二选一路由；check_progress_and_compact 80% 一次性提醒
+- 事务#3679（风主#17302）：提醒要求 ①checklist 详细记录重要决策依据与结论 ②compact(clear_thinking=true)
+  清空全部历史思考（reasoning_content 置空串）；提醒后 compact_hint_nag_iterations 轮未调用 → 循环催促
+  直到调用为止；带 clear_thinking 的 compact 执行后精简上下文估算低于 low 比例 → 清除"已提醒"标记
+  （替换原"按上下文比例回落清除"的逻辑）；provider 不回传思考 → 提醒注明可跳过且不催促
 """
 
 import asyncio
@@ -41,6 +45,13 @@ D = "2026-12-22"
 
 def _tc(call_id: str, name: str = "read") -> dict:
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}
+
+
+def _tcj(call_id: str, name: str, args_json: str) -> dict:
+    """带指定 arguments JSON 的 tool_call"""
+    tc = _tc(call_id, name)
+    tc["function"]["arguments"] = args_json
+    return tc
 
 
 # ==================== 时间戳（仅 user/tool）与 assistant 无可见头部 ====================
@@ -384,8 +395,11 @@ def test_compact_tool_ts_routing(monkeypatch):
     props = tool.parameters["properties"]
     assert props["part"]["enum"] == ["user", "thinking", "output", "tool"]
     assert props["force"]["type"] == "boolean"
-    assert tool.parameters["required"] == ["replace"]
+    assert props["clear_thinking"]["type"] == "boolean"
+    # replace 仅在按 id/ts 寻址时必填，clear_thinking 模式不需要（事务#3679）
+    assert tool.parameters["required"] == []
     assert "ts=" in tool.description and "加force无限制" in tool.description
+    assert "clear_thinking=true" in tool.description and "checklist" in tool.description
     h = _make_ts_history()
     tool.set_context(history=h, task_id=3653)
     r = asyncio.run(tool.execute(ts=f"{D} 10:00:11", part="tool", replace="已精简"))
@@ -400,6 +414,97 @@ def test_compact_tool_ts_routing(monkeypatch):
     # 无 ts 时按 id 走原路径
     r4 = asyncio.run(tool.execute(id="1234", replace="z", force=True))
     assert r4.startswith("已精简：id 1234 ")
+
+
+# ==================== 事务#3679：clear_thinking 清空全部历史思考 ====================
+
+
+def test_clear_all_thinking():
+    """clear_all_thinking 清空全部历史思考（reasoning_content 置空串，不删键/消息/工具调用）"""
+    h = MessageHistory()
+    h.add_system("sys")
+    h.add_user("任务", merge=False)
+    h.add_thinking("思考A" * 100)  # thinking-only 消息
+    h.add_assistant("回答A", tool_calls=[_tc("c1", "read")], _reasoning="思考B" * 100)
+    h.add_tool_result("c1", "read", "结果")
+    h.add_assistant("回答B")  # 无思考的 assistant
+    before = h.estimate_tokens(thinking_type="thinking")
+    ok, msg = h.clear_all_thinking()
+    assert ok is True
+    assert msg == (
+        "已清空全部历史思考内容：2 条 assistant 消息的 reasoning_content，"
+        f"从{len('思考A' * 100) + len('思考B' * 100)}字符清空到0字符。"
+    )
+    asst = [m for m in h._messages if m.get("role") == "assistant"]
+    assert len(asst) == 3 and all(m.get("reasoning_content") in ("", None) for m in asst)
+    # thinking-only 消息保留且 reasoning_content 键保留（置空串）
+    assert asst[0].get(h._THINKING_ONLY) is True and asst[0]["reasoning_content"] == ""
+    assert (
+        asst[1]["content"] == "回答A"
+        and asst[1]["reasoning_content"] == ""
+        and asst[1]["tool_calls"][0]["id"] == "c1"
+    )
+    assert asst[2]["content"] == "回答B" and "reasoning_content" not in asst[2]
+    # 估算 token 下降；thinking 风格序列化后每条 assistant 仍携带 reasoning_content 键（空串，缺失会 400）
+    after = h.estimate_tokens(thinking_type="thinking")
+    assert after < before - 100
+    api = h.to_api_format(thinking_type="thinking")
+    assert api and all("reasoning_content" in m for m in api if m.get("role") == "assistant")
+    # 持久化往返：空思考保留（无非空 reasoning_content），序列化结果稳定
+    ctx = h.to_context(thinking_type="thinking", preserve_thinking=True)
+    h2 = MessageHistory()
+    assert h2.from_str(__import__("json").dumps(ctx, ensure_ascii=False))
+    assert not any(m.get("reasoning_content") for m in h2._messages)
+    assert h2.to_api_format(thinking_type="thinking") == api
+    # 再次清空：无需清空
+    assert h.clear_all_thinking() == (
+        False,
+        "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。",
+    )
+
+
+def test_compact_tool_clear_thinking_routing():
+    """CompactTool：clear_thinking=true 清空全部历史思考（忽略 id/ts/replace/force）；id/ts 寻址缺 replace 报错"""
+    tool = CompactTool()
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h.add_assistant("回答", tool_calls=[_tc("c1", "read")], _reasoning="思考中" * 50)
+    h.add_tool_result("c1", "read", "结果")
+    tool.set_context(history=h, task_id=3679)
+    # 字符串 "true" 亦视为 true；id/replace/force 被忽略
+    r = asyncio.run(tool.execute(clear_thinking="true", id="1234", replace="ignored", force=True))
+    assert r.startswith("已清空全部历史思考内容：1 条") and "从150字符清空到0字符" in r
+    assert h._messages[1]["reasoning_content"] == "" and h._messages[1]["content"] == "回答"
+    # 再次清空：无需清空
+    assert asyncio.run(tool.execute(clear_thinking=True)).startswith("历史中无需清空的思考内容")
+    # clear_thinking 缺省/false → 走原 id/ts 路径；缺 replace 报错
+    assert asyncio.run(tool.execute(clear_thinking=False, replace="x")).startswith("错误：需要 id")
+    assert "需要 replace" in asyncio.run(tool.execute(id="1234"))
+    assert "需要 replace" in asyncio.run(tool.execute(ts=f"{D} 10:00:00", part="tool"))
+    # 原 ts 路径不受影响（user 消息的真实时间戳；首轮迭代内容需 force）
+    ts = re.match(_TS_RE, MessageHistory._content_text(h._messages[0]["content"])).group(1)
+    r_ts = asyncio.run(tool.execute(ts=ts, part="user", replace="y", force=True))
+    assert r_ts.startswith(f"已精简：[{ts}] user消息") and h._messages[0]["content"] == f"[{ts}] y"
+
+
+def test_clear_thinking_called_after_last_hint():
+    """恢复历史中：最后一条提醒之后是否已调用 clear_thinking 的 compact（run_stream 据此播种催促待办）"""
+    MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
+    eng = object.__new__(ToolExecutionEngine)
+    h = MessageHistory()
+    h.add_user("无提醒的任务", merge=False)
+    assert eng._clear_thinking_called_after_last_hint(h) is False
+    h.add_user(f"提醒 {MARK}", merge=False)
+    assert eng._clear_thinking_called_after_last_hint(h) is False
+    # 提醒后仅调用普通 compact（id 精简）→ 未调用
+    h.add_assistant("", tool_calls=[_tcj("c1", "compact", '{"id": "1234", "replace": "x"}')])
+    assert eng._clear_thinking_called_after_last_hint(h) is False
+    # 调用 clear_thinking（字符串 "true"）→ 已调用
+    h.add_assistant("", tool_calls=[_tcj("c2", "compact", '{"clear_thinking": "true"}')])
+    assert eng._clear_thinking_called_after_last_hint(h) is True
+    # 之后又出现新的提醒 → 以最后一条提醒为准 → 未调用
+    h.add_user(f"再次提醒 {MARK}", merge=False)
+    assert eng._clear_thinking_called_after_last_hint(h) is False
 
 
 # ==================== 上下文达 80% 一次性提醒 ====================
@@ -447,6 +552,13 @@ def test_hint_at_80_percent_once(monkeypatch):
         and "ts+part" in hints[0]
     )
     assert "上下文紧张" in hints[0]
+    # 事务#3679：①先 checklist 记录重要决策依据与结论 ②再 compact clear_thinking=true 清空历史思考
+    assert "checklist" in hints[0] and "clear_thinking=true" in hints[0]
+    assert "空字符串" in hints[0]
+    assert hints[0].index("checklist") < hints[0].index("clear_thinking=true")
+    assert "8 轮" in hints[0] and "再次提醒" in hints[0]
+    # 事务#3679：测试引擎 provider 不回传思考（thinking_type=None 且无 preserve_thinking）→ 追加可跳过说明、不催促
+    assert "已剥离历史思考内容" in hints[0] and eng._compact_hint_pending_iter is None
     for it in range(1, 5):
         eng._iteration = it
         eng.check_progress_and_compact(320000, h)
@@ -481,8 +593,27 @@ def test_hint_skipped_when_history_already_has_marker(monkeypatch):
     assert len(_hints(h)) == 1
 
 
-def test_hint_rearmed_after_below_60_percent(monkeypatch):
-    """风主#17298：精简后上下文回落到阈值60%以下 → 清除已提醒标记，再次到80%可再次提醒"""
+def _thinking_engine(monkeypatch):
+    """provider 回传思考内容（thinking_type="thinking"）的引擎：提醒后进入催促待办"""
+    eng = _make_check_engine(monkeypatch)
+    eng.llm.thinking_type = "thinking"
+    return eng
+
+
+def _clear_thinking(eng, h, after_tokens: int, monkeypatch) -> str:
+    """模拟模型调用 compact(clear_thinking=true) 后的引擎处理；精简后上下文估算固定为 after_tokens"""
+    monkeypatch.setattr(MessageHistory, "estimate_tokens", lambda self, **kw: after_tokens)
+    eng._get_effective_compact_threshold = lambda: 320000
+    eng._history = h
+    return eng._after_compact_clear_thinking(
+        {"clear_thinking": True},
+        "已清空全部历史思考内容：2 条 assistant 消息的 reasoning_content，从600字符清空到0字符。",
+    )
+
+
+def test_hint_flag_cleared_only_by_clear_thinking(monkeypatch):
+    """事务#3679：上下文比例回落不再清除"已提醒"标记（旧逻辑已替换）；仅带 clear_thinking 的 compact
+    执行后精简上下文估算低于 low 比例才清除，再次达 high 比例可再次提醒"""
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
 
     def count() -> int:  # 同迭代 add_user 会合并，按标记出现次数计数
@@ -491,24 +622,127 @@ def test_hint_rearmed_after_below_60_percent(monkeypatch):
     h = MessageHistory()
     h.add_user("任务", merge=False)
     h._prompt_tokens = 260000  # 81%
-    eng = _make_check_engine(monkeypatch)
+    eng = _thinking_engine(monkeypatch)
     eng.check_progress_and_compact(320000, h)
     assert count() == 1 and eng._compact_force_hint_shown is True
-    # 仍在 60%~80% 之间（63%）：不重复提醒也不清除
-    h._prompt_tokens = 200000
-    eng.check_progress_and_compact(320000, h)
-    assert count() == 1 and eng._compact_force_hint_shown is True
-    # 回落到 60% 以下（56%）：清除已提醒标记
+    assert eng._compact_hint_pending_iter == 0  # 提醒后进入催促待办
+    # 回落到 60% 以下（56%）但未调用 clear_thinking：标记不清除（替换旧逻辑）
     h._prompt_tokens = 180000
     eng.check_progress_and_compact(320000, h)
-    assert eng._compact_force_hint_shown is False and count() == 1
-    # 再次升到 80% 以上：可再次提醒（即使历史中旧提醒消息仍在）
+    assert eng._compact_force_hint_shown is True and count() == 1
+    # 再次升到 80% 以上：仍不重复提醒
+    h._prompt_tokens = 265000
+    eng.check_progress_and_compact(320000, h)
+    assert count() == 1
+    # 调用 clear_thinking，精简后估算 150K（46% < 60%）→ 清除标记、结束催促待办，结果附说明
+    r = _clear_thinking(eng, h, 150000, monkeypatch)
+    assert eng._compact_force_hint_shown is False and eng._compact_hint_pending_iter is None
+    assert r.startswith("已清空全部历史思考内容") and "提醒标记已清除" in r and "146K" in r
+    # 再次达 80% → 可再次提醒
     h._prompt_tokens = 265000
     eng.check_progress_and_compact(320000, h)
     assert count() == 2 and eng._compact_force_hint_shown is True
-    # 未再回落 → 不再重复
+    # 调用 clear_thinking 但精简后仍 70%（未低于 60%）→ 标记保留、催促待办结束
+    r2 = _clear_thinking(eng, h, 224000, monkeypatch)
+    assert eng._compact_force_hint_shown is True and eng._compact_hint_pending_iter is None
+    assert "提醒标记保留" in r2 and "70%" in r2
+    # 不带 clear_thinking 的 compact（仅 id 精简）：不触碰标记
+    r3 = eng._after_compact_clear_thinking({"id": "1234", "replace": "x"}, "已精简：id 1234 x")
+    assert r3 == "已精简：id 1234 x" and eng._compact_force_hint_shown is True
+
+
+def test_hint_nags_until_clear_thinking(monkeypatch):
+    """事务#3679：提醒后 8 轮迭代内未调用 clear_thinking 的 compact → 循环催促直到调用为止"""
+    MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h._prompt_tokens = 260000
+    eng = _thinking_engine(monkeypatch)
     eng.check_progress_and_compact(320000, h)
+
+    def count() -> int:  # 单测未调用 mark_iteration_start，add_user 会合并 → 按标记出现次数计数
+        return sum(x.count(MARK) for x in _hints(h))
+
+    assert count() == 1 and "再次催促" not in _hints(h)[0]
+    # 第 1~7 轮：不催促
+    for it in range(1, 8):
+        eng._iteration = it
+        eng.check_progress_and_compact(320000, h)
+    assert count() == 1
+    # 第 8 轮：催促（含去重标记、clear_thinking=true、checklist、当前占比）
+    eng._iteration = 8
+    eng.check_progress_and_compact(320000, h)
+    assert count() == 2 and eng._compact_hint_pending_iter == 8
+    nag = _ANSI_RE.sub("", MessageHistory._content_text(h._messages[-1]["content"]))
+    assert (
+        "再次催促" in nag and "clear_thinking=true" in nag and "checklist" in nag and "81%" in nag
+    )
+    # 之后每 8 轮再催促：第 15 轮不催，第 16 轮催
+    for it in range(9, 16):
+        eng._iteration = it
+        eng.check_progress_and_compact(320000, h)
     assert count() == 2
+    eng._iteration = 16
+    eng.check_progress_and_compact(320000, h)
+    assert count() == 3
+    # 模型调用 clear_thinking（精简后仍 70%）：结束催促待办，之后不再催促也不再重复提醒
+    _clear_thinking(eng, h, 224000, monkeypatch)
+    assert eng._compact_hint_pending_iter is None
+    for it in range(17, 45):
+        eng._iteration = it
+        eng.check_progress_and_compact(320000, h)
+    assert count() == 3
+
+
+def test_hint_no_thinking_provider_no_nag(monkeypatch):
+    """事务#3679：provider 不回传思考内容（thinking_type=None 且 preserve_thinking=false）→ 提醒注明可跳过
+    clear_thinking（清空不减少请求 token），且不进入催促循环；preserve_thinking=true 则正常催促"""
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h._prompt_tokens = 260000
+    eng = _make_check_engine(monkeypatch)  # thinking_type=None, provider_config=None
+    eng.check_progress_and_compact(320000, h)
+    hints = _hints(h)
+    assert len(hints) == 1 and "已剥离历史思考内容" in hints[0]
+    assert eng._compact_hint_pending_iter is None
+    for it in range(1, 30):
+        eng._iteration = it
+        eng.check_progress_and_compact(320000, h)
+    assert len(_hints(h)) == 1
+    # preserve_thinking=true 同样视为回传思考 → 不加说明、进入催促待办
+    eng2 = _make_check_engine(monkeypatch)
+    eng2.llm.provider_config = {"preserve_thinking": True}
+    h2 = MessageHistory()
+    h2.add_user("任务", merge=False)
+    h2._prompt_tokens = 260000
+    eng2.check_progress_and_compact(320000, h2)
+    assert "已剥离历史思考内容" not in _hints(h2)[0] and eng2._compact_hint_pending_iter == 0
+    assert eng2._keeps_reasoning_in_context() is True and eng._keeps_reasoning_in_context() is False
+
+
+def test_hint_nag_iterations_config(monkeypatch):
+    """事务#3679：催促间隔 llm.compact_hint_nag_iterations（默认 8，非法值回退 8）；文案占位符与去重标记"""
+    from peng.config.loader import LLMConfig
+
+    cfg = LLMConfig()
+    assert cfg.compact_hint_nag_iterations == 8
+    assert "{nag_iters}" in cfg.prompts.compact_force_hint
+    assert "{nag_iters}" in cfg.prompts.compact_clear_thinking_nag
+    assert ToolExecutionEngine._COMPACT_FORCE_HINT_MARK in cfg.prompts.compact_clear_thinking_nag
+    eng = _make_check_engine(monkeypatch)
+
+    def _cfg(n):
+        return SimpleNamespace(
+            llm=SimpleNamespace(compact_hint_nag_iterations=n, prompts=cfg.prompts)
+        )
+
+    monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(8))
+    assert eng._compact_hint_nag_iterations() == 8
+    monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(3))
+    assert eng._compact_hint_nag_iterations() == 3
+    for bad in (0, -1, "abc", None):
+        monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda bad=bad: _cfg(bad))
+        assert eng._compact_hint_nag_iterations() == 8
 
 
 def test_hint_ratios_configurable(monkeypatch):
@@ -532,7 +766,7 @@ def test_hint_ratios_configurable(monkeypatch):
     assert eng._compact_hint_ratios() == (0.7, 0.4)
     monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(2, 0.9))
     assert eng._compact_hint_ratios() == (0.8, 0.6)  # high非法回退0.8 → low 0.9>=0.8 → 钳制0.6
-    # 自定义 0.7/0.4：70% 触发，40% 以下清除
+    # 自定义 0.7/0.4：70% 触发；40% 作为 clear_thinking 后清除标记的低比例
     monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(0.7, 0.4))
     assert eng._compact_hint_ratios() == (0.7, 0.4)
     h = MessageHistory()
@@ -540,11 +774,17 @@ def test_hint_ratios_configurable(monkeypatch):
     h._prompt_tokens = 230000  # 72% ≥ 70%
     eng.check_progress_and_compact(320000, h)
     assert len(_hints(h)) == 1
-    h._prompt_tokens = 130000  # 41%（未低于40%）：不清除
+    # 🔧 事务#3679：比例回落不再清除标记（旧逻辑已替换）
+    h._prompt_tokens = 120000  # 37.5%
     eng.check_progress_and_compact(320000, h)
     assert eng._compact_force_hint_shown is True
-    h._prompt_tokens = 120000  # 37.5% < 40%：清除
-    eng.check_progress_and_compact(320000, h)
+    eng._history = h
+    eng._get_effective_compact_threshold = lambda: 320000
+    monkeypatch.setattr(MessageHistory, "estimate_tokens", lambda self, **kw: 130000)
+    eng._after_compact_clear_thinking({"clear_thinking": True}, "x")  # 40.6% ≥ 40%：不清除
+    assert eng._compact_force_hint_shown is True
+    monkeypatch.setattr(MessageHistory, "estimate_tokens", lambda self, **kw: 120000)
+    eng._after_compact_clear_thinking({"clear_thinking": True}, "x")  # 37.5% < 40%：清除
     assert eng._compact_force_hint_shown is False
 
 
@@ -565,6 +805,15 @@ def test_hint_with_over_threshold_both_once(monkeypatch):
             + ("+restart" if "task restart" in plain else "")
         )
     assert flags == ["hint+restart", "", "", "+restart"]
+    # 🔧 事务#3679（风主#17304）：超阈值重启提醒要求先在 checklist 详细记录所有重要决策依据和结论，再 restart
+    from peng.config.loader import LLMConfig
+
+    restart_prompt = LLMConfig().prompts.context_too_large.format(
+        timestamp="", task_id=3653, current_kb=1, threshold_kb=2, progress=50
+    )
+    assert "重要决策依据和结论" in restart_prompt and "详细记录到 checklist" in restart_prompt
+    assert restart_prompt.index("checklist") < restart_prompt.index("task restart 3653")
+    assert "--force" in restart_prompt
 
 
 @pytest.mark.parametrize("bad", ["", None, "abc"])

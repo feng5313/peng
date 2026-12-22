@@ -1584,23 +1584,51 @@ class LLMPromptsConfig(BaseModel):
     thinking_truncated: str = "[已截断前 {truncated_count} 行思考内容...]"
 
     # 上下文紧张提示（{timestamp} {task_id} {current_kb} {threshold_kb} {progress} 为变量）
+    # 🔧 事务#3679（风主#17304）：重启前补充要求把所有重要决策依据和结论详细记录到 checklist
+    # （重启后上下文清空、思考内容不可恢复，决策理由/验证结果/结论必须先落到 checklist）
     context_too_large: str = (
         "⚠️  [{timestamp}] 事务#{task_id}当前上下文紧张({current_kb}K/{threshold_kb}K)。\n"
-        "大模型降智严重，且进展缓慢(进度记录 {progress}%)，把已完成事项，需要继续处理的事项，当前上下文内所有对继续处理的事项有用的信息，以及当前进展，相关代码位置和其他新发现的重要信息，记录到 checklist。然后用工具调用“task restart {task_id}”（禁止添加--force）重启本事务。"
+        "大模型降智严重，且进展缓慢(进度记录 {progress}%)，在清空上下文重启前，先把以下内容详细记录到 checklist："
+        "已完成事项，需要继续处理的事项，当前上下文内所有对继续处理的事项有用的信息，当前进展，相关代码位置，其他新发现的重要信息，"
+        "以及所有重要决策依据和结论（每个关键决策的理由、验证结果和最终结论，务必详细完整——重启后上下文清空、历史思考不可恢复，"
+        "后续只能依靠 checklist 中的记录继续工作）。"
+        "记录完成后用工具调用“task restart {task_id}”（禁止添加--force）重启本事务。"
     )
 
-    # 🔧 事务#3653：上下文达 compact_threshold 的80%时的一次性提醒（只提醒一次），
-    # 提示模型用 compact 工具（窗口外旧内容加 force=true，无视迭代次数限制）自行精简历史。
-    # 变量：{timestamp} {task_id} {current_kb} {threshold_kb} {percent}
+    # 🔧 事务#3653：上下文达 compact_threshold 的 compact_hint_high_ratio（默认80%）时的一次性提醒，
+    # 提示模型用 compact 工具自行精简历史（窗口外旧内容加 force=true，无视迭代次数限制）。
+    # 🔧 事务#3679（风主#17302）：提醒改为分步要求——①先用 checklist 详细记录所有重要决策依据和结论；
+    # ②记录完成后调用 compact(clear_thinking=true) 一次性清空全部历史思考内容（替换为空字符串）；
+    # ③仍紧张再按 id/ts+part(+force) 精简其他无用内容。提醒后 compact_hint_nag_iterations 轮内未调用
+    # clear_thinking → 按 compact_clear_thinking_nag 循环催促，直到调用为止。
+    # 变量：{timestamp} {task_id} {current_kb} {threshold_kb} {percent} {nag_iters}
     # ⚠️ "【上下文80%提醒】"为去重标记（恢复的历史中已含该标记则不再重复注入），改文案须保留
     compact_force_hint: str = (
         "⚠️  [{timestamp}] 【上下文80%提醒】事务#{task_id}上下文紧张：当前约 {current_kb}K tokens，"
-        "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻用 compact 工具精简历史上下文中无用或可大幅压缩的内容"
-        "必须加参数 force=true（无视迭代次数限制）（工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；"
-        "assistant 输出/思考用该轮之后最近一条带时间戳消息（工具结果或user消息）的 ts + part=thinking/output），"
+        "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻按顺序执行："
+        "① 先用 checklist 工具详细记录当前所有重要决策依据和结论（下一步会清空历史思考内容，思考中的推理过程清空后不可恢复，必须先记录）；"
+        "② 记录完成后调用 compact 工具并加参数 clear_thinking=true，一次性清空全部历史思考内容（替换为空字符串），该模式无需 id/ts/replace；"
+        "③ 若仍紧张，再用 compact 精简其他无用或可大幅压缩的内容：工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；"
+        "assistant 输出用该轮之后最近一条带时间戳消息（工具结果或user消息）的 ts + part=output；"
+        "迭代窗口外的旧内容必须加 force=true（无视迭代次数限制），"
         "优先清理过时/已被推翻的信息与超长工具输出，避免上下文继续膨胀触发自动压缩或重启。"
-        "本提醒在上下文明显回落到较低比例前不会重复（回落后再次紧张会再次提醒）。"
+        "提醒后 {nag_iters} 轮迭代内未调用 clear_thinking 会再次提醒，直到调用为止。"
     )
+
+    # 🔧 事务#3679：提醒后 compact_hint_nag_iterations 轮仍未调用 clear_thinking 的循环催促文案
+    # （含去重标记【上下文80%提醒】——恢复历史时据此播种"已提醒"标记）
+    # 变量：{timestamp} {task_id} {current_kb} {threshold_kb} {percent} {nag_iters}
+    compact_clear_thinking_nag: str = (
+        "⚠️  [{timestamp}] 【上下文80%提醒】事务#{task_id}再次催促：{nag_iters} 轮迭代前已提醒上下文紧张"
+        "（当前约 {current_kb}K tokens，压缩阈值 {threshold_kb}K 的 {percent}%），但你尚未调用 compact 工具的 clear_thinking=true。"
+        "请立刻：① 用 checklist 工具详细记录所有重要决策依据和结论；"
+        "② 记录完成后调用 compact 工具并加参数 clear_thinking=true，一次性清空全部历史思考内容（替换为空字符串）。"
+        "调用前每 {nag_iters} 轮迭代都会再次提醒。"
+    )
+
+    # 🔧 事务#3679：当前 provider 序列化时已剥离思考内容（thinking_type≠thinking 且 preserve_thinking=false）
+    # 时追加到提醒末尾的说明——此时清空思考不减少请求 token，可跳过 clear_thinking 步骤（引擎也不催促）
+    compact_hint_no_thinking_note: str = "（注：当前 provider 请求序列化已剥离历史思考内容，clear_thinking 清空不会减少请求 token，可跳过第②步。）"
 
     # 即将达到迭代限制警告（{iteration} {max_iterations} 为变量）
     iteration_limit_warning: str = (
@@ -1675,10 +1703,14 @@ class LLMConfig(BaseModel):
     # 中间无工具的空转迭代不顶掉批次；更早批次禁止精简（保护上下文前缀缓存）
     compact_window_iterations: int = 3
     # 🔧 风主#17298：上下文80%提醒的触发/清除比例（compact_threshold 的倍数，peng.json llm 内可调）。
-    # 达到 high 比例：提醒大模型可用 compact（必要时 force）精简历史；
-    # 回落到 low 比例以下：清除"已提醒"标记（再次达 high 可再次提醒）
+    # 达到 high 比例：提醒大模型 ①checklist 记录重要决策依据与结论 ②compact(clear_thinking=true) 清空历史思考；
+    # 🔧 事务#3679：带 clear_thinking 的 compact 执行后，精简上下文估算低于 low 比例 → 清除"已提醒"标记
+    # （再次达 high 可再次提醒；替换原"按上下文比例回落清除"的逻辑）
     compact_hint_high_ratio: float = 0.8
     compact_hint_low_ratio: float = 0.6
+    # 🔧 事务#3679（风主#17302）：提醒后多少轮迭代内未调用 clear_thinking 的 compact 则再次催促
+    # （循环提醒直到调用为止；peng.json llm 内可调，非法值回退 8）
+    compact_hint_nag_iterations: int = 8
     # 向后兼容：顶层 model 字段（将从 current_provider 获取）
     model: str = ""
     # 向后兼容：顶层 model 字段（将从 current_provider 获取）
