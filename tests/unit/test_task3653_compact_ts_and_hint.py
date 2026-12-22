@@ -492,24 +492,38 @@ def test_compact_tool_clear_thinking_routing():
     assert r_ts.startswith(f"已精简：[{ts}] user消息") and h._messages[0]["content"] == f"[{ts}] y"
 
 
-def test_clear_thinking_called_after_last_hint():
-    """恢复历史中：最后一条提醒之后是否已调用 clear_thinking 的 compact（run_stream 据此播种催促待办）"""
+def test_compact_calls_after_last_hint_and_seed_state():
+    """恢复历史扫描与提醒状态播种（事务#3679/#3695）：
+    - _compact_calls_after_last_hint：最后一条提醒之后是否已调用 compact（可只统计 clear_thinking）
+    - _seed_compact_hint_state：已精简过 → 清除"已提醒"标记（再次达 high 可再次提醒，#3695）；
+      仍视为已提醒且未调用 clear_thinking → 自恢复起再给 nag 轮催促"""
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
     eng = object.__new__(ToolExecutionEngine)
+    eng.llm = SimpleNamespace(thinking_type="thinking", provider_config=None)
+    eng._iteration = 0
     h = MessageHistory()
     h.add_user("无提醒的任务", merge=False)
-    assert eng._clear_thinking_called_after_last_hint(h) is False
+    assert eng._compact_calls_after_last_hint(h) is False
+    assert eng._seed_compact_hint_state(h) == (False, None)
     h.add_user(f"提醒 {MARK}", merge=False)
-    assert eng._clear_thinking_called_after_last_hint(h) is False
-    # 提醒后仅调用普通 compact（id 精简）→ 未调用
+    assert eng._compact_calls_after_last_hint(h) is False
+    assert eng._compact_calls_after_last_hint(h, clear_thinking_only=True) is False
+    # 提醒后仅调用普通 compact（id 精简）→ 已精简过（标记清除），但未调用 clear_thinking
     h.add_assistant("", tool_calls=[_tcj("c1", "compact", '{"id": "1234", "replace": "x"}')])
-    assert eng._clear_thinking_called_after_last_hint(h) is False
-    # 调用 clear_thinking（字符串 "true"）→ 已调用
+    assert eng._compact_calls_after_last_hint(h) is True
+    assert eng._compact_calls_after_last_hint(h, clear_thinking_only=True) is False
+    assert eng._seed_compact_hint_state(h) == (False, None)
+    # 调用 clear_thinking（字符串 "true"）→ 两者均为 True
     h.add_assistant("", tool_calls=[_tcj("c2", "compact", '{"clear_thinking": "true"}')])
-    assert eng._clear_thinking_called_after_last_hint(h) is True
-    # 之后又出现新的提醒 → 以最后一条提醒为准 → 未调用
+    assert eng._compact_calls_after_last_hint(h) is True
+    assert eng._compact_calls_after_last_hint(h, clear_thinking_only=True) is True
+    # 之后又出现新的提醒 → 以最后一条提醒为准 → 未精简过 → 仍视为已提醒 + 催促待办
     h.add_user(f"再次提醒 {MARK}", merge=False)
-    assert eng._clear_thinking_called_after_last_hint(h) is False
+    assert eng._compact_calls_after_last_hint(h) is False
+    assert eng._seed_compact_hint_state(h) == (True, 0)
+    # provider 不回传思考 → 不催促
+    eng.llm.thinking_type = None
+    assert eng._seed_compact_hint_state(h) == (True, None)
 
 
 # ==================== 上下文达 80% 一次性提醒 ====================
@@ -591,9 +605,9 @@ def test_hint_skipped_when_history_already_has_marker(monkeypatch):
     h._messages[0]["content"] += "\n⚠️  【上下文80%提醒】事务#3653上下文紧张：..."
     h._prompt_tokens = 300000
     eng = _make_check_engine(monkeypatch)
-    # run_stream 启动时的播种行为（风主#17298）
-    eng._compact_force_hint_shown = eng._history_has_compact_force_hint(h)
-    assert eng._compact_force_hint_shown is True
+    # run_stream 启动时的播种行为（风主#17298/#3695；该引擎 provider 不回传思考 → 不催促）
+    eng._compact_force_hint_shown, eng._compact_hint_pending_iter = eng._seed_compact_hint_state(h)
+    assert eng._compact_force_hint_shown is True and eng._compact_hint_pending_iter is None
     eng.check_progress_and_compact(320000, h)
     assert len(_hints(h)) == 1
 
@@ -616,9 +630,27 @@ def _clear_thinking(eng, h, after_tokens: int, monkeypatch) -> str:
     )
 
 
-def test_hint_flag_cleared_only_by_clear_thinking(monkeypatch):
-    """事务#3679：上下文比例回落不再清除"已提醒"标记（旧逻辑已替换）；仅带 clear_thinking 的 compact
-    执行后精简上下文估算低于 low 比例才清除，再次达 high 比例可再次提醒"""
+def test_hint_rearmed_after_resume_with_compaction(monkeypatch):
+    """事务#3695：提醒后大幅精简（clear_thinking）、服务重启恢复——历史含提醒标记但模型已精简过，
+    播种时清除"已提醒"标记；上下文再次达 high 比例 → 再次提醒（此前因历史标记而不再提醒）"""
+    MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
+    h = MessageHistory()
+    h.add_user(f"[{D} 10:00:00] 任务\n⚠️  【上下文80%提醒】事务#3653上下文紧张：...", merge=False)
+    h.add_assistant("", tool_calls=[_tcj("c1", "compact", '{"clear_thinking": true}')])
+    h.add_tool_result(
+        "c1", "compact", "已清空全部历史思考内容：78 条 assistant 消息的 reasoning_content，从415835字符清空到0字符。"
+    )
+    h._prompt_tokens = 258000  # 80.6%（重启恢复后的真实值）
+    eng = _thinking_engine(monkeypatch)
+    eng._compact_force_hint_shown, eng._compact_hint_pending_iter = eng._seed_compact_hint_state(h)
+    assert eng._compact_force_hint_shown is False and eng._compact_hint_pending_iter is None
+    eng.check_progress_and_compact(320000, h)
+    assert sum(x.count(MARK) for x in _hints(h)) == 2  # 原提醒 + 新提醒
+
+
+def test_hint_flag_cleared_by_ratio_drop_and_by_clear_thinking(monkeypatch):
+    """事务#3679/#3695："已提醒"标记的两条清除路径——①上下文回落到 low 比例以下（无论何种精简，
+    #3695：大幅精简后再次紧张可再次提醒）②带 clear_thinking 的 compact 执行后精简后上下文低于 low 比例"""
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
 
     def count() -> int:  # 同迭代 add_user 会合并，按标记出现次数计数
@@ -631,23 +663,23 @@ def test_hint_flag_cleared_only_by_clear_thinking(monkeypatch):
     eng.check_progress_and_compact(320000, h)
     assert count() == 1 and eng._compact_force_hint_shown is True
     assert eng._compact_hint_pending_iter == 0  # 提醒后进入催促待办
-    # 回落到 60% 以下（56%）但未调用 clear_thinking：标记不清除（替换旧逻辑）
+    # 回落到 60% 以下（56%）：清除标记与催促待办
     h._prompt_tokens = 180000
     eng.check_progress_and_compact(320000, h)
-    assert eng._compact_force_hint_shown is True and count() == 1
-    # 再次升到 80% 以上：仍不重复提醒
+    assert eng._compact_force_hint_shown is False and eng._compact_hint_pending_iter is None and count() == 1
+    # 再次升到 80% 以上：再次提醒
     h._prompt_tokens = 265000
     eng.check_progress_and_compact(320000, h)
-    assert count() == 1
-    # 调用 clear_thinking，精简后估算 150K（46% < 60%）→ 清除标记、结束催促待办，结果附说明
+    assert count() == 2 and eng._compact_force_hint_shown is True
+    # 带 clear_thinking 的 compact：精简后 150K（46% < 60%）→ 清除标记、结束催促待办，结果附说明
     r = _clear_thinking(eng, h, 150000, monkeypatch)
     assert eng._compact_force_hint_shown is False and eng._compact_hint_pending_iter is None
     assert r.startswith("已清空全部历史思考内容") and "提醒标记已清除" in r and "146K" in r
     # 再次达 80% → 可再次提醒
     h._prompt_tokens = 265000
     eng.check_progress_and_compact(320000, h)
-    assert count() == 2 and eng._compact_force_hint_shown is True
-    # 调用 clear_thinking 但精简后仍 70%（未低于 60%）→ 标记保留、催促待办结束
+    assert count() == 3 and eng._compact_force_hint_shown is True
+    # 带 clear_thinking 的 compact 但精简后仍 70%（未低于 60%）→ 标记保留、催促待办结束
     r2 = _clear_thinking(eng, h, 224000, monkeypatch)
     assert eng._compact_force_hint_shown is True and eng._compact_hint_pending_iter is None
     assert "提醒标记保留" in r2 and "70%" in r2
@@ -726,8 +758,8 @@ def test_hint_no_thinking_provider_no_nag(monkeypatch):
 
 
 def test_hint_nag_cancelled_when_context_drops(monkeypatch):
-    """事务#3684：提醒后未调用 clear_thinking 但上下文已回落到 low 比例以下 → 结束催促待办、不再催促
-    （催促文案不该在 42% 时出现）；"已提醒"标记按规则保留（仅 clear_thinking 清除）"""
+    """事务#3684/#3695：提醒后未调用 clear_thinking 但上下文已回落到 low 比例以下 → 结束催促待办、
+    不再催促（催促文案不该在 42% 时出现），并清除"已提醒"标记；回升到 high 比例可再次提醒"""
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
     h = MessageHistory()
     h.add_user("任务", merge=False)
@@ -740,11 +772,11 @@ def test_hint_nag_cancelled_when_context_drops(monkeypatch):
         eng._iteration = it
         eng.check_progress_and_compact(320000, h)
     assert sum(x.count(MARK) for x in _hints(h)) == 1 and eng._compact_hint_pending_iter is None
-    assert eng._compact_force_hint_shown is True
-    # 回升到 81%：标记未清除 → 不重复提醒
+    assert eng._compact_force_hint_shown is False
+    # 回升到 81%：标记已清除 → 再次提醒
     h._prompt_tokens = 260000
     eng.check_progress_and_compact(320000, h)
-    assert sum(x.count(MARK) for x in _hints(h)) == 1
+    assert sum(x.count(MARK) for x in _hints(h)) == 2
 
 
 def test_clear_thinking_no_duplicate_hint_after_stale_api_tokens(monkeypatch):
@@ -848,11 +880,20 @@ def test_hint_ratios_configurable(monkeypatch):
     h.add_user("任务", merge=False)
     h._prompt_tokens = 230000  # 72% ≥ 70%
     eng.check_progress_and_compact(320000, h)
-    assert len(_hints(h)) == 1
-    # 🔧 事务#3679：比例回落不再清除标记（旧逻辑已替换）
+    # 同迭代 add_user 会合并到同一条消息 → 按标记出现次数计数
+    assert sum(x.count(ToolExecutionEngine._COMPACT_FORCE_HINT_MARK) for x in _hints(h)) == 1
+    # 🔧 事务#3695：回落到 low 比例（40%）以下 → 清除标记与催促待办
     h._prompt_tokens = 120000  # 37.5%
     eng.check_progress_and_compact(320000, h)
-    assert eng._compact_force_hint_shown is True
+    assert eng._compact_force_hint_shown is False and eng._compact_hint_pending_iter is None
+    # 回升到 72% → 再次提醒
+    h._prompt_tokens = 230000
+    eng.check_progress_and_compact(320000, h)
+    assert (
+        sum(x.count(ToolExecutionEngine._COMPACT_FORCE_HINT_MARK) for x in _hints(h)) == 2
+        and eng._compact_force_hint_shown is True
+    )
+    # clear_thinking 后按 low 比例（40%）判断是否清除标记
     eng._history = h
     eng._get_effective_compact_threshold = lambda: 320000
     monkeypatch.setattr(MessageHistory, "estimate_tokens", lambda self, **kw: 130000)

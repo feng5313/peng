@@ -5360,14 +5360,29 @@ class ToolExecutionEngine:
         # 🔧 事务#3679（风主#17302）：提醒要求模型 ①checklist 详细记录所有重要决策依据与结论
         # ②compact(clear_thinking=true) 清空全部历史思考；提醒后 compact_hint_nag_iterations 轮内
         # 未调用 → 循环催促直到调用为止（_compact_hint_pending_iter=最近提醒所在迭代，None=无待办）。
-        # "已提醒"标记不再按上下文比例回落清除（原逻辑已替换）：仅当带 clear_thinking 的 compact
-        # 执行后精简上下文估算低于 low 比例时清除（_after_compact_clear_thinking），再次达 high 可再次提醒。
+        # 🔧 事务#3695（风主#17316）："已提醒"标记的清除规则——上下文回落到 low 比例以下即清除
+        # （无论通过何种精简：clear_thinking / id / ts+part），再次达 high 比例可再次提醒；
+        # 带 clear_thinking 的 compact 执行后另按精简后上下文即时清除（_after_compact_clear_thinking），
+        # 恢复历史时按"最后一条提醒之后模型是否已精简过"播种（_seed_compact_hint_state）。
         # 当前 provider 不回传思考内容时：提醒中注明可跳过②，且不催促（清空不减少请求 token）。
         # getattr 容错：绕过 __init__ 手工构造的引擎（单测惯例）无该属性
-        # （low 比例用于催促待办的结束判断，以及 _after_compact_clear_thinking 的标记清除判断）
         high_ratio, low_ratio = self._compact_hint_ratios()
         nag_iters = self._compact_hint_nag_iterations()
         keep_thinking = self._keeps_reasoning_in_context()
+        if (
+            threshold > 0
+            and current < threshold * low_ratio
+            and (
+                getattr(self, "_compact_force_hint_shown", False)
+                or getattr(self, "_compact_hint_pending_iter", None) is not None
+            )
+        ):
+            self._compact_force_hint_shown = False
+            self._compact_hint_pending_iter = None
+            logger.info(
+                f"[ToolEngine] 事务#{self._task_id} 上下文回落到压缩阈值{low_ratio:.0%}以下"
+                f"（{current}/{threshold}），清除提醒标记与催促待办，再次达{high_ratio:.0%}可再次提醒"
+            )
         shown = getattr(self, "_compact_force_hint_shown", False)
         pending_iter = getattr(self, "_compact_hint_pending_iter", None)
         fmt = dict(
@@ -5385,19 +5400,14 @@ class ToolExecutionEngine:
             if not keep_thinking:
                 text += self._prompts.compact_hint_no_thinking_note
             self._compact_hint_pending_iter = self._iteration if keep_thinking else None
-        elif shown and pending_iter is not None:
-            if current < threshold * low_ratio:
-                # 🔧 事务#3684：上下文已回落到 low 比例以下（如 clear_thinking 后的真实值/其他精简生效）
-                # → 提醒目的已达，结束催促待办，不再催促（"已提醒"标记仍按规则仅由 clear_thinking 清除）
-                self._compact_hint_pending_iter = None
-            elif self._iteration - pending_iter >= nag_iters:
-                # 催促：模型在 nag_iters 轮内未调用 clear_thinking 的 compact（直到调用为止）
-                self._compact_hint_pending_iter = self._iteration
-                logger.info(
-                    f"[ToolEngine] 事务#{self._task_id} 提醒后{self._iteration - pending_iter}轮迭代未调用 "
-                    f"clear_thinking，再次催促（当前 {current}/{threshold}）"
-                )
-                text = self._prompts.compact_clear_thinking_nag.format(**fmt)
+        elif shown and pending_iter is not None and self._iteration - pending_iter >= nag_iters:
+            # 催促：模型在 nag_iters 轮内未调用 clear_thinking 的 compact（直到调用为止）
+            self._compact_hint_pending_iter = self._iteration
+            logger.info(
+                f"[ToolEngine] 事务#{self._task_id} 提醒后{self._iteration - pending_iter}轮迭代未调用 "
+                f"clear_thinking，再次催促（当前 {current}/{threshold}）"
+            )
+            text = self._prompts.compact_clear_thinking_nag.format(**fmt)
         if text is not None:
             content = colorize(text, get_colors().message("warning"))
             history.add_user(content)
@@ -5449,8 +5459,15 @@ class ToolExecutionEngine:
         """工具布尔参数归一（模型偶尔以字符串传 "true"/"1"）"""
         return str(value).strip().lower() in ("true", "1", "yes", "on")
 
-    def _clear_thinking_called_after_last_hint(self, history: MessageHistory) -> bool:
-        """恢复的历史中：最后一条 compact 提醒之后，模型是否已调用过 clear_thinking 的 compact（事务#3679）"""
+    def _compact_calls_after_last_hint(
+        self, history: MessageHistory, clear_thinking_only: bool = False
+    ) -> bool:
+        """恢复的历史中：最后一条 compact 提醒之后，模型是否已调用过 compact（事务#3679/#3695）
+
+        Args:
+            clear_thinking_only: True=仅统计 clear_thinking=true 的调用（催促待办播种用）；
+                False=统计任意 compact 调用（"已提醒"标记播种用：模型已精简过 → 可再次提醒）
+        """
         last_hint_idx = -1
         for i, m in enumerate(history._messages):
             if m.get("role") == "user" and self._COMPACT_FORCE_HINT_MARK in MessageHistory._content_text(
@@ -5464,9 +5481,37 @@ class ToolExecutionEngine:
                 continue
             for tc in m.get("tool_calls") or []:
                 name, args = self._get_tool_call_name_and_args(tc)
-                if name == "compact" and self._is_truthy_arg(args.get("clear_thinking")):
+                if name != "compact":
+                    continue
+                if clear_thinking_only:
+                    if self._is_truthy_arg(args.get("clear_thinking")):
+                        return True
+                else:
                     return True
         return False
+
+    def _seed_compact_hint_state(self, history: MessageHistory) -> tuple[bool, int | None]:
+        """run_stream 启动时按恢复的历史播种 compact 提醒状态（事务#3679/#3695）
+
+        Returns:
+            (_compact_force_hint_shown, _compact_hint_pending_iter)
+            - "已提醒"标记：历史中有提醒标记，且最后一条提醒之后模型尚未调用过 compact → 视为已提醒；
+              已精简过则清除，再次达 high 比例可再次提醒（事务#3695：提醒后大幅精简、重启恢复时
+              上下文再次紧张，却因历史标记而不再提醒）
+            - 催促待办：仍视为已提醒且模型尚未调用 clear_thinking（provider 回传思考时）→
+              自恢复起再给 nag 轮催促
+        """
+        shown = self._history_has_compact_force_hint(history)
+        if shown and self._compact_calls_after_last_hint(history):
+            shown = False  # 模型已精简过 → 再次达 high 比例可再次提醒
+        pending = (
+            self._iteration
+            if shown
+            and self._keeps_reasoning_in_context()
+            and not self._compact_calls_after_last_hint(history, clear_thinking_only=True)
+            else None
+        )
+        return shown, pending
 
     def _after_compact_clear_thinking(self, arguments: dict[str, Any], result: Any) -> Any:
         """compact(clear_thinking=true) 执行后的提醒标记处理（事务#3679，风主#17302）
@@ -5563,20 +5608,13 @@ class ToolExecutionEngine:
         self._iteration = 0
         # 🔧 事务#2061续：重置上下文紧张节流游标（run_stream重入/resume恢复时首轮即注入）
         self._last_context_tight_iter = -1_000_000
-        # 🔧 事务#3653 + 风主#17298：80% compact 提醒的"已提醒"标记——
-        # 每次运行按恢复的历史播种（历史中已有提醒标记 → 视为已提醒）。
-        # 🔧 事务#3679：标记仅由带 clear_thinking 的 compact 执行后清除（精简后上下文低于
-        # compact_hint_low_ratio，见 _after_compact_clear_thinking），再次到 high 比例可再次提醒；
-        # 提醒后模型尚未调用 clear_thinking → 恢复时继续催促（自恢复起再给 nag 轮；provider
+        # 🔧 事务#3653 + 风主#17298：80% compact 提醒的"已提醒"标记——每次运行按恢复的历史播种。
+        # 🔧 事务#3679/#3695（风主#17316）：标记清除规则——上下文回落到 compact_hint_low_ratio 以下
+        # 即清除（无论何种精简），再次达 high 比例可再次提醒；恢复历史时若最后一条提醒之后模型
+        # 已精简过（任意 compact 调用）同样清除（#3695：大幅精简后重启恢复，再次紧张却无提醒）；
+        # 仍视为已提醒且未调用 clear_thinking → 恢复时继续催促（自恢复起再给 nag 轮；provider
         # 不回传思考内容则不催促）
-        self._compact_force_hint_shown = self._history_has_compact_force_hint(history)
-        self._compact_hint_pending_iter = (
-            self._iteration
-            if self._compact_force_hint_shown
-            and self._keeps_reasoning_in_context()
-            and not self._clear_thinking_called_after_last_hint(history)
-            else None
-        )
+        self._compact_force_hint_shown, self._compact_hint_pending_iter = self._seed_compact_hint_state(history)
         self._consecutive_blocks = 0
         self._consecutive_empty = 0  # 连续空响应计数
         _init_max_retries, _ = self._get_empty_response_config()
