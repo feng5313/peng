@@ -5538,12 +5538,15 @@ class ToolExecutionEngine:
             lines = []
             for size, cid, idx in cands:
                 m = msgs[idx]
-                offset = sum(1 for mk in history._iteration_marks if mk > idx)
+                # 恢复的历史尚无迭代边界（_iteration_marks 为空）时偏移恒为 0，无信息量 → 不显示
+                offset_note = (
+                    f" | 偏移{sum(1 for mk in history._iteration_marks if mk > idx)}轮迭代"
+                    if history._iteration_marks
+                    else ""
+                )
                 plain = self._ANSI_RE.sub("", MessageHistory._content_text(m.get("content")))
                 preview = re.sub(r"\s+", " ", re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*", "", plain))
-                lines.append(
-                    f"- id {cid} | {m.get('name') or '?'} | {size}字符 | 偏移{offset}轮迭代 | {preview[:48]}"
-                )
+                lines.append(f"- id {cid} | {m.get('name') or '?'} | {size}字符{offset_note} | {preview[:48]}")
             total = sum(c[0] for c in cands)
             text = f"共 {len(cands)} 条，合计约 {total} 字符：\n" + "\n".join(lines)
         else:
