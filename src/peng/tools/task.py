@@ -951,6 +951,10 @@ class TaskTool(Tool):
       示例：output 7 --line-count（只显示事务#7输出文件的总行数，不显示文件内容）
       注意：范围控制参数 [--begin/-b/--end/--head/--tail/--line-count] 为全局通用，
       所有子命令都可使用（作用于该子命令标准输出的行；output 作用于输出文件自身行号）
+      搜索（事务#3725）：output/context 子命令支持 --search/-s 正则（Python re 语法，(?i) 忽略大小写），仅显示匹配行；
+      与范围参数同用时先搜索再对匹配行应用范围（同 grep | head/tail），--line-count 显示匹配行数
+      示例：output 2 --search "error|Traceback" --tail 5（最后5条匹配行，行首为输出文件行号）
+      示例：context 2 --search "workdir"（在上下文消息中搜索，行首为 context.messages 数组下标与角色）
 9. 向运行中事务注入实时提示信息：info <id> 提示信息 （🚫只能发给**正在运行**的事务，
        发给已暂停/已完成/已取消等不在运行状态的事务会被直接拒绝，不会自动把它拉起）
        示例：info 3 编辑文件后要用git diff确认是否修改正确！ （提醒事务3核对git diff结果）

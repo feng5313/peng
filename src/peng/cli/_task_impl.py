@@ -10,7 +10,7 @@
     task tree <ID>              显示事务分支树（从该事务开始）
     task full-tree <ID>         显示事务完整树（从根事务开始）
     task msg <ID>               显示根事务的根消息回复链
-    task context <ID>           显示消息上下文
+    task context <ID> [内容]   事务上下文操作（无参数=显示，有内容=设置，-d=清空，--search REGEX 搜索消息）
     task pause <ID>             暂停事务（默认不联动子事务，-r 递归暂停）
     task cancel <ID>            取消事务（默认不联动子事务，-r 递归取消）
     task up <ID>                提高优先级（递归提高子事务）
@@ -39,7 +39,7 @@
     task result <ID> [result]   事务结果操作（无参数=显示，有内容=设置，-d=清空）
     task metadata <ID> [meta]  事务元数据操作（无参数=显示，有内容=设置，-d=清空）
     task info <ID> [info]       事务信息操作（无参数=显示，有内容=添加，-d=清空）
-    task output <filename>      显示事务输出文件内容
+    task output <ID> [选项]   显示事务输出文件内容（--search REGEX 按正则过滤内容列）
 
 全局范围控制参数（所有子命令通用，事务#3457）：
     --begin/-b N   开始行号（从1开始）
@@ -47,7 +47,8 @@
     --head N       显示前N行
     --tail N       显示后N行
     --line-count   只显示总行数，不显示内容
-    （output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行）
+    （output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行；
+      与 output/context 的 --search REGEX 同用时先搜索再对匹配行应用范围，同 grep | head/tail）
 """
 
 from __future__ import annotations
@@ -141,6 +142,16 @@ def _print_task_not_found_debug_info(task_id: int) -> None:
 from peng.ui.rollback_display import (  # noqa: E402,F401
     ROLLBACK_ID_URI_RE as _ROLLBACK_ID_URI_RE,
     annotate_rollback_info as _annotate_rollback_ids,
+)
+
+# output/context 子命令的 --search 正则搜索（事务#3725）
+from peng.cli._range_args import apply_line_range  # noqa: E402
+from peng.cli._search_args import (  # noqa: E402
+    add_search_argument,
+    clip_search_line,
+    compile_search_pattern,
+    format_regex_error,
+    highlight_matches,
 )
 
 
@@ -2393,8 +2404,136 @@ def cmd_msg(args):
 
 
 def cmd_context(args):
-    """事务上下文操作"""
+    """事务上下文操作（--search REGEX 时按正则搜索上下文消息，仅显示匹配行）"""
+    if getattr(args, "search", None):
+        return _cmd_context_search(args)
     return _cmd_field_operation(args, "context", "上下文")
+
+
+def _decode_tool_call_for_search(tool_call) -> Any:
+    """把工具调用的 arguments（JSON 字符串）解码为对象，便于按字段名/字段值正则搜索
+
+    兼容 OpenAI 格式（function.arguments）与顶层 arguments 两种结构；解码失败时原样保留。
+    """
+    import json
+
+    if not isinstance(tool_call, dict):
+        return tool_call
+    tc = dict(tool_call)
+    containers = []
+    if isinstance(tc.get("function"), dict):
+        containers.append(dict(tc["function"]))
+        tc["function"] = containers[-1]
+    containers.append(tc)
+    for c in containers:
+        args = c.get("arguments")
+        if isinstance(args, str):
+            try:
+                c["arguments"] = json.loads(args)
+            except Exception:
+                pass
+    return tc
+
+
+def _context_message_search_units(messages: list) -> list[tuple[int, str, str]]:
+    """把上下文消息展开为可搜索文本行 → [(消息下标, 角色列, 文本行)]
+
+    角色列：system / user / assistant / tool(<name>)；assistant 消息的 reasoning_content 与
+    tool_calls 分别标注为 assistant(thinking) / assistant(tool_calls)（每个工具调用一行 JSON，
+    arguments 已解码，可直接按 "字段名": "值" 搜索），保证上下文中参与推理的全部文本均可被搜索。
+    """
+    import json
+
+    units: list[tuple[int, str, str]] = []
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            units.append((idx, "text", str(msg)))
+            continue
+        role = msg.get("role") or "?"
+        if role == "tool" and msg.get("name"):
+            role = f"tool({msg['name']})"
+        for line in _content_to_text(msg.get("content")).splitlines():
+            units.append((idx, role, line))
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            for line in reasoning.splitlines():
+                units.append((idx, "assistant(thinking)", line))
+        for tool_call in msg.get("tool_calls") or []:
+            units.append(
+                (idx, "assistant(tool_calls)", json.dumps(_decode_tool_call_for_search(tool_call), ensure_ascii=False))
+            )
+    return units
+
+
+def _cmd_context_search(args):
+    """task context <id> --search REGEX：按正则搜索上下文，仅显示匹配行（带消息下标与角色前缀）
+
+    消息下标为 context.messages 数组下标（从0开始）；范围控制参数作用于匹配行（同 grep | head/tail），
+    --line-count 显示匹配行数。非 JSON 的上下文文本回退为整体按行搜索。
+    """
+    import json
+
+    try:
+        pattern = compile_search_pattern(args)
+    except re.error as e:
+        print(f"{Colors.RED}❌ {format_regex_error(e, args.search)}{Colors.RESET}", file=sys.stderr)
+        return 1
+
+    if args.delete or getattr(args, "file", None) or getattr(args, "context", None):
+        print(
+            f"{Colors.RED}❌ --search 仅用于查看上下文，不能与设置/清空上下文或 --file 同用{Colors.RESET}",
+            file=sys.stderr,
+        )
+        return 1
+
+    tm = get_task_manager()
+    task = tm.get_task(args.id)
+    if not task:
+        _print_task_not_found_debug_info(args.id)
+        return 1
+
+    formatted_id = format_task_id(args.id, task)
+    context_str = task.get("context") or ""
+    try:
+        data = json.loads(context_str) if context_str else None
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        messages = data.get("messages", [])
+    elif isinstance(data, list):
+        messages = data
+    else:
+        messages = None
+
+    if messages is None:
+        # 非 JSON 文本：整体视为一条消息按行搜索
+        units = [(0, "text", line) for line in context_str.splitlines()]
+        total_messages = 1 if units else 0
+    else:
+        units = _context_message_search_units(messages)
+        total_messages = len(messages)
+
+    matched = [(idx, role, line) for idx, role, line in units if pattern.search(line)]
+    print(f"{Colors.CYAN}事务 {formatted_id} 的上下文{Colors.RESET}")
+    print(f"{Colors.BOLD}消息数: {total_messages}{Colors.RESET}")
+    print(
+        f"{Colors.BOLD}🔍 搜索: {pattern.pattern}  → 匹配 {len(matched)} 行"
+        f"（{len({idx for idx, _, _ in matched})} 条消息）{Colors.RESET}"
+    )
+    if args.line_count:
+        return 0
+
+    selected = apply_line_range(matched, args)
+    if not selected:
+        print(f"{Colors.YELLOW}⚠️ 无匹配内容显示{Colors.RESET}")
+        return 0
+    if len(selected) < len(matched):
+        print(f"{Colors.BOLD}显示范围: 匹配行 {len(selected)} 行（下标为 context.messages 数组下标，从0开始）{Colors.RESET}")
+
+    for idx, role, line in selected:
+        text = highlight_matches(clip_search_line(line, pattern), pattern, Colors.MAGENTA, Colors.RESET)
+        print(f"{Colors.WHITE}#{idx:<5}{Colors.RESET} {role:<24} {text}")
+    return 0
 
 
 def cmd_rules(args):
@@ -3630,10 +3769,35 @@ def _cmd_field_operation(args, field_name: str, field_label: str):
     return 0
 
 
+def _parse_output_line(raw: str) -> tuple[str, str, str, str] | None:
+    """解析输出文件的 TSV 行 → (时间戳, 输出源, 事务ID, 内容)；无法解析返回 None"""
+    parts = raw.split("\t")
+    if len(parts) < 4:
+        return None
+    return parts[0], parts[1], parts[2], "\t".join(parts[3:])
+
+
+def _output_line_search_text(raw: str) -> str:
+    """output --search 的匹配文本（事务#3725）：内容列（TSV 第4列起）；无法解析的行用原行"""
+    parsed = _parse_output_line(raw)
+    return parsed[3] if parsed else raw
+
+
 def cmd_output(args):
-    """显示事务输出文件内容"""
+    """显示事务输出文件内容
+
+    --search REGEX（事务#3725）：按正则过滤内容列，先搜索再对匹配行应用范围控制参数
+    （同 grep | head/tail；--line-count 显示匹配行数），行首仍为输出文件自身的行号。
+    """
     from peng.config.loader import load_config
     from peng.message.manager import MessageManager
+
+    # 提前校验正则，避免读库、读文件之后才报错
+    try:
+        pattern = compile_search_pattern(args)
+    except re.error as e:
+        print(f"{Colors.RED}❌ {format_regex_error(e, args.search)}{Colors.RESET}", file=sys.stderr)
+        return 1
 
     # 获取事务管理器
     tm = get_task_manager()
@@ -3694,51 +3858,49 @@ def cmd_output(args):
 
     total_lines = len(lines)
 
+    # 候选行（0-based 行号）：--search 时为内容列匹配正则的行，否则为全部行
+    candidates = (
+        [i for i, raw in enumerate(lines) if pattern.search(_output_line_search_text(raw))]
+        if pattern is not None
+        else list(range(total_lines))
+    )
+
     # 如果只显示行数
     if args.line_count:
         print(f"{Colors.BOLD}文件: {filepath}{Colors.RESET}")
         print(f"{Colors.BOLD}事务: {task_id}, 消息: {message_id}{Colors.RESET}")
         print(f"{Colors.BOLD}总行数: {total_lines}{Colors.RESET}")
+        if pattern is not None:
+            print(f"{Colors.BOLD}🔍 搜索: {pattern.pattern}  → 匹配行数: {len(candidates)}{Colors.RESET}")
         return 0
 
-    # 处理行号范围
-    begin_line = args.begin - 1 if args.begin else 0  # 转换为 0-based
-    end_line = args.end if args.end else total_lines
-
-    # 处理 head 和 tail
-    if args.head:
-        begin_line = 0
-        end_line = min(args.head, total_lines)
-    elif args.tail:
-        begin_line = max(0, total_lines - args.tail)
-        end_line = total_lines
-
-    # 边界检查
-    begin_line = max(0, begin_line)
-    end_line = min(total_lines, end_line)
-
-    if begin_line >= end_line:
-        print(f"{Colors.YELLOW}⚠️ 无有效内容显示{Colors.RESET}")
-        return 0
+    # 范围控制参数作用于候选行（--search 时即匹配行，同 grep | head/tail）
+    selected = apply_line_range(candidates, args)
 
     # 显示文件信息
     print(f"{Colors.BOLD}文件: {filepath}{Colors.RESET}")
     print(f"{Colors.BOLD}事务: {task_id}{Colors.RESET}")
     print(f"{Colors.BOLD}总行数: {total_lines}{Colors.RESET}")
-    if not args.line_count:
-        print(f"{Colors.BOLD}显示范围: {begin_line + 1}-{end_line}{Colors.RESET}")
+    if pattern is not None:
+        print(f"{Colors.BOLD}🔍 搜索: {pattern.pattern}  → 匹配 {len(candidates)} 行{Colors.RESET}")
+    if not selected:
+        print(f"{Colors.YELLOW}⚠️ 无匹配内容显示{Colors.RESET}" if pattern is not None else f"{Colors.YELLOW}⚠️ 无有效内容显示{Colors.RESET}")
+        return 0
+    if pattern is not None:
+        print(
+            f"{Colors.BOLD}显示范围: 匹配行 {len(selected)} 行"
+            f"（原文件行 {selected[0] + 1}-{selected[-1] + 1}，行首为原文件行号）{Colors.RESET}"
+        )
+    else:
+        print(f"{Colors.BOLD}显示范围: {selected[0] + 1}-{selected[-1] + 1}{Colors.RESET}")
 
     # 检测显示范围内是否含回滚链接，若有则提示回滚命令用法
-    _has_rollback = any(_ROLLBACK_ID_URI_RE.search(lines[i]) for i in range(begin_line, end_line))
+    _has_rollback = any(_ROLLBACK_ID_URI_RE.search(lines[i]) for i in selected)
     if _has_rollback:
         print(
             f"{Colors.YELLOW}💡 回滚命令: task rollback {task_id} R<ID>"
             f"（<ID> 即行尾 [R<ID>] 标记中的数字，如 R389；行尾同时给出完整回滚命令）{Colors.RESET}"
         )
-
-    # 只显示行数的情况
-    if args.line_count:
-        return 0
 
     # 显示表头（根据 verbose 参数决定）
     if args.verbose:
@@ -3746,20 +3908,16 @@ def cmd_output(args):
         print(f"{'行号':<12}  {'时间戳':<20}  {'输出源':<10} {'行号':<8}  内容")
         print("-" * 100)
 
-    # 显示内容（带行号）；含回滚超链接的行在行尾追加 [R<seq>] task rollback <task_id> R<seq>，
-    # 同时给出回滚ID与完整回滚命令行，可直接复制执行
-    for i in range(begin_line, end_line):
+    # 显示内容（带原文件行号）；含回滚超链接的行在行尾追加 [R<seq>] task rollback <task_id> R<seq>，
+    # 同时给出回滚ID与完整回滚命令行，可直接复制执行；--search 时高亮匹配片段
+    for i in selected:
         line_num = i + 1
-        line_content = lines[i]
+        parsed = _parse_output_line(lines[i])
 
-        # 解析行内容（TSV格式）
-        parts = line_content.split("\t")
-        if len(parts) >= 4:
-            timestamp = parts[0]
-            output_type = parts[1]
-            task_id_display = parts[2]
-            content = "\t".join(parts[3:])
-
+        if parsed:
+            timestamp, output_type, task_id_display, content = parsed
+            if pattern is not None:
+                content = highlight_matches(clip_search_line(content, pattern), pattern, Colors.MAGENTA, Colors.RESET)
             if args.verbose:
                 # verbose 模式：显示完整信息（含回滚ID标记）
                 print(
@@ -3770,7 +3928,10 @@ def cmd_output(args):
                 print(f"{line_num:<8}  {_annotate_rollback_ids(content)}")
         else:
             # 无法解析的行，直接显示（仍尝试追加回滚ID+命令行标记）
-            print(f"{line_num:<8}  {_annotate_rollback_ids(line_content)}")
+            text = lines[i]
+            if pattern is not None:
+                text = highlight_matches(clip_search_line(text, pattern), pattern, Colors.MAGENTA, Colors.RESET)
+            print(f"{line_num:<8}  {_annotate_rollback_ids(text)}")
 
     return 0
 
@@ -4132,8 +4293,9 @@ def main():
 
     if hasattr(args, "func"):
         # 全局范围控制参数（事务#3457）：output 子命令的范围作用于输出文件自身行号
-        # （cmd_output 内部原生处理），其余子命令捕获标准输出后统一过滤
-        if args.command == "output":
+        # （cmd_output 内部原生处理），其余子命令捕获标准输出后统一过滤。
+        # 带 --search 的子命令（output/context，事务#3725）先搜索再对匹配行应用范围，同样原生处理
+        if args.command == "output" or getattr(args, "search", None):
             return args.func(args)
         from peng.cli._range_args import run_with_range_filter
 
@@ -4172,6 +4334,14 @@ def build_parser():
     --tail N       显示后N行
     --line-count   只显示总行数，不显示内容
     （output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行）
+
+output/context 子命令的搜索参数:
+    --search/-s REGEX  仅显示匹配该正则表达式的行（Python re 语法，(?i) 忽略大小写）
+    示例：task output 123 --search "error|Traceback" --tail 5   （最后5条匹配行，行首为文件行号）
+          task output 123 --search "R389"                        （查找含回滚ID R389 的行）
+          task context 123 --search "workdir"                    （在上下文消息中搜索，带消息下标/角色）
+          task context 123 -s "(?i)timeout" --line-count         （匹配行数）
+    与范围参数同用时先搜索再对匹配行应用范围（同 grep | head/tail）
         """,
     )
 
@@ -4307,12 +4477,13 @@ def build_parser():
     start_parser.add_argument("id", type=int, help="事务ID")
     start_parser.set_defaults(func=cmd_start)
 
-    # context 命令
+    # context 命令（--search REGEX 按正则搜索上下文消息，仅显示匹配行，事务#3725）
     context_parser = subparsers.add_parser("context", help="事务上下文操作")
     context_parser.add_argument("id", type=int, help="事务ID")
     context_parser.add_argument("context", nargs="*", help="上下文内容（无参数=显示，有内容=设置）")
     context_parser.add_argument("-d", "--delete", action="store_true", help="清空上下文")
     context_parser.add_argument("--file", type=str, help="从文件读取上下文内容")
+    add_search_argument(context_parser)
     context_parser.set_defaults(func=cmd_context)
 
     # rules 命令（事务#3328：查看事务系统提示词）
@@ -4531,13 +4702,14 @@ def build_parser():
     info_parser.set_defaults(func=cmd_info)
 
     # output 命令（范围控制参数 --begin/--end/--head/--tail/--line-count 由全局注入，
-    # 作用于输出文件自身行号，cmd_output 内部原生处理）
+    # 作用于输出文件自身行号，cmd_output 内部原生处理；--search 正则过滤内容列，事务#3725）
     output_parser = subparsers.add_parser("output", help="显示事务输出文件内容")
     output_parser.add_argument("id", type=int, help="事务ID")
     output_parser.add_argument(
         "-v", "--verbose", action="store_true", help="显示完整信息（时间戳、输出源、消息、事务）"
     )
     output_parser.add_argument("-d", "--delete", action="store_true", help="删除输出文件")
+    add_search_argument(output_parser)
     output_parser.set_defaults(func=cmd_output)
 
     # rollback 命令（按回滚ID回滚到指定快照）
@@ -4580,7 +4752,8 @@ def build_parser():
 
     # 全局范围控制参数（事务#3457）：所有子命令通用
     # --begin/-b、--end/-e、--head、--tail、--line-count
-    # output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行
+    # output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行；
+    # 与 --search（output/context，事务#3725）同用时先搜索再对匹配行应用范围（同 grep | head/tail）
     from peng.cli._range_args import add_range_arguments_to_subparsers
 
     add_range_arguments_to_subparsers(parser)

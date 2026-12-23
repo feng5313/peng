@@ -47,14 +47,12 @@ def range_requested(args) -> bool:
     )
 
 
-def apply_range_filter(text: str, args) -> str:
-    """对文本按范围控制参数过滤，返回过滤后的文本"""
-    lines = text.splitlines()
-    total = len(lines)
+def apply_line_range(items: list, args) -> list:
+    """对序列按范围控制参数（begin/end/head/tail）选取切片，返回新列表（不处理 line_count）
 
-    if args.line_count:
-        return f"总行数: {total}"
-
+    供 cmd_output / cmd_context 搜索路径原生复用（事务#3725）：对匹配行序列应用范围。
+    """
+    total = len(items)
     begin = (args.begin - 1) if args.begin else 0  # 转换为 0-based
     end = args.end if args.end else total
 
@@ -67,8 +65,18 @@ def apply_range_filter(text: str, args) -> str:
     end = min(total, end)
 
     if begin >= end:
-        return ""
-    return "\n".join(lines[begin:end])
+        return []
+    return items[begin:end]
+
+
+def apply_range_filter(text: str, args) -> str:
+    """对文本按范围控制参数过滤，返回过滤后的文本"""
+    lines = text.splitlines()
+
+    if args.line_count:
+        return f"总行数: {len(lines)}"
+
+    return "\n".join(apply_line_range(lines, args))
 
 
 def run_with_range_filter(func, args):

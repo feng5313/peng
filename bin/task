@@ -42,6 +42,12 @@
     --tail N       显示后N行
     --line-count   只显示总行数，不显示内容
     （output 子命令作用于输出文件自身行号，其余子命令作用于其标准输出行）
+
+output/context 子命令的搜索参数：
+    --search/-s REGEX  仅显示匹配该正则表达式的行（Python re 语法，(?i) 忽略大小写）
+    示例：task output 123 --search "error|Traceback" --tail 5   （最后5条匹配行，行首为文件行号）
+          task context 123 --search "workdir"                    （在上下文消息中搜索，带消息下标/角色）
+    与范围参数同用时先搜索再对匹配行应用范围（同 grep | head/tail），--line-count 显示匹配行数
 """
 
 from __future__ import annotations
