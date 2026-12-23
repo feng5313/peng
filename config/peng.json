@@ -175,7 +175,7 @@
         "price_output": 28
       },
       "z-glm5.3-flash": {
-        "clone": "z-glm5.3",
+        "clone": "z-glm5.4",
         "model": "glm-5.3-flash",
         "small_model": "glm-5.3-flash",
         "enable": false,
