@@ -1078,14 +1078,22 @@ class TaskTool(Tool):
         # 内容型子命令的选项定义（事务#1998）：
         # LLM 传入的 args 是「内容 + 尾部选项」的纯文本，选项必须从内容中分离出来
         # 作为命令行参数传给 bin/task，否则会被当作内容写进 --file 临时文件而失效。
-        value_flags: tuple[str, ...] = ("--file",)
-        bool_flags: tuple[str, ...] = ("-d", "--delete")
+        # 全局范围控制参数（事务#3457）是所有子命令通用的尾部选项，须从内容中分离，
+        # 否则如 "context 5 --tail 10" 会把 "--tail 10" 当作新内容写入（污染字段）
+        _range_value_flags: tuple[str, ...] = ("--begin", "-b", "--end", "-e", "--head", "--tail")
+        _range_bool_flags: tuple[str, ...] = ("--line-count",)
+        value_flags: tuple[str, ...] = ("--file",) + _range_value_flags
+        bool_flags: tuple[str, ...] = ("-d", "--delete") + _range_bool_flags
         if subcmd == "subtask":
-            value_flags = ("--prompt", "-p", "--workdir", "-w", "--creator", "-c", "--file")
-            bool_flags = ("--small-model",)
+            value_flags = ("--prompt", "-p", "--workdir", "-w", "--creator", "-c", "--file") + _range_value_flags
+            bool_flags = ("--small-model",) + _range_bool_flags
         elif subcmd == "info":
             # 事务#2089：--sender 由工具自动注入（事务#N），需从内容中分离后剥离
-            value_flags = ("--file", "--sender")
+            value_flags = ("--file", "--sender") + _range_value_flags
+        elif subcmd == "context":
+            # context 的 --search/-s 正则搜索（事务#3725）：须从内容中分离为选项，
+            # 否则会被当作新上下文内容经 --file 写入（覆盖真实上下文）
+            value_flags = value_flags + ("--search", "-s")
 
         temp_file = None
         hint = ""

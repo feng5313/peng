@@ -315,6 +315,10 @@ async def execute_command(request: CommandRequest) -> dict[str, Any]:
                         "--file",
                     ) + _range_value_flags
                     task_bool_flags = ("--small-model",) + _range_bool_flags
+                elif subcmd == "context":
+                    # context 的 --search/-s 正则搜索（事务#3725）：须从内容中分离为选项，
+                    # 否则会被当作新上下文内容写进 --file 临时文件而覆盖真实上下文
+                    task_value_flags = task_value_flags + ("--search", "-s")
                 content, option_tokens = split_trailing_options(
                     args, task_value_flags, task_bool_flags
                 )

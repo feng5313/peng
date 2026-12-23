@@ -375,3 +375,54 @@ class TestCmdContextSearch:
     def test_task_not_found(self, monkeypatch, capsys):
         monkeypatch.setattr(_task_impl, "get_task_manager", lambda: _FakeTM({"id": 8, "message_id": 3, "context": "x"}))
         assert cmd_context(_args(search="x")) == 1
+
+
+# ==================== task 工具：context 子命令的尾部选项分离 ====================
+class _CapturedRun:
+    def __init__(self):
+        self.cmds: list[list[str]] = []
+
+    def __call__(self, cmd, **kwargs):
+        self.cmds.append(list(cmd))
+        return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+
+class TestTaskToolContextOptionSplit:
+    """context 属于内容型子命令：--search/-s 与全局范围参数必须从内容中分离为选项，
+    否则会被当作新上下文内容经 --file 写入（覆盖真实上下文）"""
+
+    async def test_search_and_range_split_from_content(self, monkeypatch):
+        from peng.tools.task import TaskTool
+
+        tool = TaskTool()
+        tool.set_context(task_id=3725, workdir="/tmp", task_manager=_FakeTM({"id": 7, "status": "running"}))
+        captured = _CapturedRun()
+        monkeypatch.setattr("peng.tools.task.subprocess.run", captured)
+
+        await tool.execute(args='context 7 --search "error|Traceback" --tail 5')
+        cmd = captured.cmds[0]
+        assert "--file" not in cmd  # 选项没有被误当作内容写进临时文件
+        assert cmd[cmd.index("--search") + 1] == "error|Traceback"
+        assert cmd[cmd.index("--tail") + 1] == "5" and "7" in cmd
+
+    async def test_range_flags_only_split_from_content(self, monkeypatch):
+        from peng.tools.task import TaskTool
+
+        tool = TaskTool()
+        tool.set_context(task_id=3725, workdir="/tmp", task_manager=_FakeTM({"id": 7, "status": "running"}))
+        captured = _CapturedRun()
+        monkeypatch.setattr("peng.tools.task.subprocess.run", captured)
+
+        await tool.execute(args="context 7 --line-count")
+        assert "--file" not in captured.cmds[0] and "--line-count" in captured.cmds[0]
+
+    async def test_setting_context_still_goes_through_file(self, monkeypatch):
+        from peng.tools.task import TaskTool
+
+        tool = TaskTool()
+        tool.set_context(task_id=3725, workdir="/tmp", task_manager=_FakeTM({"id": 7, "status": "running"}))
+        captured = _CapturedRun()
+        monkeypatch.setattr("peng.tools.task.subprocess.run", captured)
+
+        await tool.execute(args="context 7 新的上下文内容")
+        assert "--file" in captured.cmds[0] and "7" in captured.cmds[0]
