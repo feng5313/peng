@@ -305,7 +305,7 @@ class ChecklistTool(Tool):
         return """事务事项检查清单工具（ChecklistTool）。
 
 使用Markdown格式文本，读取和写入事务的checklist字段。
-用于跟踪信息收集、记录重要决策依据和结论、工作步骤、测试验收、进一步优化方向（如有）、git diff审核、提交等事项和进度。
+用于跟踪信息收集、记录**重要决策依据**和结论、**工作步骤**、测试验收、进一步优化方向（如有）、git diff审核、提交等事项和进度。
 **事务启动时必须调用此工具检查checklist，并随工作进展更新checklist。**
 常用功能：
 1. 读取：action=read（获取当前事务的checklist内容）
@@ -315,7 +315,7 @@ class ChecklistTool(Tool):
 重要：write操作时必须提供progress参数（0-100整数，必填）；replace操作时progress可选（不填保留当前进度）。report工具要求progress=100时才允许汇报！
 注意：
 checklist 在任务初期必须严格按照需求原样填写，禁止改变描述（因为此时你还没有全面了解情况，改变描述很可能歪曲需求！）
-checklist 应该随着任务进展更新补充为详细完整的任务功能列表、进展（⌛表示未完成， ✅表示已完成）、后继工作相关详细信息、相关代码位置和问题跟踪表，更新时**严禁简化**checklist避免丢失已有工作记录！
+checklist 应该随着任务进展更新补充为详细完整的任务功能列表、进展（⌛表示未完成， ✅表示已完成）、**重要决策依据**、后继工作相关详细信息、相关代码位置和问题跟踪表，更新时**严禁简化**checklist避免丢失已有工作记录！
 checklist 和待办事项无关的已完成且已提交git的事项必须从checklist删除，留着邀功只会干扰待办事项！
 """
 
@@ -1085,7 +1085,15 @@ class TaskTool(Tool):
         value_flags: tuple[str, ...] = ("--file",) + _range_value_flags
         bool_flags: tuple[str, ...] = ("-d", "--delete") + _range_bool_flags
         if subcmd == "subtask":
-            value_flags = ("--prompt", "-p", "--workdir", "-w", "--creator", "-c", "--file") + _range_value_flags
+            value_flags = (
+                "--prompt",
+                "-p",
+                "--workdir",
+                "-w",
+                "--creator",
+                "-c",
+                "--file",
+            ) + _range_value_flags
             bool_flags = ("--small-model",) + _range_bool_flags
         elif subcmd == "info":
             # 事务#2089：--sender 由工具自动注入（事务#N），需从内容中分离后剥离

@@ -1611,7 +1611,7 @@ class LLMPromptsConfig(BaseModel):
     compact_force_hint: str = (
         "⚠️  [{timestamp}] 【上下文精简提醒】事务#{task_id}上下文紧张：当前约 {current_kb}K tokens，"
         "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻按顺序执行："
-        "① 先用 checklist 工具详细记录当前所有重要决策依据和结论（后面会清空历史思考内容，思考中的推理过程清空后不可恢复，必须先记录）；"
+        "① 先用 checklist 工具详细记录当前所有重要**决策依据**和结论（后面会清空历史思考内容，思考中的推理过程清空后不可恢复，必须先记录）；"
         "② 记录完成后，对下列窗口外候选并发提交若干条 compact(id=…, force=true, replace=精简后的摘要)，强制精简迭代窗口外的旧内容"
         "——过时、已被推翻、确定无用或可大幅压缩者（对后续工作仍有用的代码/命令输出不要清理）。"
         "寻址：工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；assistant 输出用该轮之后最近一条带时间戳消息的 ts + part=output。"
@@ -1619,6 +1619,7 @@ class LLMPromptsConfig(BaseModel):
         "③ ②完成后再调用 compact(clear_thinking=true)（可与②同一轮提交，但须排在②之后；②未完成时③会被拒绝）："
         "一次性清空全部历史思考内容（替换为空字符串），该模式无需 id/ts/replace。"
         "提醒后 {nag_iters} 轮迭代内②③任一未完成都会再次提醒，直到两者都完成。"
+        "必须包含**重要决策依据**！"
     )
 
     # 🔧 事务#3679：提醒后 compact_hint_nag_iterations 轮仍有未完成项的循环催促文案
