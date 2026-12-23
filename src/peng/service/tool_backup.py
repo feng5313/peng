@@ -1220,17 +1220,17 @@ def _get_api_hosts(port: int) -> list[str]:
     """获取可用的API地址列表"""
     api_hosts: list[str] = []
     try:
-        project_root = Path(__file__).resolve().parent.parent.parent.parent
-        config_path = project_root / "config" / "nest.json"
-        if config_path.exists():
-            with open(config_path, "r", encoding="utf-8") as f:
-                nest_config = json.load(f)
-            for inst in nest_config.get("instances", {}).values():
-                h = inst.get("host", "")
-                if ":" in h:
-                    h = h.split(":")[0]
-                if h and h not in api_hosts:
-                    api_hosts.append(h)
+        from peng.nest.config import NestConfigError, load_nest_config
+
+        nest_config = load_nest_config(Path(__file__).resolve().parent.parent.parent.parent)
+        for inst in nest_config.get("instances", {}).values():
+            h = inst.get("host", "")
+            if ":" in h:
+                h = h.split(":")[0]
+            if h and h not in api_hosts:
+                api_hosts.append(h)
+    except NestConfigError:
+        pass  # 配置损坏：load_nest_config 已记录精确原因
     except Exception:
         pass
     if not api_hosts:

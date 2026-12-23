@@ -94,16 +94,16 @@ class NestConnector:
     
     def _read_workdir_from_config(self) -> str:
         """从 config/nest.json 读取当前 instance 的 workdir"""
+        from peng.nest.config import NestConfigError, load_nest_config
+
         try:
-            nest_cfg_path = _get_project_root() / "config" / "nest.json"
-            if nest_cfg_path.exists():
-                with open(nest_cfg_path, encoding="utf-8") as f:
-                    nest_cfg = json.load(f)
-                inst = nest_cfg.get("instances", {}).get(self.name, {})
-                return inst.get("workdir", "")
+            nest_cfg = load_nest_config(_get_project_root())
+            inst = nest_cfg.get("instances", {}).get(self.name, {})
+            return inst.get("workdir", "")
+        except NestConfigError:
+            return ""  # 损坏详情由 _ensure_self_in_config 统一记录
         except Exception:
-            pass
-        return ""
+            return ""
 
     def _ensure_self_in_config(self) -> None:
         """确保 config/nest.json 中有正确的 self 字段
@@ -111,28 +111,29 @@ class NestConnector:
         如果 self 字段缺失或与当前 nest 名称不符，自动补全。
         这使得 bin/msg 等本机 CLI 工具能正确识别当前 nest 身份。
         """
+        from peng.nest.config import NestConfigError, load_nest_config, save_nest_config
+
         try:
-            nest_cfg_path = _get_project_root() / "config" / "nest.json"
-            config = {}
-            if nest_cfg_path.exists():
-                with open(nest_cfg_path, encoding="utf-8") as f:
-                    config = json.load(f)
-            
-            current_self = config.get("self")
-            if current_self == self.name:
-                return  # 已正确
-            
-            # 补全或修正 self 字段
-            config["self"] = self.name
-            nest_cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            nest_cfg_path.write_text(
-                json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            _safe_print(f"[Nest] 已补全 nest.json self={self.name}")
-            logger.info(f"已补全 nest.json self={self.name}")
+            config = load_nest_config(_get_project_root())
+        except NestConfigError as e:
+            # 损坏且备份不可用：绝不静默，明确记录原因与修复指引（事务#3767：
+            # 此前只记一条 "Expecting value" WARNING，全 NUL 文件被放置了两天）
+            logger.error(f"config/nest.json 损坏且无法自动恢复，未补全 self 字段: {e}")
+            return
+        
+        current_self = config.get("self")
+        if current_self == self.name:
+            return  # 已正确
+        
+        # 补全或修正 self 字段
+        config["self"] = self.name
+        try:
+            save_nest_config(config, _get_project_root())
         except Exception as e:
             logger.warning(f"补全 nest.json self 字段失败: {e}")
+            return
+        _safe_print(f"[Nest] 已补全 nest.json self={self.name}")
+        logger.info(f"已补全 nest.json self={self.name}")
 
     @staticmethod
     def _get_stop_signal_file() -> Path:

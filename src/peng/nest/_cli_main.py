@@ -89,16 +89,18 @@ def _get_webui_port() -> int:
 
 
 def _load_nest_config() -> dict:
-    """加载 config/nest.json 配置"""
-    project_root = Path(__file__).resolve().parent.parent.parent.parent
-    config_path = project_root / "config" / "nest.json"
-    if config_path.exists():
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"instances": {}}
+    """加载 config/nest.json 配置（统一入口 peng.nest.config；损坏时报告而非静默当作空配置）"""
+    from peng.nest.config import NestConfigError, load_nest_config, take_recovery_notice
+
+    try:
+        config = load_nest_config(Path(__file__).resolve().parent.parent.parent.parent)
+    except NestConfigError as e:
+        print(f"[ERROR] {e}", file=sys.stderr, flush=True)
+        return {"instances": {}}
+    notice = take_recovery_notice()
+    if notice:
+        print(f"[WARN] {notice}", file=sys.stderr, flush=True)
+    return config
 
 
 def _get_api_hosts(port: int) -> list[str]:

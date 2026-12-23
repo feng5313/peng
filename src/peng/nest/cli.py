@@ -30,6 +30,14 @@ import sys
 import time
 from pathlib import Path
 
+from peng.nest.config import (
+    NestConfigError,
+    load_nest_config,
+    nest_config_path,
+    save_nest_config,
+    take_recovery_notice,
+)
+
 logger = logging.getLogger(__name__)
 
 # subprocess 通用参数：避免 Windows GBK 编码问题
@@ -655,13 +663,7 @@ def install_service_windows(
                 "reconnect_interval": 5,
             }
             config["instances"] = instances
-            import json
-
-            config_path = _get_project_root() / "config" / "nest.json"
-            config_path.write_text(
-                json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            save_nest_config(config, _get_project_root())
         inst = instances[inst_key]
         inst_host = inst.get("host", "localhost")
         inst_port = inst.get("port", 8899)
@@ -1335,16 +1337,7 @@ def _save_host_config(
         host: 远程 peng 服务地址
         port: 远程 peng 服务端口
     """
-    import json
-
-    project_root = _get_project_root()
-    config_path = project_root / "config" / "nest.json"
-
-    if config_path.exists():
-        with open(config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
-    else:
-        config = {"instances": {}}
+    config = _load_nest_config_for_rebuild()
 
     instances = config.get("instances", {})
 
@@ -1386,10 +1379,7 @@ def _save_host_config(
 
     config["instances"] = instances
 
-    config_path.write_text(
-        json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    save_nest_config(config, _get_project_root())
     logger.info(
         f"已更新 nest.json 配置: name={name}, host={inst.get('host')}, port={inst.get('port')}"
     )
@@ -1397,12 +1387,7 @@ def _save_host_config(
 
 def _save_instance_config(name: str, host: str, port: int, daemon: bool = False, ssh: str | None = None) -> None:
     """保存或更新实例配置到 nest.json"""
-    import json
-
-    project_root = _get_project_root()
-    config_path = project_root / "config" / "nest.json"
-
-    config = _load_nest_config()
+    config = _load_nest_config_for_rebuild()
 
     instances = config.get("instances", {})
     
@@ -1438,10 +1423,7 @@ def _save_instance_config(name: str, host: str, port: int, daemon: bool = False,
     config["self"] = name
 
     config["instances"] = instances
-    config_path.write_text(
-        json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    save_nest_config(config, _get_project_root())
 
 
 def _remove_instance_config(name: str) -> bool:
@@ -1452,16 +1434,12 @@ def _remove_instance_config(name: str) -> bool:
     Returns:
         是否成功移除
     """
-    import json
-
-    project_root = _get_project_root()
-    config_path = project_root / "config" / "nest.json"
+    config_path = nest_config_path(_get_project_root())
 
     if not config_path.exists():
         return False
 
-    with open(config_path, "r", encoding="utf-8") as f:
-        config = json.load(f)
+    config = _load_nest_config_for_rebuild()
 
     instances = config.get("instances", {})
     if name not in instances:
@@ -1478,10 +1456,7 @@ def _remove_instance_config(name: str) -> bool:
     if config.get("self") == name:
         del config["self"]
 
-    config_path.write_text(
-        json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    save_nest_config(config, _get_project_root())
     return True
 
 
@@ -1491,16 +1466,12 @@ def _remove_all_instance_configs() -> bool:
     Returns:
         是否成功移除
     """
-    import json
-
-    project_root = _get_project_root()
-    config_path = project_root / "config" / "nest.json"
+    config_path = nest_config_path(_get_project_root())
 
     if not config_path.exists():
         return False
 
-    with open(config_path, "r", encoding="utf-8") as f:
-        config = json.load(f)
+    config = _load_nest_config_for_rebuild()
 
     config["instances"] = {}
     if "default" in config:
@@ -1508,10 +1479,7 @@ def _remove_all_instance_configs() -> bool:
     if "self" in config:
         del config["self"]
 
-    config_path.write_text(
-        json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    save_nest_config(config, _get_project_root())
     return True
 
 
@@ -1592,22 +1560,14 @@ def do_install(name: str | None = None, host: str | None = None, port: int | Non
 
 def _set_default_nest(name: str) -> None:
     """设置默认 nest 实例到 config/nest.json"""
-    import json
-
-    project_root = _get_project_root()
-    config_path = project_root / "config" / "nest.json"
-
-    config = _load_nest_config()
+    config = _load_nest_config_for_rebuild()
     instances = config.get("instances", {})
 
     if name not in instances:
         _safe_print(f"[WARN] 实例 '{name}' 不存在于配置中，仍设置默认", file=sys.stderr)
 
     config["default"] = name
-    config_path.write_text(
-        json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    save_nest_config(config, _get_project_root())
 
 
 def do_default(name: str) -> int:
@@ -1661,7 +1621,9 @@ def do_uninstall(name: str | None = None) -> int:
 def do_start() -> int:
     """启动服务"""
     if sys.platform == "win32":
-        config = _load_nest_config()
+        config = _load_nest_config_or_report()
+        if config is None:
+            return 1
         instance_names = _valid_instance_names(config)
         if not instance_names:
             _safe_print("[FAIL] 请先运行 nest install 安装服务")
@@ -1682,7 +1644,9 @@ def do_start() -> int:
 def do_stop() -> int:
     """停止服务"""
     if sys.platform == "win32":
-        config = _load_nest_config()
+        config = _load_nest_config_or_report()
+        if config is None:
+            return 1
         instance_names = _valid_instance_names(config)
         if not instance_names:
             _safe_print("[FAIL] 没有配置任何实例")
@@ -1706,7 +1670,9 @@ def do_restart() -> int:
     遍历配置中的每个实例，逐个停止再启动。
     Windows 下将所有需要 UAC 提权的操作合并到一次 UAC 弹窗中执行。
     """
-    config = _load_nest_config()
+    config = _load_nest_config_or_report()
+    if config is None:
+        return 1
     instance_names = _valid_instance_names(config)
 
     if not instance_names:
@@ -1902,21 +1868,58 @@ def do_status() -> int:
 
 
 def _load_nest_config() -> dict:
-    """加载 config/nest.json 配置"""
-    import json
+    """加载 config/nest.json 配置（统一入口 peng.nest.config）
 
-    project_root = _get_project_root()
-    config_path = project_root / "config" / "nest.json"
+    * 主文件损坏但备份完好 → 已自动恢复，打印 [WARN]
+    * 损坏且无法恢复 → 打印 [ERROR]（含原因与修复指引）并返回空配置；
+      需要区分"损坏"与"没有实例"的命令（start/stop/restart/status）请用
+      _load_nest_config_or_report() 以返回非 0 退出码。
+    """
+    try:
+        config = load_nest_config(_get_project_root())
+    except NestConfigError as e:
+        _safe_print(f"[ERROR] {e}", file=sys.stderr)
+        return {"instances": {}}
+    notice = take_recovery_notice()
+    if notice:
+        _safe_print(f"[WARN] {notice}", file=sys.stderr)
+    return config
 
-    if config_path.exists():
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
 
-    # 默认配置
-    return {"instances": {}}
+def _load_nest_config_or_report() -> dict | None:
+    """加载 nest.json；损坏且无法恢复时打印 [ERROR] 并返回 None（调用方应 return 1）
+
+    绝不把"文件损坏"伪装成"没有配置任何实例"（事务#3767）。
+    """
+    try:
+        config = load_nest_config(_get_project_root())
+    except NestConfigError as e:
+        _safe_print(f"[ERROR] {e}", file=sys.stderr)
+        return None
+    notice = take_recovery_notice()
+    if notice:
+        _safe_print(f"[WARN] {notice}", file=sys.stderr)
+    return config
+
+
+def _load_nest_config_for_rebuild() -> dict:
+    """加载 nest.json 供写回；损坏且无法恢复时打印 [WARN] 并返回空配置
+
+    用于 nest install / uninstall / default 等用户明确要求改写配置的路径：
+    损坏文件已无任何可读信息，按全新配置重建是唯一合理的恢复方式。
+    """
+    try:
+        config = load_nest_config(_get_project_root())
+    except NestConfigError as e:
+        _safe_print(
+            f"[WARN] {e}\n[WARN] 将以全新配置覆盖重建 {nest_config_path(_get_project_root())}",
+            file=sys.stderr,
+        )
+        return {"instances": {}}
+    notice = take_recovery_notice()
+    if notice:
+        _safe_print(f"[WARN] {notice}", file=sys.stderr)
+    return config
 
 
 def _valid_instance_names(config: dict) -> list[str]:
