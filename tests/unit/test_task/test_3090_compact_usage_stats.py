@@ -9,6 +9,7 @@
 5. 有调用但结果消息缺失（上下文消息被删）时兜底列出
 6. 无 compact 调用时返回空列表
 7. 非 compact 工具（如 read）的调用与结果不参与统计
+8. 事务#3765：统计项附寻址方式 mode / force；section 按寻址方式分类汇总，不逐条列出使用记录
 """
 from __future__ import annotations
 
@@ -67,6 +68,8 @@ class TestCompactUsageStats:
         assert stats == [
             {
                 "id": "1001",
+                "mode": "id",
+                "force": False,
                 "ok": True,
                 "orig": 2728,
                 "new": 227,
@@ -100,15 +103,22 @@ class TestCompactUsageStats:
             _tool_result("call_2", "compact", noop_msg),
         ]
         stats = _compact_usage_stats(msgs)
-        assert stats[0] == {"id": "clear_thinking", "ok": True, "orig": 600, "new": 0, "message": "[2026-12-22 11:30:07] " + ok_msg}
-        assert stats[1] == {"id": "clear_thinking", "ok": True, "orig": 0, "new": 0, "message": noop_msg, "noop": True}
+        clr = {"mode": "clear_thinking", "force": False, "ok": True, "new": 0}
+        assert stats[0] == {"id": "clear_thinking", "orig": 600, "message": "[2026-12-22 11:30:07] " + ok_msg, **clr}
+        assert stats[1] == {"id": "clear_thinking", "orig": 0, "message": noop_msg, "noop": True, **clr}
 
-    def test_section_html_lists_all_records(self):
-        """事务#3679（风主#17314）：统计 section 列出全部使用记录（含 clear_thinking），总计含 clear_thinking 次数/清空字符"""
+    def test_section_html_categorized_summary(self):
+        """事务#3765（风主#17387）：统计 section 不逐条列出使用记录，按寻址方式分类汇总 + 失败原因汇总"""
         from peng.cli._task_impl import _compact_stats_section_html
 
         ok_msg = "已精简：id 1001 对应的工具返回结果，从2728字符精简到227字符。"
+        ok_force_msg = (
+            "已精简：id 1002 对应的工具返回结果，从1000字符精简到10字符"
+            "（force强制精简：位于1次迭代窗口之外（偏移2次迭代），该位置之后的上下文前缀缓存已失效）。"
+        )
         err = "错误：id#1000 对应的工具结果不在最近3次迭代精简窗口内（消息#3），禁止跨迭代清理。"
+        ts_ok_msg = "已精简：[2026-12-22 10:00:01] thinking消息（消息#1），从1520字符精简到35字符。"
+        ts_err_msg = "错误：未找到时间戳 [2026-12-22 10:00:20] 开头的output消息。"
         clear_msg = "已清空全部历史思考内容：130 条 assistant 消息的 reasoning_content，从464323字符清空到0字符。"
         noop_msg = "历史中无需清空的思考内容（assistant 消息均无 reasoning_content 或已清空）。"
         stats = _compact_usage_stats(
@@ -121,41 +131,84 @@ class TestCompactUsageStats:
                 _tool_result("c3", "compact", clear_msg),
                 _assistant_tool_calls(("c4", "compact", '{"clear_thinking": true}')),
                 _tool_result("c4", "compact", noop_msg),
+                _assistant_tool_calls(("c5", "compact", '{"id": "1002", "replace": "x", "force": true}')),
+                _tool_result("c5", "compact", ok_force_msg),
+                _assistant_tool_calls(("c6", "compact", '{"ts": "2026-12-22 10:00:01", "part": "thinking", "replace": "x"}')),
+                _tool_result("c6", "compact", ts_ok_msg),
+                _assistant_tool_calls(("c7", "compact", '{"ts": "2026-12-22 10:00:20", "part": "output", "replace": "x"}')),
+                _tool_result("c7", "compact", ts_err_msg),
+                _assistant_tool_calls(("c8", "compact", "bad json")),  # 结果缺失 + 参数缺失
             ]
         )
-        html = _compact_stats_section_html(stats)
-        assert "共4次调用：成功3次，失败1次" in html
-        assert "其中 clear_thinking 2 次（单独列出）" in html
-        assert "累计从467,051字符精简到227字符" in html  # 2728 + 464323
-        # 两张表：精简记录（id/ts）2 条 + clear_thinking 记录 2 条，前者在前
-        assert html.count('<tr><td style="text-align:center">') == 4
-        i_tbl = html.index("精简记录（按 id / ts+part 寻址）")
-        i_clr = html.index("clear_thinking 清空历史思考记录（2 次，清空 464,323 字符）")
-        assert i_tbl < i_clr
-        tbl, clr = html[:i_clr], html[i_clr:]
-        assert "<code>1001</code>" in tbl and "<code>1000</code>" in tbl and "clear_thinking" not in tbl.split("<table")[1]
-        assert "2,728 → 227（节省 2,501）" in tbl
-        assert clr.count('<tr><td style="text-align:center">') == 2
-        assert "清空 464,323 字符" in clr and "无需清空（历史已无思考内容）" in clr
-        assert "<code>" not in clr  # clear_thinking 表无"目标"列
-        assert "超出迭代窗口" in html and "失败原因汇总" in html
-        # 返回消息截断显示，悬停 title 为转义后的全文
-        assert 'title="已清空全部历史思考内容' in html
-        # 文案中的引号/尖括号被转义
-        stats_x = [
-            {
-                "id": 'a"<b>',
-                "ok": False,
-                "orig": 0,
-                "new": 0,
-                "message": 'x"<y>',
-                "reason": "其他失败",
-                "offset": 0,
-                "chars": 0,
-            }
+        assert [(s["mode"], s["ok"], s["force"]) for s in stats] == [
+            ("id", True, False),
+            ("id", False, False),
+            ("clear_thinking", True, False),
+            ("clear_thinking", True, False),
+            ("id", True, True),
+            ("ts", True, False),
+            ("ts", False, False),
+            ("", False, False),
         ]
-        html_x = _compact_stats_section_html(stats_x)
-        assert '<code>a"&lt;b&gt;</code>' in html_x and 'title="x&quot;&lt;y&gt;"' in html_x
+        html = _compact_stats_section_html(stats)
+        # 标题总计：成功 5（id 2 + ts 1 + clear 2），字符累计 2728+1000+1520+464323 → 227+10+35+0
+        assert "共8次调用：成功5次，失败3次" in html
+        assert "累计从469,571字符精简到272字符，节省469,299字符" in html
+        assert "其中 clear_thinking 2 次" in html
+        # 不逐条列出：无记录行、无返回消息 title、无目标 code、无逐条表标题
+        assert "<code>" not in html and 'title="' not in html
+        assert "精简记录" not in html and "清空历史思考记录" not in html
+        # 分类汇总表在前，失败原因汇总在后
+        i_sum = html.index("分类汇总")
+        i_fail = html.index("失败原因汇总")
+        assert i_sum < i_fail
+        tbl = html[i_sum:i_fail]
+        labels = ["按 id 寻址（工具结果）", "按 ts+part 寻址（任意消息）", "clear_thinking 清空历史思考", "参数缺失/未识别"]
+        pos = [tbl.index(label) for label in labels]
+        assert pos == sorted(pos)
+        NC = '<td style="text-align:right;white-space:nowrap">'
+        assert f'<tr><th>按 id 寻址（工具结果）</th>{NC}3</td>{NC}2（force 强制 1 次）</td>{NC}1</td>{NC}3,728</td>{NC}237</td>{NC}3,491</td></tr>' in tbl
+        assert f'<tr><th>按 ts+part 寻址（任意消息）</th>{NC}2</td>{NC}1</td>{NC}1</td>{NC}1,520</td>{NC}35</td>{NC}1,485</td></tr>' in tbl
+        assert f'<tr><th>clear_thinking 清空历史思考</th>{NC}2</td>{NC}2（无需清空 1 次）</td>{NC}0</td>{NC}464,323</td>{NC}0</td>{NC}464,323</td></tr>' in tbl
+        assert f'<tr><th>参数缺失/未识别</th>{NC}1</td>{NC}0</td>{NC}1</td>{NC}-</td>{NC}-</td>{NC}-</td></tr>' in tbl
+        assert f'<tr><th>合计</th>{NC}8</td>{NC}5</td>{NC}3</td>{NC}469,571</td>{NC}272</td>{NC}469,299</td></tr>' in tbl
+        fail_tbl = html[i_fail:]
+        assert "<tr><th>超出迭代窗口</th><td>1次</td>" in fail_tbl
+        assert "<tr><th>ts未找到</th><td>1次</td>" in fail_tbl
+        assert "<tr><th>结果缺失</th><td>1次</td>" in fail_tbl
+        # 失败原因文案中的尖括号被转义（_h 为文本节点转义，引号无需转义；现无属性列故不再有 title）
+        html_x = _compact_stats_section_html(
+            [
+                {
+                    "id": 'a"<b>',
+                    "mode": "",
+                    "force": False,
+                    "ok": False,
+                    "orig": 0,
+                    "new": 0,
+                    "message": 'x"<y>',
+                    "reason": '其他失败"<r>',
+                    "offset": 0,
+                    "chars": 0,
+                }
+            ]
+        )
+        assert "<th>其他失败\"&lt;r&gt;</th>" in html_x
+        assert "a\"" not in html_x and "<b>" not in html_x  # id/返回消息不再出现在页面中
+        assert "共1次调用：成功0次，失败1次" in html_x and "累计从" not in html_x
+
+    def test_mode_inferred_from_error_text(self):
+        """事务#3765：参数缺失时按错误文案兜底判定寻址方式（id#xxxx → id；未找到时间戳 → ts）"""
+        msgs = [
+            _assistant_tool_calls(("c1", "compact", '{"replace": "x"}')),
+            _tool_result("c1", "compact", "错误：id#1234 未找到。"),
+            _assistant_tool_calls(("c2", "compact", "bad json")),
+            _tool_result("c2", "compact", "错误：未找到时间戳 [2026-12-22 10:00:20] 开头的output消息。"),
+        ]
+        stats = _compact_usage_stats(msgs)
+        assert stats[0]["mode"] == "id" and stats[0]["id"] == "1234" and stats[0]["reason"] == "id未找到"
+        assert stats[1]["mode"] == "ts" and stats[1]["id"] == "" and stats[1]["reason"] == "ts未找到"
+
 
     def test_failed_call_id_from_arguments(self):
         """失败调用：id 取自调用参数（优先于错误消息文本）"""
@@ -165,9 +218,20 @@ class TestCompactUsageStats:
             _tool_result("call_1", "compact", err),
         ]
         stats = _compact_usage_stats(msgs)
-        # 🔧 事务#3214：失败项附带 reason/offset/chars
+        # 🔧 事务#3214：失败项附带 reason/offset/chars；🔧 事务#3765：附 mode/force
         assert stats == [
-            {"id": "1000", "ok": False, "orig": 0, "new": 0, "message": err, "reason": "超出迭代窗口", "offset": 0, "chars": 0}
+            {
+                "id": "1000",
+                "mode": "id",
+                "force": False,
+                "ok": False,
+                "orig": 0,
+                "new": 0,
+                "message": err,
+                "reason": "超出迭代窗口",
+                "offset": 0,
+                "chars": 0,
+            }
         ]
 
     def test_failed_call_id_from_error_text(self):
@@ -179,6 +243,7 @@ class TestCompactUsageStats:
         stats = _compact_usage_stats(msgs)
         assert stats[0]["id"] == "1234"
         assert stats[0]["ok"] is False
+        assert stats[0]["mode"] == "id"  # 事务#3765：由错误文案 id#xxxx 兜底判定寻址方式
 
     def test_multimodal_content(self):
         """多模态 content（list 带 text part）的结果消息解析"""
@@ -193,6 +258,8 @@ class TestCompactUsageStats:
         stats = _compact_usage_stats(msgs)
         assert stats[0] == {
             "id": "1012",
+            "mode": "id",
+            "force": False,
             "ok": True,
             "orig": 1119,
             "new": 185,
@@ -220,17 +287,39 @@ class TestCompactUsageStats:
         ]
         stats = _compact_usage_stats(msgs)
         assert stats == [
-            {"id": "1042", "ok": False, "orig": 0, "new": 0, "message": "", "reason": "结果缺失", "offset": 0, "chars": 0}
+            {
+                "id": "1042",
+                "mode": "id",
+                "force": False,
+                "ok": False,
+                "orig": 0,
+                "new": 0,
+                "message": "",
+                "reason": "结果缺失",
+                "offset": 0,
+                "chars": 0,
+            }
         ]
 
     def test_bad_arguments_json(self):
-        """arguments 为非法 JSON 时容错：id 为空串，不抛异常"""
+        """arguments 为非法 JSON 时容错：id 为空串、寻址方式未知，不抛异常"""
         msgs = [
             _assistant_tool_calls(("call_1", "compact", "bad json")),
         ]
         stats = _compact_usage_stats(msgs)
         assert stats == [
-            {"id": "", "ok": False, "orig": 0, "new": 0, "message": "", "reason": "结果缺失", "offset": 0, "chars": 0}
+            {
+                "id": "",
+                "mode": "",
+                "force": False,
+                "ok": False,
+                "orig": 0,
+                "new": 0,
+                "message": "",
+                "reason": "结果缺失",
+                "offset": 0,
+                "chars": 0,
+            }
         ]
 
     def test_order_follows_message_flow(self):
@@ -269,7 +358,8 @@ class TestCompactUsageStats:
         assert len(stats) == 3
         assert stats[0]["ok"] is True and stats[0]["orig"] == 2728
         assert stats[1]["ok"] is False and stats[1]["id"] == "1000"
-        assert stats[2] == {"id": "1042", "ok": False, "orig": 0, "new": 0, "message": "", "reason": "结果缺失", "offset": 0, "chars": 0}
+        assert stats[2]["ok"] is False and stats[2]["id"] == "1042" and stats[2]["mode"] == "id"
+        assert stats[2]["reason"] == "结果缺失" and stats[2]["message"] == ""
 
     def test_force_cross_iteration_message_contract(self, monkeypatch):
         """事务#3653：compact_by_id(force=True) 真实产出的消息与统计解析契约兼容
@@ -309,7 +399,9 @@ class TestCompactUsageStats:
         assert len(stats) == 2
         assert stats[0]["ok"] is False and stats[0]["reason"] == "超出迭代窗口"
         assert stats[0]["offset"] == 2 and stats[0]["chars"] == orig_len
+        assert stats[0]["force"] is False and stats[0]["mode"] == "id"
         assert stats[1]["ok"] is True and stats[1]["orig"] == orig_len and stats[1]["new"] == 2
+        assert stats[1]["force"] is True  # 事务#3765：force 强制精简调用被识别
 
 
     def test_ts_mode_success_parse_and_args_id(self):
@@ -332,7 +424,16 @@ class TestCompactUsageStats:
             _tool_result("call_2", "compact", err_msg),
         ]
         stats = _compact_usage_stats(msgs)
-        assert stats[0] == {"id": "2026-12-22 10:00:01", "ok": True, "orig": 1520, "new": 35, "message": ok_msg}
-        assert stats[1]["ok"] is False and stats[1]["id"] == "2026-12-22 10:00:20"
-        assert stats[1]["reason"] == "id未找到"
+        assert stats[0] == {
+            "id": "2026-12-22 10:00:01",
+            "mode": "ts",
+            "force": True,
+            "ok": True,
+            "orig": 1520,
+            "new": 35,
+            "message": ok_msg,
+        }
+        assert stats[1]["ok"] is False and stats[1]["id"] == "2026-12-22 10:00:20" and stats[1]["mode"] == "ts"
+        # 🔧 事务#3765：ts 寻址的未找到错误归类为 ts未找到（原误归 id未找到）
+        assert stats[1]["reason"] == "ts未找到"
 

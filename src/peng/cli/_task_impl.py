@@ -1084,26 +1084,42 @@ _COMPACT_OK_CLEAR_RE = re.compile(r"已清空全部历史思考内容：(\d+) �
 _COMPACT_NOOP_CLEAR_RE = re.compile(r"历史中无需清空的思考内容")
 # compact工具失败消息中的id格式（"id#xxxx"，#用于避免构成marker子串被误精简）
 _COMPACT_ERR_ID_RE = re.compile(r"id#(\d+)")
+# 🔧 事务#3765（风主#17387）：分类统计——按寻址方式分类。优先级与 CompactTool.execute 一致：
+# clear_thinking → ts → id；"" 为参数缺失/非法 JSON（无法判定寻址方式）
+_COMPACT_MODE_ORDER: Final = ("id", "ts", "clear_thinking", "")
+_COMPACT_MODE_LABELS: Final = {
+    "id": "按 id 寻址（工具结果）",
+    "ts": "按 ts+part 寻址（任意消息）",
+    "clear_thinking": "clear_thinking 清空历史思考",
+    "": "参数缺失/未识别",
+}
+
+
+def _truthy_arg(value: Any) -> bool:
+    """工具布尔参数归一（与 MessageHistory._is_truthy_arg 一致：模型偶尔以字符串传 "true"/"1"）"""
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
 
 
 def _compact_usage_stats(messages: list[Any]) -> list[dict]:
     """统计上下文中 compact 工具的调用使用情况（事务#3090，供事务详情页展示）
 
-    扫描上下文消息：assistant 消息 tool_calls 中 name=compact 的调用（提取参数id），
+    扫描上下文消息：assistant 消息 tool_calls 中 name=compact 的调用（提取参数id/ts/force），
     配对 role=tool 且 name=compact 的结果消息，解析每次调用的成败与字符变化。
 
     Returns:
         按消息流顺序的统计列表，每项：
-        {"id": str, "ok": bool, "orig": int, "new": int, "message": str}
+        {"id": str, "mode": str, "force": bool, "ok": bool, "orig": int, "new": int, "message": str}
+        - id: 工具结果id / ts / "clear_thinking"
+        - mode（事务#3765）: 寻址方式 "id" / "ts" / "clear_thinking" / ""（参数缺失），供分类汇总
+        - force: 调用参数 force 归一值（强制精简）
         - ok=True: 成功精简，orig/new 为精简前/后字符数，message 为工具返回原文
-          （id 为工具结果id / ts / "clear_thinking"；clear_thinking 时 orig=清空的思考字符数、new=0；
-          历史已无思考的空操作另含 "noop": True）
+          （clear_thinking 时 orig=清空的思考字符数、new=0；历史已无思考的空操作另含 "noop": True）
         - ok=False: 失败调用，message 为错误原文；结果消息缺失时 message 为空串；
           另含 reason/offset/chars（事务#3214：失败原因、迭代偏移量、未compact字符数）
     """
     import json
 
-    call_ids: dict[str, str] = {}  # tool_call_id -> compact调用参数id
+    call_meta: dict[str, dict] = {}  # tool_call_id -> {"id": str, "mode": str, "force": bool}
     call_order: list[str] = []
     for msg in messages:
         if not isinstance(msg, dict) or msg.get("role") != "assistant" or not msg.get("tool_calls"):
@@ -1114,29 +1130,28 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
                 continue
             tcid = str(tc.get("id") or "")
             raw_args = fn.get("arguments", "")
+            meta = {"id": "", "mode": "", "force": False}
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                # 🔧 事务#3653：ts+part 寻址时以 ts 作为统计项标识
-                # 🔧 事务#3679：clear_thinking=true 时标识为 clear_thinking（无 id/ts）
-                if isinstance(args, dict) and str(args.get("clear_thinking")).strip().lower() in (
-                    "true",
-                    "1",
-                    "yes",
-                    "on",
-                ):
-                    compact_id = "clear_thinking"
-                else:
-                    compact_id = (
-                        str(args.get("id") or args.get("ts") or "")
-                        if isinstance(args, dict)
-                        else ""
-                    )
+                if isinstance(args, dict):
+                    meta["force"] = _truthy_arg(args.get("force"))
+                    if _truthy_arg(args.get("clear_thinking")):
+                        # 🔧 事务#3679：clear_thinking=true 时标识为 clear_thinking（无 id/ts）
+                        meta["id"] = meta["mode"] = "clear_thinking"
+                    elif str(args.get("ts") or "").strip():
+                        # 🔧 事务#3653：ts+part 寻址时以 ts 作为统计项标识
+                        meta["id"] = str(args["ts"]).strip()
+                        meta["mode"] = "ts"
+                    elif str(args.get("id") or "").strip():
+                        meta["id"] = str(args["id"]).strip()
+                        meta["mode"] = "id"
             except Exception:
-                compact_id = ""
-            call_ids[tcid] = compact_id
+                pass
+            call_meta[tcid] = meta
             call_order.append(tcid)
-    if not call_ids:
+    if not call_meta:
         return []
+
 
     stats: list[dict] = []
     seen: set[str] = set()
@@ -1144,38 +1159,38 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
         if not isinstance(msg, dict) or msg.get("role") != "tool" or msg.get("name") != "compact":
             continue
         tcid = str(msg.get("tool_call_id") or "")
+        meta = call_meta.get(tcid) or {"id": "", "mode": "", "force": False}
         seen.add(tcid)
         content = _content_to_text(msg.get("content"))
         m = _COMPACT_OK_RE.search(content)
         if m:
-            ok_stat = {"id": m.group(1), "orig": int(m.group(2)), "new": int(m.group(3))}
+            # 成功消息的实际寻址方式即工具真实执行方式，优先于调用参数
+            ok_stat = {"id": m.group(1), "mode": "id", "orig": int(m.group(2)), "new": int(m.group(3))}
         else:
             # 🔧 事务#3653：ts+part 寻址的成功消息
             tm = _COMPACT_OK_TS_RE.search(content)
             if tm:
-                ok_stat = {"id": tm.group(1), "orig": int(tm.group(3)), "new": int(tm.group(4))}
+                ok_stat = {"id": tm.group(1), "mode": "ts", "orig": int(tm.group(3)), "new": int(tm.group(4))}
             else:
                 # 🔧 事务#3679：clear_thinking 清空全部历史思考的成功消息（清空条数不展示，orig=清空字符数）
                 cm = _COMPACT_OK_CLEAR_RE.search(content)
                 if cm:
                     ok_stat = {
-                        "id": call_ids.get(tcid) or "clear_thinking",
+                        "id": "clear_thinking",
+                        "mode": "clear_thinking",
                         "orig": int(cm.group(2)),
                         "new": int(cm.group(3)),
                     }
                 elif _COMPACT_NOOP_CLEAR_RE.search(content):
                     # 🔧 事务#3679（风主#17314）：clear_thinking 时历史已无思考 → 空操作，计为成功（0 字符）
-                    ok_stat = {
-                        "id": call_ids.get(tcid) or "clear_thinking",
-                        "orig": 0,
-                        "new": 0,
-                        "noop": True,
-                    }
+                    ok_stat = {"id": "clear_thinking", "mode": "clear_thinking", "orig": 0, "new": 0, "noop": True}
                 else:
                     ok_stat = None
         if ok_stat:
             item = {
                 "id": ok_stat["id"],
+                "mode": ok_stat["mode"],
+                "force": meta["force"],
                 "ok": True,
                 "orig": ok_stat["orig"],
                 "new": ok_stat["new"],
@@ -1186,10 +1201,14 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
             stats.append(item)
             continue
         em = _COMPACT_ERR_ID_RE.search(content)
-        cid = call_ids.get(tcid, "") or (em.group(1) if em else "")
+        cid = meta["id"] or (em.group(1) if em else "")
+        # 失败调用：寻址方式取调用参数；参数缺失时按错误文案兜底（id#xxxx → id；未找到时间戳 → ts）
+        mode = meta["mode"] or ("id" if em else ("ts" if "未找到时间戳" in content else ""))
         stats.append(
             {
                 "id": cid,
+                "mode": mode,
+                "force": meta["force"],
                 "ok": False,
                 "orig": 0,
                 "new": 0,
@@ -1197,12 +1216,15 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
                 **_classify_compact_failure(content),
             }
         )
-    # 有调用但结果消息缺失（如上下文消息被删除）时兜底列出
+    # 有调用但结果消息缺失（如上下文消息被删除）时兜底计入失败
     for tcid in call_order:
         if tcid not in seen:
+            meta = call_meta.get(tcid) or {"id": "", "mode": "", "force": False}
             stats.append(
                 {
-                    "id": call_ids.get(tcid, ""),
+                    "id": meta["id"],
+                    "mode": meta["mode"],
+                    "force": meta["force"],
                     "ok": False,
                     "orig": 0,
                     "new": 0,
@@ -1211,6 +1233,7 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
                 }
             )
     return stats
+
 
 
 # compact失败原因分类正则（事务#3214）：从错误消息文本提取原因/偏移/未compact字符数
@@ -1235,6 +1258,9 @@ def _classify_compact_failure(content: str) -> dict:
             "offset": int(off_m.group(1)) if off_m else 0,
             "chars": int(ch_m.group(1)) if ch_m else 0,
         }
+    if "未找到时间戳" in content:
+        # 🔧 事务#3765：ts+part 寻址的未找到错误单独归类（原归入"id未找到"会误导）
+        return {"reason": "ts未找到", "offset": 0, "chars": 0}
     if "未找到" in content:
         return {"reason": "id未找到", "offset": 0, "chars": 0}
     if "id必须为4位数字" in content:
@@ -1342,82 +1368,65 @@ def _context_thinking_ratio(messages: list) -> int | None:
 
 
 def _compact_stats_section_html(compact_stats: list[dict]) -> str:
-    """渲染"🧹 compact使用统计" section：总计 + 精简记录（id/ts）+ clear_thinking 记录（单独列出）+ 失败原因汇总
+    """渲染"🧹 compact使用统计" section：分类汇总表 + 失败原因汇总表（不逐条列出使用记录）
 
     🔧 事务#3090：compact 工具使用统计（列在当前上下文下方）。
     🔧 事务#3214：按失败原因分组列出次数/未compact字符数/最大偏移。
-    🔧 事务#3679（风主#17314）：不再只显示总计——按消息流顺序列出每次调用：目标
-    （工具结果 id / ts）、结果、字符变化、失败原因、返回消息（截断，悬停看全文）。
-    🔧 事务#3679（风主#17315）：clear_thinking 调用单独列出为独立表格（清空字符/无需清空/返回消息）。
+    🔧 事务#3679（风主#17314/#17315）：曾按消息流顺序逐条列出每次调用及 clear_thinking 记录。
+    🔧 事务#3765（风主#17387）：不再逐条列出使用记录——改为按寻址方式分类汇总
+    （调用/成功/失败/精简前后字符/节省；成功列标注 force 强制、无需清空次数），失败原因汇总保留。
 
     Args:
         compact_stats: _compact_usage_stats 的返回列表（非空）
     """
-    ok_count = sum(1 for s in compact_stats if s["ok"])
-    fail_count = len(compact_stats) - ok_count
-    total_orig = sum(s["orig"] for s in compact_stats)
-    total_new = sum(s["new"] for s in compact_stats)
-    clear_calls = [s for s in compact_stats if s["id"] == "clear_thinking"]
-    clear_ok = [s for s in clear_calls if s["ok"] and not s.get("noop")]
-    summary = f"共{len(compact_stats)}次调用：成功{ok_count}次，失败{fail_count}次"
-    if ok_count:
-        summary += (
-            f"；累计从{total_orig:,}字符精简到{total_new:,}字符，节省{total_orig - total_new:,}字符"
-        )
-    if clear_calls:
-        summary += f"；其中 clear_thinking {len(clear_calls)} 次（单独列出）"
 
-    def _msg_cell(s: dict) -> str:
-        msg = s["message"]
-        short = msg if len(msg) <= 110 else msg[:110] + "…"
-        return (
-            f'<td style="max-width:520px;white-space:normal;font-size:0.8rem;color:#8b949e" '
-            f'title="{_html_module.escape(msg, quote=True)}">{_h(short)}</td>'
-        )
+    def _num(n: int) -> str:
+        return f"{n:,}"
 
-    def _reason(s: dict) -> str:
-        off = s.get("offset", 0)
-        return s.get("reason", "其他失败") + (f"（偏移{off}次迭代）" if off else "")
-
-    # ① 精简记录（按 id / ts+part 寻址）——按消息流顺序
-    rows = []
-    for i, s in enumerate((x for x in compact_stats if x["id"] != "clear_thinking"), 1):
-        if s["ok"]:
-            result, reason = "✅", "-"
-            change = f"{s['orig']:,} → {s['new']:,}（节省 {s['orig'] - s['new']:,}）"
+    # ① 分类汇总：按寻址方式（id / ts+part / clear_thinking / 参数缺失），顺序同 _COMPACT_MODE_ORDER
+    num_cell = 'style="text-align:right;white-space:nowrap"'
+    rows: list[str] = []
+    tot_n = tot_ok = tot_orig = tot_new = 0
+    for mode in _COMPACT_MODE_ORDER:
+        items = [s for s in compact_stats if s.get("mode", "") == mode]
+        if not items:
+            continue
+        ok_items = [s for s in items if s["ok"]]
+        n_ok = len(ok_items)
+        orig = sum(s["orig"] for s in ok_items)
+        new = sum(s["new"] for s in ok_items)
+        note = ""
+        if mode == "clear_thinking":
+            noop = sum(1 for s in ok_items if s.get("noop"))
+            if noop:
+                note = f"（无需清空 {noop} 次）"
         else:
-            result, change, reason = "❌", "-", _reason(s)
+            forced = sum(1 for s in items if s.get("force"))
+            if forced:
+                note = f"（force 强制 {forced} 次）"
+        chars_fmt = "{:,}" if ok_items else "-"  # 无成功调用时字符列显示 "-"
         rows.append(
-            f'<tr><td style="text-align:center">{i}</td><td><code>{_h(s["id"] or "-")}</code></td>'
-            f'<td style="text-align:center">{result}</td><td style="white-space:nowrap">{change}</td>'
-            f"<td>{_h(reason)}</td>{_msg_cell(s)}</tr>"
+            f"<tr><th>{_h(_COMPACT_MODE_LABELS[mode])}</th>"
+            f'<td {num_cell}>{len(items)}</td><td {num_cell}>{n_ok}{note}</td>'
+            f'<td {num_cell}>{len(items) - n_ok}</td><td {num_cell}>{chars_fmt.format(orig)}</td>'
+            f'<td {num_cell}>{chars_fmt.format(new)}</td><td {num_cell}>{chars_fmt.format(orig - new)}</td></tr>'
         )
+        tot_n += len(items)
+        tot_ok += n_ok
+        tot_orig += orig
+        tot_new += new
     html = (
-        '<div style="font-weight:600;margin-bottom:4px">精简记录（按 id / ts+part 寻址）</div>'
-        '<table class="kv-table"><tr><th>#</th><th>目标</th><th>结果</th><th>字符变化</th>'
-        "<th>失败原因</th><th>返回消息</th></tr>" + "".join(rows) + "</table>"
+        '<div style="font-weight:600;margin-bottom:4px">分类汇总</div>'
+        '<table class="kv-table"><tr><th>分类</th><th>调用</th><th>成功</th><th>失败</th>'
+        "<th>精简前字符</th><th>精简后字符</th><th>节省字符</th></tr>"
+        + "".join(rows)
+        + f"<tr><th>合计</th><td {num_cell}>{tot_n}</td><td {num_cell}>{tot_ok}</td>"
+        f'<td {num_cell}>{tot_n - tot_ok}</td><td {num_cell}>{_num(tot_orig)}</td>'
+        f'<td {num_cell}>{_num(tot_new)}</td><td {num_cell}>{_num(tot_orig - tot_new)}</td></tr></table>'
     )
-    # ② clear_thinking 清空历史思考记录——单独列出（风主#17315）
-    if clear_calls:
-        crows = []
-        for i, s in enumerate(clear_calls, 1):
-            if s["ok"]:
-                result, reason = "✅", "-"
-                change = "无需清空（历史已无思考内容）" if s.get("noop") else f"清空 {s['orig']:,} 字符"
-            else:
-                result, change, reason = "❌", "-", _reason(s)
-            crows.append(
-                f'<tr><td style="text-align:center">{i}</td><td style="text-align:center">{result}</td>'
-                f'<td style="white-space:nowrap">{change}</td><td>{_h(reason)}</td>{_msg_cell(s)}</tr>'
-            )
-        html += (
-            '<div style="font-weight:600;margin:10px 0 4px">clear_thinking 清空历史思考记录'
-            f'（{len(clear_calls)} 次，清空 {sum(s["orig"] for s in clear_ok):,} 字符）</div>'
-            '<table class="kv-table"><tr><th>#</th><th>结果</th><th>清空思考</th>'
-            "<th>失败原因</th><th>返回消息（含精简后上下文与提醒标记状态）</th></tr>"
-            + "".join(crows)
-            + "</table>"
-        )
+
+    # ② 失败原因汇总（事务#3214）
+    fail_count = tot_n - tot_ok
     if fail_count:
         groups: dict[str, dict] = {}
         for s in compact_stats:
@@ -1439,7 +1448,16 @@ def _compact_stats_section_html(compact_stats: list[dict]) -> str:
             '<table class="kv-table"><tr><th>失败原因</th><th>次数</th>'
             "<th>未compact字符数</th><th>最大偏移(迭代)</th></tr>" + frows + "</table>"
         )
+
+    # 标题总计
+    summary = f"共{tot_n}次调用：成功{tot_ok}次，失败{fail_count}次"
+    if tot_ok:
+        summary += f"；累计从{tot_orig:,}字符精简到{tot_new:,}字符，节省{tot_orig - tot_new:,}字符"
+    clear_n = sum(1 for s in compact_stats if s.get("mode") == "clear_thinking")
+    if clear_n:
+        summary += f"；其中 clear_thinking {clear_n} 次"
     return _section_html(f"🧹 compact使用统计 ({summary})", html)
+
 
 
 def render_task_detail_html(
@@ -1980,7 +1998,7 @@ def render_task_detail_html(
         </div>""")
 
         # ── compact使用统计（事务#3090）：统计compact工具调用情况，列在当前上下文下方 ──
-        # 🔧 事务#3679（风主#17314）：列出**全部**使用记录（含 clear_thinking），不再只显示总计
+        # 🔧 事务#3765（风主#17387）：按寻址方式分类汇总（不逐条列出使用记录）
         compact_stats = _compact_usage_stats(messages)
         if compact_stats:
             parts.append(_compact_stats_section_html(compact_stats))
