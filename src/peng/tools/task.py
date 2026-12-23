@@ -945,7 +945,7 @@ class TaskTool(Tool):
 6. 删除子事务：delete <id>
      示例：delete 5（递归删除事务#5及其所有子事务，树根事务不可删除）
 7. 列出所有未归档根事务：trees（无需参数）
-8. 显示事务输出文件：output <id> [--begin 行号] [--end 行号] [--head 行数] [--tail 行数] [--line-count] [--verbose（带时间戳的详细输出）]
+8. 显示事务输出文件：output <id> [--begin 行号] [--end 行号] [--head 行数] [--tail 行数] [--line-count] [--verbose（带时间戳的详细输出）] [--search 字符串或正则表达式]
       含回滚超链接的行会在行尾追加 [R<序号>] task rollback <事务ID> R<序号>（含回滚ID+完整回滚命令行，橙色）
       示例：output 2 --tail 10 --verbose（显示事务#2输出文件的后10行，带时间戳）
       示例：output 7 --line-count（只显示事务#7输出文件的总行数，不显示文件内容）
@@ -971,7 +971,7 @@ class TaskTool(Tool):
      示例：rollback 5 --list（列出事务#5全部可用回滚快照ID）
      示例：rollback 5 R12（回滚事务#5到快照R12，需确认）
      示例：rollback 5 R12 -y（跳过确认直接回滚）
-13. 查看、修改各类属性： nest  workdir 
+13. 查看、修改各类属性： nest  workdir context。 用-h查看帮助。
 14. 查看事务需遵守的开发规范：rules <id>
 
 注意：

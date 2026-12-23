@@ -592,6 +592,7 @@ class TaskManager(metaclass=MetaSingleton):
                 "progress": 0,
                 "error": "",
                 "result": "",
+                "info": "",
                 "context": new_context,
                 "report": "",
                 "heartbeat_at": datetime.now().isoformat(),
@@ -637,9 +638,7 @@ class TaskManager(metaclass=MetaSingleton):
                             loop,
                         )
                     else:
-                        self.db._notify_webui_via_http(
-                            "restarted", task_id, {"task_id": task_id}
-                        )
+                        self.db._notify_webui_via_http("restarted", task_id, {"task_id": task_id})
                 except Exception as e:
                     logger.debug(f"[restart_task] 广播 restarted 事件失败: {e}")
             info = ""
@@ -868,9 +867,7 @@ class TaskManager(metaclass=MetaSingleton):
 
             # 检查1：费用为负
             if total_cost < 0:
-                logger.warning(
-                    f"⚠️ [费用校验] 事务#{task_id} 累计费用为负: {total_cost:.6f}元"
-                )
+                logger.warning(f"⚠️ [费用校验] 事务#{task_id} 累计费用为负: {total_cost:.6f}元")
 
             # 检查2：breakdown费用之和 vs total_cost
             if breakdown:
