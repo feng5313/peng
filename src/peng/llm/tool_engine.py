@@ -2654,8 +2654,9 @@ class ToolExecutionEngine:
         # 🔧 事务#3679：最近一次 compact 提醒（首次/催促）所在迭代号；None=无待办。提醒后
         # compact_hint_nag_iterations 轮内模型未调用 clear_thinking 的 compact → 循环催促直到调用
         self._compact_hint_pending_iter: int | None = None
-        # 🔧 事务#3729：③待办——最近一次提醒/催促之后模型尚未成功 force 精简窗口外旧内容；
-        # None=无待办（已完成，或提醒时窗口外无任何可精简目标）。与②待办独立按 nag 轮催促
+        # 🔧 事务#3729：②待办（风主#17348 强制顺序：①checklist→②force 精简→③clear_thinking）——最近一次
+        # 提醒/催促之后模型尚未成功 force 精简窗口外旧内容；None=无待办（已完成，或提醒时窗口外无任何可精简
+        # 目标）。未结束时拒绝执行③ clear_thinking（_compact_clear_thinking_blocked），并与③待办独立按 nag 轮催促
         self._compact_force_pending_iter: int | None = None
 
         # 思考过载检测：跨迭代累积thinking字节数，超阈值且无有效编辑工作时强制关闭思考模式
@@ -5361,17 +5362,18 @@ class ToolExecutionEngine:
         # 先于超标判断（>100% 时同样需要该提醒）。
         # 🔧 风主#17298：比例可配（llm.compact_hint_high_ratio/low_ratio，默认0.8/0.6）
         # 🔧 事务#3679（风主#17302）：提醒要求模型 ①checklist 详细记录所有重要决策依据与结论
-        # ②compact(clear_thinking=true) 清空全部历史思考；提醒后 compact_hint_nag_iterations 轮内
+        # ③compact(clear_thinking=true) 清空全部历史思考（风主#17348：原②，与原③互换并强制顺序）；提醒后 compact_hint_nag_iterations 轮内
         # 未调用 → 循环催促直到调用为止（_compact_hint_pending_iter=最近提醒所在迭代，None=无待办）。
         # 🔧 事务#3695（风主#17316）："已提醒"标记的清除规则——上下文回落到 low 比例以下即清除
         # （无论通过何种精简：clear_thinking / id / ts+part），再次达 high 比例可再次提醒；
         # 带 clear_thinking 的 compact 执行后另按精简后上下文即时清除（_after_compact_clear_thinking），
         # 恢复历史时按"最后一条提醒之后模型是否已精简过"播种（_seed_compact_hint_state）。
-        # 当前 provider 不回传思考内容时：提醒中注明可跳过②，且不催促（清空不减少请求 token）。
-        # 🔧 事务#3729（风主#17345）：③（force 精简窗口外旧内容）此前从未被执行——引擎只跟踪②、
+        # 当前 provider 不回传思考内容时：提醒中注明可跳过③（clear_thinking），且不催促（清空不减少请求 token）。
+        # 🔧 事务#3729（风主#17345）：②（force 精简窗口外旧内容，原③）此前从未被执行——引擎只跟踪③、
         # 模型需全上下文扫描候选成本高。现提醒附带引擎生成的窗口外候选表（_compact_force_candidates），
-        # ③独立待办 _compact_force_pending_iter：窗口外有目标才设，force 精简成功后结束
-        # （_after_compact_force），催促按②③各自到期项拼接需求。
+        # ②独立待办 _compact_force_pending_iter：窗口外有目标才设，force 精简成功后结束
+        # （_after_compact_force），催促按②③各自到期项拼接需求（②在前）。
+        # 风主#17348 强制顺序：②待办未结束时拒绝执行③ clear_thinking（_compact_clear_thinking_blocked）。
         # getattr 容错：绕过 __init__ 手工构造的引擎（单测惯例）无该属性
         high_ratio, low_ratio = self._compact_hint_ratios()
         nag_iters = self._compact_hint_nag_iterations()
@@ -5406,8 +5408,8 @@ class ToolExecutionEngine:
         text: str | None = None
         if not shown and threshold > 0 and current >= threshold * high_ratio:
             self._compact_force_hint_shown = True
-            # 🔧 事务#3729：③候选表由引擎生成（窗口外带 id 的超长工具结果，按字符数降序），
-            # 窗口外无任何可精简目标时不设③待办（无可催促之事）
+            # 🔧 事务#3729：②候选表由引擎生成（窗口外带 id 的超长工具结果，按字符数降序），
+            # 窗口外无任何可精简目标时不设②待办（无可催促之事，③ clear_thinking 顺序门亦不设限）
             candidates, has_targets = self._compact_force_candidates(history)
             text = self._prompts.compact_force_hint.format(**fmt, candidates=candidates)
             if not keep_thinking:
@@ -5415,29 +5417,30 @@ class ToolExecutionEngine:
             self._compact_hint_pending_iter = self._iteration if keep_thinking else None
             self._compact_force_pending_iter = self._iteration if has_targets else None
         elif shown:
-            # 催促（事务#3679/#3729）：②（clear_thinking）与③（force 精简窗口外旧内容）各自按 nag_iters
-            # 轮判定到期，只拼接到期项的要求；两项各自在成功调用后结束待办（直到完成为止）
+            # 催促（事务#3679/#3729）：②（force 精简窗口外旧内容）与③（clear_thinking）各自按 nag_iters 轮
+            # 判定到期，只拼接到期项的要求（②在前，强制顺序）；两项各自在成功调用后结束待办（直到完成为止）
             demands: list[str] = []
             missing: list[str] = []
-            due_clear = pending_iter is not None and self._iteration - pending_iter >= nag_iters
             due_force = force_pending is not None and self._iteration - force_pending >= nag_iters
-            if due_clear:
-                self._compact_hint_pending_iter = self._iteration
-                missing.append("② compact(clear_thinking=true) 清空全部历史思考")
-                demands.append(self._prompts.compact_hint_nag_demand_clear_thinking)
+            due_clear = pending_iter is not None and self._iteration - pending_iter >= nag_iters
+            waited_iter = force_pending if due_force else pending_iter
             if due_force:
                 candidates, has_targets = self._compact_force_candidates(history)
                 if has_targets:
                     self._compact_force_pending_iter = self._iteration
-                    missing.append("③ compact(force=true) 精简迭代窗口外的旧内容")
+                    missing.append("② compact(force=true) 精简迭代窗口外的旧内容")
                     demands.append(
                         self._prompts.compact_hint_nag_demand_force.format(candidates=candidates)
                     )
                 else:
-                    # 恢复播种的③待办复核：窗口外已无任何可精简目标 → 结束待办，不催促
+                    # 恢复播种的②待办复核：窗口外已无任何可精简目标 → 结束待办，不催促
                     self._compact_force_pending_iter = None
+            if due_clear:
+                self._compact_hint_pending_iter = self._iteration
+                missing.append("③ compact(clear_thinking=true) 清空全部历史思考")
+                demands.append(self._prompts.compact_hint_nag_demand_clear_thinking)
             if demands:
-                waited = self._iteration - (pending_iter if due_clear else force_pending)  # type: ignore[operator]
+                waited = self._iteration - waited_iter  # type: ignore[operator]
                 logger.info(
                     f"[ToolEngine] 事务#{self._task_id} 提醒后{waited}轮迭代未完成：{'、'.join(missing)}，"
                     f"再次催促（当前 {current}/{threshold}）"
@@ -5479,16 +5482,17 @@ class ToolExecutionEngine:
                 )
                 self._last_context_tight_iter = self._iteration
 
-    # 🔧 事务#3729：③候选表最多列出的条数（窗口外带 id 的超长工具结果，按字符数降序）
+    # 🔧 事务#3729：②候选表最多列出的条数（窗口外带 id 的超长工具结果，按字符数降序）
     _COMPACT_FORCE_CANDIDATES_LIMIT = 10
     _COMPACT_ID_RE = re.compile(r"id (\d{4})")
     _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
     def _compact_force_candidates(self, history: MessageHistory) -> tuple[str, bool]:
-        """提醒③的候选表：迭代窗口外仍带 compact id 的超长工具结果，按字符数降序取前 N 条（事务#3729）
+        """提醒②的候选表：迭代窗口外仍带 compact id 的超长工具结果，按字符数降序取前 N 条（事务#3729）
 
-        根因：③要求模型自行全上下文扫描候选、判断"确定无用"并逐条写摘要，认知成本远高于②，
-        加之此前工具 schema 禁止为省空间用 force → 模型从不执行。引擎直接把候选列出来，模型只需挑选。
+        根因：force 精简步骤（原③，风主#17348 改为②）要求模型自行全上下文扫描候选、判断"确定无用"并
+        逐条写摘要，认知成本远高于 clear_thinking，加之此前工具 schema 禁止为省空间用 force → 模型从不执行。
+        引擎直接把候选列出来，模型只需挑选。
 
         窗口外语义与 compact_by_id 的 force 判定一致：窗口 = get_compact_window()，窗口外 = 消息索引
         < 窗口起点（无窗口时 = 当前迭代起点之前的全部）；当前迭代的结果不列（force 也不可精简）。
@@ -5547,7 +5551,7 @@ class ToolExecutionEngine:
         if n_old_outputs:
             text += (
                 f"\n另有 {n_old_outputs} 条窗口外 assistant 输出可按 ts+part=output 精简"
-                "（thinking 已由②整体清空，无需逐条处理）。"
+                "（thinking 已由③ clear_thinking 整体清空，无需逐条处理）。"
             )
         return text, bool(cands) or n_old_outputs > 0
 
@@ -5581,7 +5585,7 @@ class ToolExecutionEngine:
 
         Args:
             kind: "any"=任意 compact 调用（"已提醒"标记播种用：模型已精简过 → 可再次提醒）；
-                "clear_thinking"=仅统计 clear_thinking=true 的调用（②催促待办播种用）
+                "clear_thinking"=仅统计 clear_thinking=true 的调用（③催促待办播种用）
         """
         last_hint_idx = -1
         for i, m in enumerate(history._messages):
@@ -5611,9 +5615,9 @@ class ToolExecutionEngine:
             - "已提醒"标记：历史中有提醒标记，且最后一条提醒之后模型尚未调用过 compact → 视为已提醒；
               已精简过则清除，再次达 high 比例可再次提醒（事务#3695：提醒后大幅精简、重启恢复时
               上下文再次紧张，却因历史标记而不再提醒）
-            - ②催促待办：仍视为已提醒且模型尚未调用 clear_thinking（provider 回传思考时）→
+            - ③催促待办：仍视为已提醒且模型尚未调用 clear_thinking（provider 回传思考时）→
               自恢复起再给 nag 轮催促
-            - ③催促待办（事务#3729）：仍视为已提醒（最后一条提醒之后无任何 compact 调用）→
+            - ②催促待办（事务#3729，force 精简）：仍视为已提醒（最后一条提醒之后无任何 compact 调用）→
               自恢复起再给 nag 轮催促；窗口外是否仍有目标由 check 按候选表复核，无目标则结束待办。
               模型已精简过（任意 compact）则标记已清除、不播种，再次达 high 比例会重新完整提醒并重新设待办
         """
@@ -5674,7 +5678,7 @@ class ToolExecutionEngine:
         )
         if threshold > 0 and after < threshold * low_ratio:
             self._compact_force_hint_shown = False
-            self._compact_force_pending_iter = None  # 事务#3729：上下文已不紧张，③待办一并结束
+            self._compact_force_pending_iter = None  # 事务#3729：上下文已不紧张，②待办一并结束
             logger.info(
                 f"[ToolEngine] 事务#{self._task_id} clear_thinking 后上下文 {after}/{threshold} 低于"
                 f"{low_ratio:.0%}，清除提醒标记，再次达 high 比例可再次提醒"
@@ -5689,22 +5693,43 @@ class ToolExecutionEngine:
                 f"未低于 {low_ratio:.0%}，提醒标记保留"
             )
             tail = f"精简后上下文约 {after // 1024}K tokens{pct}，未低于压缩阈值的 {low_ratio:.0%}，提醒标记保留。"
-            # 🔧 事务#3729：②完成不等于提醒结束——③待办独立保留，明确告知模型继续执行
+            # 🔧 事务#3729：③完成不等于提醒结束——②待办独立保留（顺序门下通常已先完成②），明确告知继续执行
             if getattr(self, "_compact_force_pending_iter", None) is not None:
                 tail += (
-                    "②已完成；③仍未完成：请按候选表继续提交 compact(id=…, force=true, replace=精简后的摘要) "
+                    "③已完成；②仍未完成：请按候选表继续提交 compact(id=…, force=true, replace=精简后的摘要) "
                     "精简迭代窗口外的旧内容，完成前会再次催促。"
                 )
         if isinstance(result, str):
             return result + tail
         return result
 
-    def _after_compact_force(self, arguments: dict[str, Any], result: Any) -> Any:
-        """compact(force=true) 成功精简后的③待办处理（事务#3729）
+    def _compact_clear_thinking_blocked(self) -> str | None:
+        """③ clear_thinking 的顺序门（事务#3729，风主#17348：强制顺序①→②→③）
 
-        - 仅当 force=true 且结果以"已精简："开头（成功；失败/报错的调用不算完成③）时处理
-        - 结束③催促待办；②待办（clear_thinking）独立保留，二者互不替代
-        - 处于提醒周期内（"已提醒"或③待办中）时在结果末尾附上当前上下文估算与剩余待办
+        ②待办未结束（提醒后尚无成功的 force 精简）→ 返回拒绝说明（附候选表），_execute_tool 不执行
+        clear_thinking；无②待办（提醒周期外 / ②已完成）或复核后窗口外已无目标 → None，放行。
+        """
+        if getattr(self, "_compact_force_pending_iter", None) is None:
+            return None
+        candidates, has_targets = ("", False)
+        if self._history is not None:
+            candidates, has_targets = self._compact_force_candidates(self._history)
+        if not has_targets:
+            self._compact_force_pending_iter = None
+            return None
+        return (
+            "错误：请先完成②再执行③——提醒后尚未成功 force 精简任何迭代窗口外的旧内容。"
+            "请先对下列候选并发提交 compact(id=…, force=true, replace=精简后的摘要)"
+            "（窗口外 assistant 输出可按 ts+part=output），②完成后再调用 compact(clear_thinking=true)：\n"
+            + candidates
+        )
+
+    def _after_compact_force(self, arguments: dict[str, Any], result: Any) -> Any:
+        """compact(force=true) 成功精简后的②待办处理（事务#3729）
+
+        - 仅当 force=true 且结果以"已精简："开头（成功；失败/报错的调用不算完成②）时处理
+        - 结束②催促待办（并解除③ clear_thinking 的顺序门）；③待办独立保留，二者互不替代
+        - 处于提醒周期内（"已提醒"或②待办中）时在结果末尾附上当前上下文估算与剩余待办
         """
         if not self._is_truthy_arg(arguments.get("force")):
             return result
@@ -5728,8 +5753,8 @@ class ToolExecutionEngine:
         pct = f"（压缩阈值 {threshold // 1024}K 的 {int(after * 100 / threshold)}%）" if threshold > 0 else ""
         if getattr(self, "_compact_hint_pending_iter", None) is not None:
             tail = (
-                f"③已完成，当前上下文约 {after // 1024}K tokens{pct}；②仍未完成：请调用 "
-                "compact(clear_thinking=true) 清空全部历史思考，完成前会再次催促。"
+                f"②已完成，当前上下文约 {after // 1024}K tokens{pct}；③仍未完成：请调用 "
+                "compact(clear_thinking=true) 清空全部历史思考（②已完成，顺序门已解除），完成前会再次催促。"
             )
         else:
             tail = f"本次上下文精简提醒的②③均已完成，当前上下文约 {after // 1024}K tokens{pct}。"
@@ -5774,7 +5799,7 @@ class ToolExecutionEngine:
         # 已精简过（任意 compact 调用）同样清除（#3695：大幅精简后重启恢复，再次紧张却无提醒）；
         # 仍视为已提醒且未调用 clear_thinking → 恢复时继续催促（自恢复起再给 nag 轮；provider
         # 不回传思考内容则不催促）
-        # 🔧 事务#3729：③（force 精简窗口外旧内容）独立待办——仍视为已提醒且无成功的 force 精简 → 恢复时继续催促
+        # 🔧 事务#3729：②（force 精简窗口外旧内容）独立待办——仍视为已提醒且无成功的 force 精简 → 恢复时继续催促
         (
             self._compact_force_hint_shown,
             self._compact_hint_pending_iter,
@@ -8804,6 +8829,12 @@ class ToolExecutionEngine:
                 if error_msg:
                     return DualOutput(summary=error_msg, display=error_msg)
 
+            # 🔧 事务#3729（风主#17348：强制顺序）：②（force 精简窗口外旧内容）未完成前拒绝执行③ clear_thinking
+            if name == "compact" and self._is_truthy_arg(arguments.get("clear_thinking")):
+                blocked = self._compact_clear_thinking_blocked()
+                if blocked is not None:
+                    return DualOutput(summary=blocked, display=blocked)
+
             result = await self.tools.execute(name, arguments)
 
             # 🔧 事务#3679：带 clear_thinking 的 compact 执行后，按精简后的上下文估算决定是否清除
@@ -8814,8 +8845,8 @@ class ToolExecutionEngine:
                 and self._is_truthy_arg(arguments.get("clear_thinking"))
             ):
                 result = self._after_compact_clear_thinking(arguments, result)
+            # 🔧 事务#3729：force 精简成功后结束②催促待办（内部自检 force 与"已精简："前缀）
             elif name == "compact":
-                # 🔧 事务#3729：force 精简成功后结束③催促待办（内部自检 force 与"已精简："前缀）
                 result = self._after_compact_force(arguments, result)
 
             # 保留 DualOutput 对象，让上层处理 display

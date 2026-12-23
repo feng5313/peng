@@ -1601,29 +1601,30 @@ class LLMPromptsConfig(BaseModel):
     # ②记录完成后调用 compact(clear_thinking=true) 一次性清空全部历史思考内容（替换为空字符串）；
     # ③仍紧张再按 id/ts+part(+force) 精简其他无用内容。提醒后 compact_hint_nag_iterations 轮内未调用
     # clear_thinking → 按 compact_hint_nag 循环催促，直到调用为止。
-    # 🔧 事务#3729（风主#17345）：③此前从未被执行——工具 schema 明令"单纯为省空间不要用 force"与③冲突、
-    # 引擎只跟踪/催促②、③需模型全上下文扫描成本高。现：②③明确为同一轮并发提交；{candidates} 由引擎列出
-    # 窗口外超长工具结果候选（按字符数降序）；催促按②③各自待办拼接，两者都完成才停止。compact 工具
-    # schema 的 force 说明同步放宽（tools/compact.py），消除与提醒的冲突。
+    # 🔧 事务#3729（风主#17345/#17347/#17348）：③此前从未被执行——工具 schema 明令"单纯为省空间不要用 force"与③冲突、
+    # 引擎只跟踪/催促②、③需模型全上下文扫描成本高。现强制顺序：①checklist → ②force 精简窗口外旧内容（候选表由引擎
+    # 列出）→ ③clear_thinking（②待办未结束时引擎拒绝执行③，见 _compact_clear_thinking_blocked）；催促按②③各自待办
+    # 拼接，两者都完成才停止。compact 工具 schema 的 force 说明同步放宽（tools/compact.py）。
     # 变量：{timestamp} {task_id} {current_kb} {threshold_kb} {percent} {nag_iters} {candidates}
     # ⚠️ "【上下文精简提醒】"为去重标记（恢复的历史中已含该标记则不再重复注入），改文案须保留；
     #    tool_engine._COMPACT_FORCE_HINT_MARKS 须同步（另兼容识别改名前的旧标记"【上下文80%提醒】"）
     compact_force_hint: str = (
         "⚠️  [{timestamp}] 【上下文精简提醒】事务#{task_id}上下文紧张：当前约 {current_kb}K tokens，"
         "已达压缩阈值 {threshold_kb}K 的 {percent}%。请立刻按顺序执行："
-        "① 先用 checklist 工具详细记录当前所有重要决策依据和结论（下一步会清空历史思考内容，思考中的推理过程清空后不可恢复，必须先记录）；"
-        "② 记录完成后调用 compact 工具并加参数 clear_thinking=true，一次性清空全部历史思考内容（替换为空字符串），该模式无需 id/ts/replace；"
-        "③ 与②在同一轮工具调用中并发提交若干条 compact(id=…, force=true, replace=精简后的摘要)，强制精简迭代窗口外的旧内容"
+        "① 先用 checklist 工具详细记录当前所有重要决策依据和结论（后面会清空历史思考内容，思考中的推理过程清空后不可恢复，必须先记录）；"
+        "② 记录完成后，对下列窗口外候选并发提交若干条 compact(id=…, force=true, replace=精简后的摘要)，强制精简迭代窗口外的旧内容"
         "——过时、已被推翻、确定无用或可大幅压缩者（对后续工作仍有用的代码/命令输出不要清理）。"
         "寻址：工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；assistant 输出用该轮之后最近一条带时间戳消息的 ts + part=output。"
         "以下是引擎列出的窗口外候选（按字符数降序，可直接挑选）：\n{candidates}\n"
+        "③ ②完成后再调用 compact(clear_thinking=true)（可与②同一轮提交，但须排在②之后；②未完成时③会被拒绝）："
+        "一次性清空全部历史思考内容（替换为空字符串），该模式无需 id/ts/replace。"
         "提醒后 {nag_iters} 轮迭代内②③任一未完成都会再次提醒，直到两者都完成。"
     )
 
     # 🔧 事务#3679：提醒后 compact_hint_nag_iterations 轮仍有未完成项的循环催促文案
     # （含去重标记【上下文精简提醒】——恢复历史时据此播种"已提醒"标记）
     # 🔧 事务#3729：按未完成项拼接——{missing} 为未完成项清单，{demands} 为对应要求
-    # （compact_hint_nag_demand_clear_thinking / compact_hint_nag_demand_force，后者含 {candidates} 候选表）
+    # （compact_hint_nag_demand_force=②force 精简含 {candidates} 候选表 / compact_hint_nag_demand_clear_thinking=③）
     # 变量：{timestamp} {task_id} {current_kb} {threshold_kb} {percent} {nag_iters} {missing} {demands}
     compact_hint_nag: str = (
         "⚠️  [{timestamp}] 【上下文精简提醒】事务#{task_id}再次催促：{nag_iters} 轮迭代前已提醒上下文紧张"
@@ -1631,18 +1632,18 @@ class LLMPromptsConfig(BaseModel):
         "请立刻：{demands}"
         "完成前每 {nag_iters} 轮迭代都会再次提醒。"
     )
+    compact_hint_nag_demand_force: str = (
+        "② 对下列窗口外候选并发提交若干条 compact(id=…, force=true, replace=精简后的摘要)，挑选"
+        "过时、已被推翻、确定无用或可大幅压缩者逐条强制精简（对后续工作仍有用的不要清理）：\n{candidates}\n"
+    )
     compact_hint_nag_demand_clear_thinking: str = (
         "① 用 checklist 工具详细记录所有重要决策依据和结论；"
-        "② 记录完成后调用 compact(clear_thinking=true)，一次性清空全部历史思考内容（替换为空字符串）。"
-    )
-    compact_hint_nag_demand_force: str = (
-        "③ 与②同一轮并发提交若干条 compact(id=…, force=true, replace=精简后的摘要)，从下列窗口外候选中挑选"
-        "过时、已被推翻、确定无用或可大幅压缩者逐条强制精简（对后续工作仍有用的不要清理）：\n{candidates}\n"
+        "③ ②完成后再提交 compact(clear_thinking=true)（须排在②之后，否则会被拒绝），一次性清空全部历史思考内容（替换为空字符串）。"
     )
 
     # 🔧 事务#3679：当前 provider 序列化时已剥离思考内容（thinking_type≠thinking 且 preserve_thinking=false）
     # 时追加到提醒末尾的说明——此时清空思考不减少请求 token，可跳过 clear_thinking 步骤（引擎也不催促）
-    compact_hint_no_thinking_note: str = "（注：当前 provider 请求序列化已剥离历史思考内容，clear_thinking 清空不会减少请求 token，可跳过第②步。）"
+    compact_hint_no_thinking_note: str = "（注：当前 provider 请求序列化已剥离历史思考内容，clear_thinking 清空不会减少请求 token，可跳过第③步。）"
 
     # 即将达到迭代限制警告（{iteration} {max_iterations} 为变量）
     iteration_limit_warning: str = (

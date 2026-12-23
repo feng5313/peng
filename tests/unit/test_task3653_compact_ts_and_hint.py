@@ -22,9 +22,10 @@
   清空全部历史思考（reasoning_content 置空串）；提醒后 compact_hint_nag_iterations 轮未调用 → 循环催促
   直到调用为止；带 clear_thinking 的 compact 执行后精简上下文估算低于 low 比例 → 清除"已提醒"标记
   （替换原"按上下文比例回落清除"的逻辑）；provider 不回传思考 → 提醒注明可跳过且不催促
-- 事务#3729（风主#17345）：③（force 精简窗口外旧内容）此前从未执行——提醒附引擎生成的窗口外候选表
-  （_compact_force_candidates，与 compact_by_id 的 id 解析/窗口语义一致）、③独立待办按 nag 轮催促、
-  force 精简成功（"已精简："）后结束待办并附状态；compact 工具 schema 的 force 说明与提醒对齐
+- 事务#3729（风主#17345/#17348/#17349）：force 精简窗口外旧内容此前从未执行——提醒附引擎生成的窗口外候选表
+  （_compact_force_candidates，与 compact_by_id 的 id 解析/窗口语义一致）、独立待办按 nag 轮催促、
+  force 精简成功（"已精简："）后结束待办并附状态；强制顺序①checklist→②force→③clear_thinking
+  （②未完成时引擎拒绝执行③）；compact 底层工具描述不改动
 """
 
 import asyncio
@@ -837,8 +838,9 @@ def test_hint_no_outside_targets_no_force_pending(monkeypatch):
 
 
 def test_hint_nags_for_force_until_done(monkeypatch):
-    """事务#3729：③（force 精简窗口外旧内容）独立待办——②完成后仍按 nag 轮催促③；force 精简失败/未加 force
-    不算完成，成功（"已精简："）后结束待办并附状态；之后不再催促"""
+    """事务#3729（风主#17348 强制顺序①→②→③）：②（force 精简窗口外旧内容）独立待办且先于③ clear_thinking——
+    ②待办未结束时 clear_thinking 被拒绝并返回候选表；②完成后放行③；force 失败/未加 force 不算完成②；
+    ②③各自按 nag 轮催促（②在前），都完成后不再催促"""
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
     h = MessageHistory()
     h.add_user("任务", merge=False)
@@ -850,6 +852,8 @@ def test_hint_nags_for_force_until_done(monkeypatch):
     h.mark_iteration_start()  # 第5轮：当前迭代
     h._prompt_tokens = 260000
     eng = _thinking_engine(monkeypatch)
+    eng._history = h
+    eng._get_effective_compact_threshold = lambda: 320000
     eng.check_progress_and_compact(320000, h)
 
     def count() -> int:
@@ -860,70 +864,76 @@ def test_hint_nags_for_force_until_done(monkeypatch):
         plain = _ANSI_RE.sub("", MessageHistory._content_text(h._messages[-1]["content"]))
         return plain.rsplit(MARK, 1)[-1]
 
-    assert count() == 1 and eng._compact_force_pending_iter == 0
-    # 第 8 轮：②③都到期 → 同一条催促同时包含两项要求与候选表
+    hint = _hints(h)[0]
+    assert count() == 1 and eng._compact_force_pending_iter == 0 and eng._compact_hint_pending_iter == 0
+    # 提醒顺序：①checklist → ②force 精简（候选表）→ ③clear_thinking，并声明②未完成时③被拒绝
+    assert hint.index("checklist") < hint.index("force=true") < hint.index("clear_thinking=true")
+    assert "②未完成时③会被拒绝" in hint
+    # 顺序门：②待办未结束 → clear_thinking 被拒绝（附候选表）
+    blocked = eng._compact_clear_thinking_blocked()
+    assert blocked.startswith("错误：请先完成②再执行③") and "id 1002 | read |" in blocked
+    # force 失败 / 未加 force：不算完成②，顺序门仍关闭
+    eng._after_compact_force({"id": "1002", "force": True, "replace": "x"}, "错误：未找到 id#1002")
+    r2 = eng._after_compact_force({"id": "1002", "force": False, "replace": "x"}, "已精简：id 1002 x")
+    assert r2 == "已精简：id 1002 x" and eng._compact_force_pending_iter == 0
+    assert eng._compact_clear_thinking_blocked() is not None
+    # 第 8 轮：②③都到期 → 同一条催促同时包含两项要求（②在前）与候选表
     eng._iteration = 8
     eng.check_progress_and_compact(320000, h)
     nag = last()
-    assert count() == 2 and "② compact(clear_thinking=true)" in nag and "③ compact(force=true)" in nag
-    assert "clear_thinking=true" in nag and "id 1002 | read |" in nag and "checklist" in nag
+    assert count() == 2 and "② compact(force=true)" in nag and "③ compact(clear_thinking=true)" in nag
+    assert nag.index("compact(force=true)") < nag.index("compact(clear_thinking=true)")
+    assert "id 1002 | read |" in nag and "checklist" in nag
     assert eng._compact_hint_pending_iter == 8 and eng._compact_force_pending_iter == 8
-    # 模型只完成②（精简后仍 70%）：②待办结束、结果提示③仍未完成；③待办保留
-    r = _clear_thinking(eng, h, 224000, monkeypatch)
-    assert eng._compact_hint_pending_iter is None and eng._compact_force_pending_iter == 8
-    assert "③仍未完成" in r and "force=true" in r
-    # 第 16 轮：只催促③（含候选表，不含 clear_thinking 要求）
-    eng._iteration = 16
-    eng.check_progress_and_compact(320000, h)
-    nag = last()
-    assert count() == 3 and "③ compact(force=true)" in nag and "② compact(clear_thinking=true)" not in nag
-    assert "id 1002 | read |" in nag and "clear_thinking=true" not in nag
-    assert eng._compact_force_pending_iter == 16
-    # force 精简失败 / 未加 force 的普通精简：不算完成③
-    eng._after_compact_force({"id": "1002", "force": True, "replace": "x"}, "错误：未找到 id#1002")
-    assert eng._compact_force_pending_iter == 16
-    r2 = eng._after_compact_force({"id": "1002", "force": False, "replace": "x"}, "已精简：id 1002 x")
-    assert r2 == "已精简：id 1002 x" and eng._compact_force_pending_iter == 16
-    # force 精简成功 → ③待办结束，结果附"②③均已完成"
+    # force 精简成功 → ②待办结束、顺序门解除，结果提示③仍未完成
     r3 = eng._after_compact_force(
         {"id": "1002", "force": "true", "replace": "摘要"}, "已精简：id 1002 对应的工具返回结果，从5000字符精简到2字符。"
     )
-    assert eng._compact_force_pending_iter is None and "②③均已完成" in r3
+    assert eng._compact_force_pending_iter is None and "③仍未完成" in r3
+    assert eng._compact_clear_thinking_blocked() is None
+    # 第 16 轮：只催促③ clear_thinking（不再含候选表与 force 要求）
+    eng._iteration = 16
+    eng.check_progress_and_compact(320000, h)
+    nag = last()
+    assert count() == 3 and "③ compact(clear_thinking=true)" in nag and "② compact(force=true)" not in nag
+    assert "id 1002" not in nag and eng._compact_hint_pending_iter == 16
+    # 完成③（精简后仍 70%）：③待办结束；之后不再催促
+    r = _clear_thinking(eng, h, 224000, monkeypatch)
+    assert eng._compact_hint_pending_iter is None and "②仍未完成" not in r
     for it in range(17, 50):
         eng._iteration = it
         eng.check_progress_and_compact(320000, h)
     assert count() == 3
-    # 先完成③再完成②：③完成时提示②仍未完成
+    # 无②待办 → 顺序门放行；②待办存在但复核后窗口外已无目标 → 结束待办并放行
+    eng5 = _thinking_engine(monkeypatch)
+    eng5._history = MessageHistory()
+    assert eng5._compact_clear_thinking_blocked() is None
+    eng5._compact_force_pending_iter = 0
+    assert eng5._compact_clear_thinking_blocked() is None and eng5._compact_force_pending_iter is None
+    # 提醒周期之外的常规 force 精简：不附说明
     eng4 = _thinking_engine(monkeypatch)
     eng4._get_effective_compact_threshold = lambda: 320000
-    h4 = MessageHistory()
-    h4.add_user("任务", merge=False)
-    h4.add_assistant("旧输出")
-    h4.mark_iteration_start()
-    h4._prompt_tokens = 260000
-    eng4._history = h4
-    eng4.check_progress_and_compact(320000, h4)
-    assert eng4._compact_force_pending_iter == 0
-    r4 = eng4._after_compact_force({"ts": f"{D} 10:00", "force": True, "replace": "x"}, "已精简：[x] user消息")
-    assert "②仍未完成" in r4 and eng4._compact_hint_pending_iter == 0
-    # 提醒周期之外的常规 force 精简：不附说明
-    eng4._compact_force_hint_shown = False
     assert eng4._after_compact_force({"id": "1", "force": True}, "已精简：id 1") == "已精简：id 1"
 
 
-def test_compact_schema_force_aligned_with_hint():
-    """事务#3729：compact 工具 schema（每轮随 tools 发送）的 force 说明与提醒③对齐——允许提醒后对窗口外旧内容
-    置 true，不再一律禁止"为省空间用 force"；提醒文案要求②③同一轮并发并含候选表占位"""
+def test_hint_text_force_before_clear_thinking():
+    """事务#3729（风主#17348/#17349）：强制顺序由引擎与提醒文案承载，compact 底层工具描述保持原样——
+    提醒文案顺序为①checklist→②force（含候选表占位）→③clear_thinking，并声明②未完成时③被拒绝"""
     from peng.config.loader import LLMConfig
 
     tool = CompactTool()
-    for desc in (tool.description, tool.parameters["properties"]["force"]["description"]):
-        assert "【上下文精简提醒】" in desc
-        assert "无提醒时单纯" in desc  # 仅提醒周期之外保留"单纯为省空间不要用"
-        assert "可大幅压缩" in desc
+    # 风主#17349：compact 是底层工具，描述不承载上层调用逻辑（不得改动）
+    assert "仅当目标属于有混淆判断风险的垃圾上下文" in tool.description
+    assert "单纯节省空间不要用" in tool.parameters["properties"]["force"]["description"]
     hint = LLMConfig().prompts.compact_force_hint
-    assert "同一轮工具调用中并发提交" in hint and "{candidates}" in hint
+    assert "{candidates}" in hint and "②未完成时③会被拒绝" in hint
+    assert hint.index("checklist") < hint.index("force=true") < hint.index("clear_thinking=true")
     assert "提醒后 {nag_iters} 轮迭代内②③任一未完成都会再次提醒" in hint
+    nag_force = LLMConfig().prompts.compact_hint_nag_demand_force
+    nag_clear = LLMConfig().prompts.compact_hint_nag_demand_clear_thinking
+    assert nag_force.startswith("② ") and "{candidates}" in nag_force
+    assert nag_clear.startswith("① 用 checklist") and "③ ②完成后再提交 compact(clear_thinking=true)" in nag_clear
+    assert "可跳过第③步" in LLMConfig().prompts.compact_hint_no_thinking_note
 
 
 def test_hint_no_thinking_provider_no_nag(monkeypatch):
