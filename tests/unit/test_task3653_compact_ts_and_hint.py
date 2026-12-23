@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""事务#3653：消息时间戳 + compact 按 ts+part 精简任意内容 + 80% 一次性提醒
+"""事务#3653：消息时间戳 + compact 按 ts+part 精简任意内容 + 精简提醒（一次性）
 
 需求：
 1. 为每个 history 迭代的 user 添加时间戳；compact 提供以时间戳和部位精简替换指定内容：
    不加 force 只针对 N 个迭代以内，加 force 无限制
-2. 上下文达 llm.compact_threshold 的 80% 时提醒**一次**大模型可用 compact force 精简历史
+2. 上下文达 llm.compact_threshold 的 compact_hint_high_ratio（默认 80%）时提醒**一次**大模型可用 compact force 精简历史
+   （提醒文案标记"【上下文精简提醒】"，事务#3727 改名自"【上下文80%提醒】"，历史检测兼容旧标记）
 3. 事故修正（#3657/#3659）：assistant 消息**不带**任何可见时间戳/标记——模型会模仿自身
    轮次上的时间戳头部（回显、幻觉时间戳、残缺 "[2026-12-2"），进而陷入
    "I am repeating myself; let me stop thinking and give a direct answer now." 复读循环。
@@ -16,11 +17,14 @@
 - 回显头部剥离；旧持久化上下文恢复清洗（content/reasoning 头部全剥）
 - get_compact_window 按"迭代批次"计数（并行工具调用一批多条 tool 消息仍算一个迭代）
 - compact_by_ts：user/tool 按可见 ts，thinking/output 按锚点 ts；窗口/force；替换语义
-- CompactTool：id 与 ts 二选一路由；check_progress_and_compact 80% 一次性提醒
+- CompactTool：id 与 ts 二选一路由；check_progress_and_compact 精简提醒（一次性）
 - 事务#3679（风主#17302）：提醒要求 ①checklist 详细记录重要决策依据与结论 ②compact(clear_thinking=true)
   清空全部历史思考（reasoning_content 置空串）；提醒后 compact_hint_nag_iterations 轮未调用 → 循环催促
   直到调用为止；带 clear_thinking 的 compact 执行后精简上下文估算低于 low 比例 → 清除"已提醒"标记
   （替换原"按上下文比例回落清除"的逻辑）；provider 不回传思考 → 提醒注明可跳过且不催促
+- 事务#3729（风主#17345）：③（force 精简窗口外旧内容）此前从未执行——提醒附引擎生成的窗口外候选表
+  （_compact_force_candidates，与 compact_by_id 的 id 解析/窗口语义一致）、③独立待办按 nag 轮催促、
+  force 精简成功（"已精简："）后结束待办并附状态；compact 工具 schema 的 force 说明与提醒对齐
 """
 
 import asyncio
@@ -493,10 +497,11 @@ def test_compact_tool_clear_thinking_routing():
 
 
 def test_compact_calls_after_last_hint_and_seed_state():
-    """恢复历史扫描与提醒状态播种（事务#3679/#3695）：
-    - _compact_calls_after_last_hint：最后一条提醒之后是否已调用 compact（可只统计 clear_thinking）
+    """恢复历史扫描与提醒状态播种（事务#3679/#3695/#3729）：
+    - _compact_calls_after_last_hint：最后一条提醒之后是否已调用 compact（kind=any/clear_thinking/force，
+      force 须结果成功"已精简："开头）
     - _seed_compact_hint_state：已精简过 → 清除"已提醒"标记（再次达 high 可再次提醒，#3695）；
-      仍视为已提醒且未调用 clear_thinking → 自恢复起再给 nag 轮催促"""
+      仍视为已提醒且未调用 clear_thinking → 自恢复起再给 nag 轮催促；③（force 精简）待办独立播种"""
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
     eng = object.__new__(ToolExecutionEngine)
     eng.llm = SimpleNamespace(thinking_type="thinking", provider_config=None)
@@ -504,29 +509,37 @@ def test_compact_calls_after_last_hint_and_seed_state():
     h = MessageHistory()
     h.add_user("无提醒的任务", merge=False)
     assert eng._compact_calls_after_last_hint(h) is False
-    assert eng._seed_compact_hint_state(h) == (False, None)
+    assert eng._seed_compact_hint_state(h) == (False, None, None)
     h.add_user(f"提醒 {MARK}", merge=False)
     assert eng._compact_calls_after_last_hint(h) is False
-    assert eng._compact_calls_after_last_hint(h, clear_thinking_only=True) is False
-    # 提醒后仅调用普通 compact（id 精简）→ 已精简过（标记清除），但未调用 clear_thinking
+    assert eng._compact_calls_after_last_hint(h, kind="clear_thinking") is False
+    # 提醒后仅调用普通 compact（id 精简）→ 已精简过（标记清除），但未调用 clear_thinking / 未 force 精简
     h.add_assistant("", tool_calls=[_tcj("c1", "compact", '{"id": "1234", "replace": "x"}')])
     assert eng._compact_calls_after_last_hint(h) is True
-    assert eng._compact_calls_after_last_hint(h, clear_thinking_only=True) is False
-    assert eng._seed_compact_hint_state(h) == (False, None)
-    # 调用 clear_thinking（字符串 "true"）→ 两者均为 True
+    assert eng._compact_calls_after_last_hint(h, kind="clear_thinking") is False
+    assert eng._seed_compact_hint_state(h) == (False, None, None)
+    # 调用 clear_thinking（字符串 "true"）→ any 与 clear_thinking 均为 True
     h.add_assistant("", tool_calls=[_tcj("c2", "compact", '{"clear_thinking": "true"}')])
     assert eng._compact_calls_after_last_hint(h) is True
-    assert eng._compact_calls_after_last_hint(h, clear_thinking_only=True) is True
-    # 之后又出现新的提醒 → 以最后一条提醒为准 → 未精简过 → 仍视为已提醒 + 催促待办
+    assert eng._compact_calls_after_last_hint(h, kind="clear_thinking") is True
+    # 之后又出现新的提醒 → 以最后一条提醒为准 → 未精简过 → 仍视为已提醒 + ②③催促待办
     h.add_user(f"再次提醒 {MARK}", merge=False)
     assert eng._compact_calls_after_last_hint(h) is False
-    assert eng._seed_compact_hint_state(h) == (True, 0)
-    # provider 不回传思考 → 不催促
+    assert eng._seed_compact_hint_state(h) == (True, 0, 0)
+    # 事务#3729：提醒后 force 精简（任意 compact 调用）→ 标记清除、②③待办均不播种
+    # （再次达 high 比例会重新完整提醒并重新设待办；③是否完成在运行期由结果"已精简："前缀判定）
+    h.add_assistant("", tool_calls=[_tcj("c3", "compact", '{"id": "1234", "force": true, "replace": "x"}')])
+    h.add_tool_result("c3", "compact", "已精简：id 1234 对应的工具返回结果，从9000字符精简到10字符。")
+    assert eng._compact_calls_after_last_hint(h) is True
+    assert eng._seed_compact_hint_state(h) == (False, None, None)
+    # 再来一条提醒且无任何精简；provider 不回传思考 → ②不催促、③照常
+    h.add_user(f"第三次提醒 {MARK}", merge=False)
+    assert eng._seed_compact_hint_state(h) == (True, 0, 0)
     eng.llm.thinking_type = None
-    assert eng._seed_compact_hint_state(h) == (True, None)
+    assert eng._seed_compact_hint_state(h) == (True, None, 0)
 
 
-# ==================== 上下文达 80% 一次性提醒 ====================
+# ==================== 上下文紧张精简提醒（一次性） ====================
 
 
 def _make_check_engine(monkeypatch, threshold=320000):
@@ -539,6 +552,9 @@ def _make_check_engine(monkeypatch, threshold=320000):
     eng._iteration = 0
     eng._last_context_tight_iter = -1_000_000
     eng._compact_force_hint_shown = False
+    # 提醒比例固定为默认 0.8/0.6：用例按 81% 触发，不随 peng.json 的 compact_hint_high_ratio 调整而漂移
+    # （可配置性由 test_hint_ratios_configurable 单独覆盖）
+    eng._compact_hint_ratios = lambda: (0.8, 0.6)
     return eng
 
 
@@ -547,7 +563,7 @@ def _hints(h) -> list[str]:
     for m in h._messages:
         if m.get("role") == "user":
             plain = _ANSI_RE.sub("", MessageHistory._content_text(m.get("content")))
-            if ToolExecutionEngine._COMPACT_FORCE_HINT_MARK in plain:
+            if any(mk in plain for mk in ToolExecutionEngine._COMPACT_FORCE_HINT_MARKS):
                 out.append(plain)
     return out
 
@@ -598,16 +614,28 @@ def test_hint_not_below_80_percent(monkeypatch):
     assert _hints(h) == []
 
 
-def test_hint_skipped_when_history_already_has_marker(monkeypatch):
-    """恢复的历史已含提醒标记（resume/新进程）：run_stream 据此播种标记 → 不重复注入"""
+@pytest.mark.parametrize(
+    "mark",
+    [
+        ToolExecutionEngine._COMPACT_FORCE_HINT_MARK,
+        "【上下文80%提醒】",  # 🔧 事务#3727：改名前注入到持久化历史中的旧标记，resume 时仍须被识别
+    ],
+    ids=["current", "legacy"],
+)
+def test_hint_skipped_when_history_already_has_marker(monkeypatch, mark):
+    """恢复的历史已含提醒标记（resume/新进程，含改名前的旧标记）：run_stream 据此播种标记 → 不重复注入"""
     h = MessageHistory()
     h.add_user(f"[{D} 10:00:00] 恢复的任务", merge=False)
-    h._messages[0]["content"] += "\n⚠️  【上下文80%提醒】事务#3653上下文紧张：..."
+    h._messages[0]["content"] += f"\n⚠️  {mark}事务#3653上下文紧张：..."
     h._prompt_tokens = 300000
     eng = _make_check_engine(monkeypatch)
+    assert eng._history_has_compact_force_hint(h) is True
     # run_stream 启动时的播种行为（风主#17298/#3695；该引擎 provider 不回传思考 → 不催促）
-    eng._compact_force_hint_shown, eng._compact_hint_pending_iter = eng._seed_compact_hint_state(h)
+    eng._compact_force_hint_shown, eng._compact_hint_pending_iter, eng._compact_force_pending_iter = (
+        eng._seed_compact_hint_state(h)
+    )
     assert eng._compact_force_hint_shown is True and eng._compact_hint_pending_iter is None
+    assert eng._compact_force_pending_iter == 0  # 事务#3729：提醒后无成功的 force 精简 → ③待办播种
     eng.check_progress_and_compact(320000, h)
     assert len(_hints(h)) == 1
 
@@ -635,15 +663,18 @@ def test_hint_rearmed_after_resume_with_compaction(monkeypatch):
     播种时清除"已提醒"标记；上下文再次达 high 比例 → 再次提醒（此前因历史标记而不再提醒）"""
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
     h = MessageHistory()
-    h.add_user(f"[{D} 10:00:00] 任务\n⚠️  【上下文80%提醒】事务#3653上下文紧张：...", merge=False)
+    h.add_user(f"[{D} 10:00:00] 任务\n⚠️  {MARK}事务#3653上下文紧张：...", merge=False)
     h.add_assistant("", tool_calls=[_tcj("c1", "compact", '{"clear_thinking": true}')])
     h.add_tool_result(
         "c1", "compact", "已清空全部历史思考内容：78 条 assistant 消息的 reasoning_content，从415835字符清空到0字符。"
     )
     h._prompt_tokens = 258000  # 80.6%（重启恢复后的真实值）
     eng = _thinking_engine(monkeypatch)
-    eng._compact_force_hint_shown, eng._compact_hint_pending_iter = eng._seed_compact_hint_state(h)
+    eng._compact_force_hint_shown, eng._compact_hint_pending_iter, eng._compact_force_pending_iter = (
+        eng._seed_compact_hint_state(h)
+    )
     assert eng._compact_force_hint_shown is False and eng._compact_hint_pending_iter is None
+    assert eng._compact_force_pending_iter is None  # 已精简过 → 标记清除、不播种待办（再次紧张完整提醒）
     eng.check_progress_and_compact(320000, h)
     assert sum(x.count(MARK) for x in _hints(h)) == 2  # 原提醒 + 新提醒
 
@@ -729,6 +760,170 @@ def test_hint_nags_until_clear_thinking(monkeypatch):
         eng._iteration = it
         eng.check_progress_and_compact(320000, h)
     assert count() == 3
+
+
+def _add_result(h: MessageHistory, cid: str, name: str, size: int, compact_id: str) -> None:
+    """追加一条带 compact id 提示的工具结果（size 为正文字符数；提示格式与 llm.prompts.compact_hint 一致）"""
+    h.add_assistant("", tool_calls=[_tc(cid)])
+    h.add_tool_result(
+        cid,
+        name,
+        "x" * size + f"\n 返回结果较长（{size}字符），如果无用或可以用总结大幅精简，id {compact_id}，尽量节省上下文空间！",
+    )
+
+
+def test_hint_candidates_table_matches_compact_by_id_window(monkeypatch):
+    """事务#3729：提醒附引擎生成的窗口外候选表——只列窗口外、仍不低于 compact_hint_threshold、带 id 的
+    工具结果，按字符数降序；窗口内/当前迭代/已精简/过短的结果不列；与 compact_by_id 的 force 判定一致"""
+    eng = _thinking_engine(monkeypatch)
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h.mark_iteration_start()  # 第1轮（窗口外）
+    h.add_assistant("", tool_calls=[_tc("a1"), _tc("a2"), _tc("a3")])
+    h.add_tool_result("a1", "read", "x" * 3000 + "\n 返回结果较长（3000字符），…id 1001，尽量节省上下文空间！")
+    h.add_tool_result("a2", "grep", "y" * 5000 + "\n 返回结果较长（5000字符），…id 1002，尽量节省上下文空间！")
+    h.add_tool_result("a3", "read", "内容已由compact工具精简。 id 1003")  # 已精简：不列
+    h.mark_iteration_start()  # 第2轮（窗口外）：正文 500 字符（含时间戳/提示行仍低于默认阈值 1024 字节）→ 不列
+    _add_result(h, "b1", "read", 500, "1004")
+    for i in range(3):  # 第3~5轮：窗口内（N=3）→ 不列
+        h.mark_iteration_start()
+        _add_result(h, f"c{i}", "read", 4000, "1005")
+    h.mark_iteration_start()  # 第6轮：当前迭代（mark 之后）→ 不列
+    _add_result(h, "d1", "read", 4000, "1006")
+    h._prompt_tokens = 260000
+    eng.check_progress_and_compact(320000, h)
+    hint = _hints(h)[0]
+    size_a1 = len(MessageHistory._content_text(h._messages[2]["content"]))  # a1 结果（含时间戳头与 id 提示行）
+    size_a2 = len(MessageHistory._content_text(h._messages[3]["content"]))
+    assert "以下是引擎列出的窗口外候选（按字符数降序，可直接挑选）" in hint
+    assert f"共 2 条，合计约 {size_a1 + size_a2} 字符" in hint
+    assert f"id 1002 | grep | {size_a2}字符 | 偏移5轮迭代 | yyyyy" in hint
+    assert f"id 1001 | read | {size_a1}字符 | 偏移5轮迭代 | xxxxx" in hint
+    assert hint.index("id 1002") < hint.index("id 1001")  # 按字符数降序
+    for absent in ("1003", "1004", "1005", "1006"):
+        assert f"id {absent}" not in hint, absent
+    assert eng._compact_hint_pending_iter == 0 and eng._compact_force_pending_iter == 0
+    # 候选表与 compact_by_id 的窗口语义一致：候选 force 可精简、不加 force 报错
+    ok, msg = h.compact_by_id("1002", "摘要", force=False)
+    assert ok is False and "不在最近3次迭代精简窗口内" in msg
+    ok, msg = h.compact_by_id("1002", "摘要", force=True)
+    assert ok is True and msg.startswith("已精简：id 1002") and "force强制精简" in msg
+
+
+def test_hint_no_outside_targets_no_force_pending(monkeypatch):
+    """事务#3729：窗口外无任何可精简目标（仅窗口内有超长结果、无旧 assistant 输出）→ 提醒注明无候选、不设③待办"""
+    eng = _thinking_engine(monkeypatch)
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h.mark_iteration_start()
+    _add_result(h, "a1", "read", 4000, "1001")
+    h._prompt_tokens = 260000
+    eng.check_progress_and_compact(320000, h)
+    hint = _hints(h)[0]
+    assert "（当前无窗口外超长工具结果候选）" in hint and "id 1001" not in hint
+    assert eng._compact_hint_pending_iter == 0 and eng._compact_force_pending_iter is None
+    # 窗口外有带正文的 assistant 输出也算目标（可按 ts+part=output 精简）→ 设③待办
+    eng2 = _thinking_engine(monkeypatch)
+    h2 = MessageHistory()
+    h2.add_user("任务", merge=False)
+    h2.add_assistant("旧输出" * 10)
+    h2.mark_iteration_start()
+    _add_result(h2, "a1", "read", 4000, "1001")
+    h2._prompt_tokens = 260000
+    eng2.check_progress_and_compact(320000, h2)
+    hint2 = _hints(h2)[0]
+    assert "另有 1 条窗口外 assistant 输出可按 ts+part=output 精简" in hint2
+    assert eng2._compact_force_pending_iter == 0
+
+
+def test_hint_nags_for_force_until_done(monkeypatch):
+    """事务#3729：③（force 精简窗口外旧内容）独立待办——②完成后仍按 nag 轮催促③；force 精简失败/未加 force
+    不算完成，成功（"已精简："）后结束待办并附状态；之后不再催促"""
+    MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    h.mark_iteration_start()  # 第1轮（窗口外）：id 1002 超长结果
+    _add_result(h, "a1", "read", 5000, "1002")
+    for i in range(3):  # 第2~4轮：窗口内（N=3）
+        h.mark_iteration_start()
+        _add_result(h, f"c{i}", "read", 4000, "1005")
+    h.mark_iteration_start()  # 第5轮：当前迭代
+    h._prompt_tokens = 260000
+    eng = _thinking_engine(monkeypatch)
+    eng.check_progress_and_compact(320000, h)
+
+    def count() -> int:
+        return sum(x.count(MARK) for x in _hints(h))
+
+    def last() -> str:
+        # 单测未调用 mark_iteration_start，同迭代 add_user 会合并到上一条 user 消息 → 取最后一个标记之后的部分
+        plain = _ANSI_RE.sub("", MessageHistory._content_text(h._messages[-1]["content"]))
+        return plain.rsplit(MARK, 1)[-1]
+
+    assert count() == 1 and eng._compact_force_pending_iter == 0
+    # 第 8 轮：②③都到期 → 同一条催促同时包含两项要求与候选表
+    eng._iteration = 8
+    eng.check_progress_and_compact(320000, h)
+    nag = last()
+    assert count() == 2 and "② compact(clear_thinking=true)" in nag and "③ compact(force=true)" in nag
+    assert "clear_thinking=true" in nag and "id 1002 | read |" in nag and "checklist" in nag
+    assert eng._compact_hint_pending_iter == 8 and eng._compact_force_pending_iter == 8
+    # 模型只完成②（精简后仍 70%）：②待办结束、结果提示③仍未完成；③待办保留
+    r = _clear_thinking(eng, h, 224000, monkeypatch)
+    assert eng._compact_hint_pending_iter is None and eng._compact_force_pending_iter == 8
+    assert "③仍未完成" in r and "force=true" in r
+    # 第 16 轮：只催促③（含候选表，不含 clear_thinking 要求）
+    eng._iteration = 16
+    eng.check_progress_and_compact(320000, h)
+    nag = last()
+    assert count() == 3 and "③ compact(force=true)" in nag and "② compact(clear_thinking=true)" not in nag
+    assert "id 1002 | read |" in nag and "clear_thinking=true" not in nag
+    assert eng._compact_force_pending_iter == 16
+    # force 精简失败 / 未加 force 的普通精简：不算完成③
+    eng._after_compact_force({"id": "1002", "force": True, "replace": "x"}, "错误：未找到 id#1002")
+    assert eng._compact_force_pending_iter == 16
+    r2 = eng._after_compact_force({"id": "1002", "force": False, "replace": "x"}, "已精简：id 1002 x")
+    assert r2 == "已精简：id 1002 x" and eng._compact_force_pending_iter == 16
+    # force 精简成功 → ③待办结束，结果附"②③均已完成"
+    r3 = eng._after_compact_force(
+        {"id": "1002", "force": "true", "replace": "摘要"}, "已精简：id 1002 对应的工具返回结果，从5000字符精简到2字符。"
+    )
+    assert eng._compact_force_pending_iter is None and "②③均已完成" in r3
+    for it in range(17, 50):
+        eng._iteration = it
+        eng.check_progress_and_compact(320000, h)
+    assert count() == 3
+    # 先完成③再完成②：③完成时提示②仍未完成
+    eng4 = _thinking_engine(monkeypatch)
+    eng4._get_effective_compact_threshold = lambda: 320000
+    h4 = MessageHistory()
+    h4.add_user("任务", merge=False)
+    h4.add_assistant("旧输出")
+    h4.mark_iteration_start()
+    h4._prompt_tokens = 260000
+    eng4._history = h4
+    eng4.check_progress_and_compact(320000, h4)
+    assert eng4._compact_force_pending_iter == 0
+    r4 = eng4._after_compact_force({"ts": f"{D} 10:00", "force": True, "replace": "x"}, "已精简：[x] user消息")
+    assert "②仍未完成" in r4 and eng4._compact_hint_pending_iter == 0
+    # 提醒周期之外的常规 force 精简：不附说明
+    eng4._compact_force_hint_shown = False
+    assert eng4._after_compact_force({"id": "1", "force": True}, "已精简：id 1") == "已精简：id 1"
+
+
+def test_compact_schema_force_aligned_with_hint():
+    """事务#3729：compact 工具 schema（每轮随 tools 发送）的 force 说明与提醒③对齐——允许提醒后对窗口外旧内容
+    置 true，不再一律禁止"为省空间用 force"；提醒文案要求②③同一轮并发并含候选表占位"""
+    from peng.config.loader import LLMConfig
+
+    tool = CompactTool()
+    for desc in (tool.description, tool.parameters["properties"]["force"]["description"]):
+        assert "【上下文精简提醒】" in desc
+        assert "无提醒时单纯" in desc  # 仅提醒周期之外保留"单纯为省空间不要用"
+        assert "可大幅压缩" in desc
+    hint = LLMConfig().prompts.compact_force_hint
+    assert "同一轮工具调用中并发提交" in hint and "{candidates}" in hint
+    assert "提醒后 {nag_iters} 轮迭代内②③任一未完成都会再次提醒" in hint
 
 
 def test_hint_no_thinking_provider_no_nag(monkeypatch):
@@ -834,8 +1029,11 @@ def test_hint_nag_iterations_config(monkeypatch):
     cfg = LLMConfig()
     assert cfg.compact_hint_nag_iterations == 8
     assert "{nag_iters}" in cfg.prompts.compact_force_hint
-    assert "{nag_iters}" in cfg.prompts.compact_clear_thinking_nag
-    assert ToolExecutionEngine._COMPACT_FORCE_HINT_MARK in cfg.prompts.compact_clear_thinking_nag
+    assert "{candidates}" in cfg.prompts.compact_force_hint  # 事务#3729：引擎生成的窗口外候选表
+    assert "{nag_iters}" in cfg.prompts.compact_hint_nag
+    assert ToolExecutionEngine._COMPACT_FORCE_HINT_MARK in cfg.prompts.compact_hint_nag
+    assert "{missing}" in cfg.prompts.compact_hint_nag and "{demands}" in cfg.prompts.compact_hint_nag
+    assert "{candidates}" in cfg.prompts.compact_hint_nag_demand_force
     eng = _make_check_engine(monkeypatch)
 
     def _cfg(n):
@@ -869,6 +1067,7 @@ def test_hint_ratios_configurable(monkeypatch):
 
     # 非法值回退默认；low >= high 时钳制
     eng = _make_check_engine(monkeypatch)
+    del eng._compact_hint_ratios  # 撤销 _make_check_engine 固定的 0.8/0.6，改测真实配置读取
     monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(0.7, 0.4))
     assert eng._compact_hint_ratios() == (0.7, 0.4)
     monkeypatch.setattr("peng.llm.tool_engine.load_config", lambda: _cfg(2, 0.9))
@@ -905,7 +1104,7 @@ def test_hint_ratios_configurable(monkeypatch):
 
 
 def test_hint_with_over_threshold_both_once(monkeypatch):
-    """超阈值时：80% 提醒仍只一次，restart 型提醒按每3轮节流照常"""
+    """超阈值时：精简提醒仍只一次，restart 型提醒按每3轮节流照常"""
     h = MessageHistory()
     h.add_user("任务", merge=False)
     h._prompt_tokens = 560000

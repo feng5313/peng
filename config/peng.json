@@ -98,7 +98,7 @@
     "repeated_phrase_maxlen": 256,
     "compact_threshold": 320000,
     "compact_window_iterations": 3,
-    "compact_hint_high_ratio": 0.8,
+    "compact_hint_high_ratio": 0.88,
     "compact_hint_low_ratio": 0.6,
     "timeout": 60.0,
     "timeout_connect": 30.0,
