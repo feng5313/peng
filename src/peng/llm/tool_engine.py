@@ -1357,6 +1357,7 @@ class MessageHistory:
         vision: bool = False,
         preserve_thinking: bool = False,
         apply_system_prompt_as_user: bool = True,
+        thinking_persistence: bool = True,
     ) -> list[dict]:
         """转换为 API 格式
 
@@ -1374,6 +1375,13 @@ class MessageHistory:
                   reasoning_content。实机验证 swift/llama.cpp 后端会把 assistant
                   消息中的 reasoning_content 渲染回 prompt（模型可复用上轮思考），
                   代价是消耗额外输入 token，故默认 False 剥离以节省 token
+            thinking_persistence: provider 配置 thinking_persistence（默认 True）。
+                thinking_type="thinking" 时是否把历史 reasoning_content 回传给模型：
+                - True: DeepSeek 风格，API 要求所有 assistant 消息携带该字段，始终保留
+                - False: GLM-5.x 等——响应带 reasoning_content 字段但实测不复用历史思考，
+                  回传只会让模型被自身退化思考 priming 复读（事务#3875 根治#3874
+                  "I'm repeating myself..." 144 轮字节级相同死循环），与 thinking_type=None
+                  同款路径剥离
             apply_system_prompt_as_user: 是否应用 llm.system_prompt_as_user 转换
                 （事务#3328，默认 True=发送API请求与持久化to_context均应用）：
                 - "on": 系统提示词改为上下文用户提示词第一项（不发送 system role）
@@ -1422,7 +1430,17 @@ class MessageHistory:
 
         # 是否在序列化中保留思考内容（事务#2111：qwen 系列 preserve_thinking 可选，
         # 默认 False；DeepSeek 风格 "thinking" 因 API 强制要求始终保留）
-        keep_reasoning = thinking_type == "thinking" or bool(preserve_thinking)
+        # 🔧 事务#3875：thinking_type="thinking" 只决定"响应里 reasoning_content 字段的
+        # 解析方式"，是否把历史思考回传给模型还须看 provider 的 thinking_persistence：
+        # GLM-5.x 响应同样带 reasoning_content 字段却配置 thinking_persistence=false
+        # （实测 GLM 不复用历史思考，每次重新思考），此前仍被逐轮原样回传——一旦某轮
+        # 思考退化（#3874 实测：616 字符退化思考原样回传 13 轮、72 字符
+        # "I'm repeating myself. Let me stop thinking and give a direct answer now."
+        # 原样回传 144 轮，字节级完全相同），模型被自身复读模式 priming，后续每轮
+        # thinking 都是同一串模式补全，tool 结果再长也不读，死循环提示全部无效。
+        keep_reasoning = bool(preserve_thinking) or (
+            thinking_type == "thinking" and thinking_persistence
+        )
 
         # 跟踪最近一次带 tool_calls 的 assistant 在 result 中的索引
         pending_tc_idx = -1
@@ -1573,6 +1591,7 @@ class MessageHistory:
             # 失败死循环（20:08~20:19 连续 7 轮）。
             if (
                 thinking_type == "thinking"
+                and keep_reasoning  # 事务#3875：不回传思考的模型（GLM thinking_persistence=false）走 thinking_type=None 同款路径，不补空串
                 and msg.get("role") == "assistant"
                 and "reasoning_content" not in msg
                 and "reasoning_content" not in out
@@ -1819,6 +1838,7 @@ class MessageHistory:
         end=-1,
         thinking_type: str | None = None,
         preserve_thinking: bool = False,
+        thinking_persistence: bool = True,
     ) -> int:
         """估算 token 数量（基于实际 API payload 大小）
 
@@ -1837,7 +1857,10 @@ class MessageHistory:
             thinking_type: 当前provider的thinking处理类型（None/其他=剥离思考）
             preserve_thinking: 是否保留思考内容（与to_api_format同义）
         """
-        keep_reasoning = thinking_type == "thinking" or bool(preserve_thinking)
+        # 事务#3875：与 to_api_format 同口径——thinking_type="thinking" 还须 thinking_persistence
+        keep_reasoning = bool(preserve_thinking) or (
+            thinking_type == "thinking" and thinking_persistence
+        )
         all_msgs = ([self._system_message] if self._system_message else []) + self._messages
         if end == -1:
             sliced = all_msgs[begin:]
@@ -3481,6 +3504,9 @@ class ToolExecutionEngine:
             hint = f"⚠️ 这是第{loop_n}次检测到死循环！行为模式重复。{hint} 如果再次陷入同样的循环，系统将中止事务！"
         else:
             hint = f"⚠️  死循环检测： {similar_count}轮迭代相似度≥{THRESHOLD}。{hint}"
+        # 事务#3875：先清空回传的退化思考（priming 样本），再注入提示，否则提示会被
+        # 上百份相同 reasoning 模式淹没（#3874 实测 22 次提示全部无效）
+        self._break_reasoning_priming(task_id, history, f"跨轮相似度{similar_count}轮≥{THRESHOLD}")
         history.add_user(hint)
         self._save_history(history)
         get_output_manager().write_output(
@@ -4710,6 +4736,17 @@ class ToolExecutionEngine:
         cfg = getattr(self.llm, "provider_config", None)
         return bool(cfg.get("preserve_thinking", False)) if isinstance(cfg, dict) else False
 
+    def _provider_thinking_persistence(self) -> bool:
+        """读取当前 provider 的 thinking_persistence 配置（事务#3875）
+
+        含义：thinking_type="thinking"（响应带 reasoning_content 字段）的模型是否会复用
+        history 中的 reasoning_content。DeepSeek 风格默认 True；GLM-5.x 等配置 false
+        （实测不复用、每次重新思考）。provider_config 缺失时按默认 True 处理，
+        与 loader.thinking_persistence 默认值一致，保证既有 DeepSeek 行为不变。
+        """
+        cfg = getattr(self.llm, "provider_config", None)
+        return bool(cfg.get("thinking_persistence", True)) if isinstance(cfg, dict) else True
+
     # ==================== 上下文长度优化（事务#2114） ====================
 
     def _get_compact_hint_threshold(self) -> int:
@@ -5327,12 +5364,51 @@ class ToolExecutionEngine:
         return n if n > 0 else 8
 
     def _keeps_reasoning_in_context(self) -> bool:
-        """历史思考内容是否随请求回传（thinking_type="thinking" 或 provider preserve_thinking=true）
+        """历史思考内容是否随请求回传（provider preserve_thinking=true，或 thinking_type="thinking"
+        且 provider thinking_persistence=true）
 
         与 to_api_format/estimate_tokens 的 keep_reasoning 同口径。为 false 时请求序列化本就
         剥离 reasoning_content，clear_thinking 清空不减少请求 token（提醒中注明可跳过、不催促）。
+        🔧 事务#3875：thinking_type="thinking" 单独不再意味着回传——GLM-5.x 配置
+        thinking_persistence=false，此前退化 reasoning 逐轮回传导致 #3874 复读死循环。
         """
-        return self.llm.thinking_type == "thinking" or self._provider_preserve_thinking()
+        if self._provider_preserve_thinking():
+            return True
+        return self.llm.thinking_type == "thinking" and self._provider_thinking_persistence()
+
+    def _break_reasoning_priming(self, task_id, history, trigger: str) -> bool:
+        """死循环干预：清空历史 reasoning_content 的回传，打破模型被自身退化思考 priming 的复读模式（事务#3875）
+
+        根因：历史思考随请求回传时（_keeps_reasoning_in_context），一旦某轮思考退化，prompt 里就
+        累积 N 份相同的 reasoning→tool→result 三元组，模型对此只会做模式补全（#3874 实测：
+        72 字符 "I'm repeating myself. Let me stop thinking and give a direct answer now."
+        字节级相同回传 144 轮，tool 结果再长也不读，22 次死循环提示全部无效）。
+        清空回传的 reasoning = 删掉 prompt 里的 priming 样本；仅置空 reasoning_content，
+        不动 content/tool_calls（DeepSeek 要求键存在、空串可接受）。provider 本就不回传思考时为空操作。
+
+        Returns:
+            是否实际清空了思考内容
+        """
+        try:
+            if not self._keeps_reasoning_in_context():
+                return False
+            ok, msg = history.clear_all_thinking()
+            if not ok:
+                return False
+            logger.warning(f"🧹 [ToolEngine] 事务#{task_id}死循环干预[{trigger}]：{msg}")
+            get_output_manager().write_output(
+                task_id=task_id,
+                content=(
+                    f"{ANSI_COLORS.get('bright_red')}🧹 死循环干预：已清空历史思考回传"
+                    f"（{trigger}）。模型此前被自身重复的思考模式锁定，"
+                    f"下一轮请基于工具结果重新思考，不要再复述之前的思考。{ANSI_COLORS.get('reset')}\n"
+                ),
+                source="system",
+            )
+            return True
+        except Exception as e:  # 干预失败不能影响主流程
+            logger.debug(f"_break_reasoning_priming failed: {e}")
+            return False
 
     def check_progress_and_compact(self, threshold: int, history: MessageHistory):
         # 🔧 事务#2061：上下文紧张检测取「API真实值」与「估算值」的较大者。
@@ -5353,6 +5429,7 @@ class ToolExecutionEngine:
             history.estimate_tokens(
                 thinking_type=self.llm.thinking_type,
                 preserve_thinking=self._provider_preserve_thinking(),
+                thinking_persistence=self._provider_thinking_persistence(),  # 事务#3875：与请求序列化同口径
             ),
         )
         task = self.task_manager.get_task(self._task_id)
@@ -5673,6 +5750,7 @@ class ToolExecutionEngine:
             after = hist.estimate_tokens(
                 thinking_type=self.llm.thinking_type,
                 preserve_thinking=self._provider_preserve_thinking(),
+                thinking_persistence=self._provider_thinking_persistence(),  # 事务#3875：与请求序列化同口径
             )
         pct = (
             f"（压缩阈值 {threshold // 1024}K 的 {int(after * 100 / threshold)}%）"
@@ -5749,6 +5827,7 @@ class ToolExecutionEngine:
             hist.estimate_tokens(
                 thinking_type=self.llm.thinking_type,
                 preserve_thinking=self._provider_preserve_thinking(),
+                thinking_persistence=self._provider_thinking_persistence(),  # 事务#3875：与请求序列化同口径
             )
             if hist is not None
             else 0
@@ -6091,10 +6170,13 @@ class ToolExecutionEngine:
             # 🔧 事务#2111：qwen 系列 preserve_thinking=True 时请求中保留
             # reasoning_content（模型可复用上轮思考，代价是额外输入token）
             _preserve_thinking = self._provider_preserve_thinking()
+            # 🔧 事务#3875：GLM 等 thinking_persistence=false 的 "thinking" 类型不回传历史思考
+            _thinking_persistence = self._provider_thinking_persistence()
             current_messages = history.to_api_format(
                 thinking_type=self.llm.thinking_type,
                 vision=_vision_provider,
                 preserve_thinking=_preserve_thinking,
+                thinking_persistence=_thinking_persistence,
             )
             if history.size() > 5:
                 # 🔧 事务#2002：序列化键（provider+thinking_type+vision+preserve_thinking）
@@ -6110,6 +6192,7 @@ class ToolExecutionEngine:
                     self.llm.thinking_type,
                     _vision_provider,
                     _preserve_thinking,
+                    _thinking_persistence,  # 事务#3875：与 preserve_thinking 同理，热改配置改变序列化格式
                     load_config().llm.get_system_prompt_as_user_mode(),
                 )
                 if self._api_format_key is not None and _fmt_key != self._api_format_key:
@@ -6210,6 +6293,7 @@ class ToolExecutionEngine:
                                 and self._has_vision_provider_available()
                             ),
                             preserve_thinking=self._provider_preserve_thinking(),
+                            thinking_persistence=self._provider_thinking_persistence(),  # 事务#3875
                         )
 
                     # 思考模式确定（优先级从高到低）：
@@ -8226,6 +8310,9 @@ class ToolExecutionEngine:
                     content=f"{ANSI_COLORS.get('bright_yellow')}{_tl_intervention}{ANSI_COLORS.get('reset')}\n",
                     source="system",
                 )
+                # 事务#3875：同签名复读往往伴随退化思考回传 priming（#3874 12:27:10 即触发本检测，
+                # 3 次提示均无效），先清空回传的思考再注入提示
+                self._break_reasoning_priming(task_id, history, f"连续{_loop_count + 1}轮同签名工具调用")
                 history.add_user(_tl_intervention)
                 self._save_history(history)
 
