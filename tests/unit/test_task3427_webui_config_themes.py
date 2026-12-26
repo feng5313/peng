@@ -21,13 +21,13 @@ from peng.webui.routes.workdir_config import WORKDIR_HISTORY_LIMIT
 
 
 class TestWorkdirHistoryLimitConstant:
-    def test_constant_defined_with_3414_value(self):
-        """常量必须存在且保持#3414语义（MRU上限10条）。
+    def test_constant_defined_with_3942_value(self):
+        """常量必须存在且保持#3942语义（每个nest独立 MRU上限20条）。
 
-        模块级引用4处（_update_workdir_history/_sanitize出口/get_config），
+        模块级引用多处（_update_workdir_history/by_nest读取/get_config），
         删除定义即 NameError，此断言+import 即可拦截误删。
         """
-        assert WORKDIR_HISTORY_LIMIT == 10
+        assert WORKDIR_HISTORY_LIMIT == 20
 
 
 class TestApiConfigThemesIntegrity:

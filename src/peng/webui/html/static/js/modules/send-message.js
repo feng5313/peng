@@ -316,12 +316,16 @@ async function executeBuiltinCommand(cmd) {
             workdirInput.classList.remove('invalid');
           }
           // 同时调用 set-workdir 持久化到后端配置
+          // 🔧 事务#3942：带 nest 参数（/cd 在当前选中 nest 上执行，历史归属该 nest）；
+          // 捕获目标 nest 供响应显式归属（await 期间用户可能已切换 nest）
           try {
-            const wdResp = await fetch(`/api/set-workdir?path=${encodeURIComponent(data.path)}`, { method: 'POST' });
+            const targetNest = state.remoteNest;
+            const nestParam = targetNest ? `&nest=${encodeURIComponent(targetNest)}` : '';
+            const wdResp = await fetch(`/api/set-workdir?path=${encodeURIComponent(data.path)}${nestParam}`, { method: 'POST' });
             // 🔧 事务#3360：从响应刷新历史工作目录（后端已按MRU更新）
             const wdResult = await wdResp.json();
             if (wdResult && Array.isArray(wdResult.history)) {
-              setWorkdirHistory(wdResult.history);
+              setWorkdirHistory(wdResult.history, targetNest);
             }
           } catch (e) {
             console.warn('持久化工作目录失败:', e);

@@ -36,6 +36,8 @@ async function validateAndSetWorkdir(path, confirmed = false) {
     console.warn('[WORKDIR-DEBUG] 走远程分支, remoteNest:', state.remoteNest);
     // 🔧 内部统一使用正斜杠，仅UI显示时转换为平台本机格式
     const safePath = path.replace(/\\/g, '/');
+    // 🔧 事务#3942：捕获本次目标 nest，await 期间用户可能已切换到其他 nest
+    const targetNest = state.remoteNest;
     state.remoteNestRoot = safePath;
     state.workdir = safePath;
     // 🔧 事务#2156：仅当显示值实际变化时才写输入框——
@@ -46,15 +48,18 @@ async function validateAndSetWorkdir(path, confirmed = false) {
     }
     // 🔧 保存到本地 config.webui.workdir（save_only 跳过路径验证，远程路径本地不存在）
     try {
+      // 🔧 事务#3942：带 nest 参数，历史记录归属该 nest，响应 history 为该 nest 的历史
       const saveUrl = `/api/set-workdir?path=${encodeURIComponent(safePath)}&save_only=true` +
-        (confirmed ? '&record_history=true' : '');
+        (confirmed ? '&record_history=true' : '') +
+        `&nest=${encodeURIComponent(targetNest)}`;
       const response = await fetch(saveUrl, {
         method: 'POST',
       });
       // 🔧 事务#3360：从响应刷新历史工作目录（确认时后端按MRU更新，中间态返回当前值）
+      // 🔧 事务#3942：显式归属请求时的 nest（非当前显示 nest 时只更新缓存）
       const result = await response.json();
       if (result && Array.isArray(result.history)) {
-        setWorkdirHistory(result.history);
+        setWorkdirHistory(result.history, targetNest);
       }
     } catch (e) {
       console.warn('保存本地workdir配置失败:', e);
@@ -128,11 +133,49 @@ async function validateAndSetWorkdir(path, confirmed = false) {
 
 // ==================== 历史工作目录下拉框（事务#3360） ====================
 // 带输入的标准下拉框（combobox）：输入框与内嵌箭头一体化，
-// 最多10条历史按最近使用（MRU）排序，数据由后端 /api/set-workdir 持久化维护。
+// 历史（MRU 排序）按 nest 分别记录显示（事务#3942：每个 nest 独立上限20条），
+// 数据由后端 /api/set-workdir 持久化维护。
 // 交互：focus/箭头展开显示全部、输入实时过滤、选择项生效、外部点击/Esc关闭。
 
 // 🔧 当前过滤关键字（模块级）：打开时清空显示全部，输入时更新，响应刷新保持视图
 let _workdirHistoryFilter = '';
+
+/**
+ * 当前工作目录历史的 nest 归属键（事务#3942：历史按 nest 分别记录显示）
+ * state.remoteNest 为 null 表示本地（'local'），否则为远程 nest 名
+ * @returns {string}
+ */
+function _workdirHistoryNestKey() {
+  const nest = (typeof state !== 'undefined' && state.remoteNest) || null;
+  return (nest && nest !== 'local') ? nest : 'local';
+}
+
+/**
+ * 缓存按 nest 分组的历史并刷新当前 nest 的显示（事务#3942）
+ * @param {Object<string, string[]>} byNest - {nest名: [路径...]}
+ */
+function setWorkdirHistoryByNest(byNest) {
+  if (typeof state === 'undefined') return;
+  const clean = {};
+  if (byNest && typeof byNest === 'object') {
+    for (const [nest, list] of Object.entries(byNest)) {
+      if (!Array.isArray(list)) continue;
+      clean[nest] = list.filter((p) => typeof p === 'string' && p.trim() !== '');
+    }
+  }
+  state.workdirHistoryByNest = clean;
+  state.workdirHistory = clean[_workdirHistoryNestKey()] || [];
+  _renderWorkdirHistory(_workdirHistoryFilter);
+}
+
+/**
+ * 从当前 nest 的分组缓存重建 state.workdirHistory（切换 nest 后调用，事务#3942）
+ */
+function _refreshWorkdirHistoryForNest() {
+  const byNest = (typeof state !== 'undefined' && state.workdirHistoryByNest) || {};
+  const list = byNest[_workdirHistoryNestKey()] || [];
+  setWorkdirHistory(list);
+}
 
 /**
  * 历史去重同构键（与后端 _workdir_history_key 一致）：
@@ -155,21 +198,34 @@ function _workdirHistoryDedupKey(p) {
  * 响应刷新保持当前过滤视图（_workdirHistoryFilter），不因输入框已有值而突变
  * 🔧 事务#3414（风主追加）：同构去重兜底（斜杠方向/大小写不同的实质同一路径
  * 保留首次出现）——后端各出口已去重，此为显示最后关口防御
- * @param {string[]} history - 历史路径数组（MRU排序，最多10条）
+ * 🔧 事务#3942：nestKey 为该历史所属的 nest（缺省=当前 nest）。响应可能晚于
+ * 用户切换 nest 到达，显式归属防止 A nest 的历史写进 B 的分组缓存；非当前 nest
+ * 的响应只更新缓存、不改当前显示
+ * @param {string[]} history - 历史路径数组（MRU排序，上限20条）
+ * @param {string} [nestKey] - 历史所属 nest 归属键（'local' 或远程 nest 名）
  */
-function setWorkdirHistory(history) {
+function setWorkdirHistory(history, nestKey) {
   // state 为全局顶层 const（不挂 window），typeof 检查防御 state.js 未加载场景
   if (typeof state === 'undefined') return;
   const raw = Array.isArray(history)
     ? history.filter((h) => typeof h === 'string' && h.trim() !== '')
     : [];
   const seen = new Set();
-  state.workdirHistory = raw.filter((p) => {
+  const deduped = raw.filter((p) => {
     const key = _workdirHistoryDedupKey(p);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
+  const owner = typeof nestKey === 'string' && nestKey ? nestKey : _workdirHistoryNestKey();
+  // 同步进分组缓存：切换 nest 再切回时显示的是最新而非 loadConfig 时的旧快照
+  if (!state.workdirHistoryByNest || typeof state.workdirHistoryByNest !== 'object') {
+    state.workdirHistoryByNest = {};
+  }
+  state.workdirHistoryByNest[owner] = deduped;
+  // 🔧 事务#3942：仅当响应归属当前 nest 时才替换显示，避免切换竞态下串组
+  if (owner !== _workdirHistoryNestKey()) return;
+  state.workdirHistory = deduped;
   _renderWorkdirHistory(_workdirHistoryFilter);
 }
 

@@ -114,8 +114,9 @@ async function loadWebUIConfig() {
   }
 
   // 🔧 事务#3360：初始化历史工作目录下拉框数据
-  if (Array.isArray(config.workdir_history)) {
-    setWorkdirHistory(config.workdir_history);
+  // 🔧 事务#3942：历史按 nest 分组，缓存全部分组并显示当前 nest 的历史
+  if (config.workdir_history_by_nest && typeof config.workdir_history_by_nest === 'object') {
+    setWorkdirHistoryByNest(config.workdir_history_by_nest);
   }
 
   // 加载主题配置
