@@ -265,6 +265,10 @@ _STREAM_KEPT_WAIT_MAX_SECONDS = 300
 # 同哲学），走正常迭代流程让跨迭代死循环检测自然接管。
 _EMPTY_ARGS_RETRY_MAX = 3
 
+# wait 工具（等待外部进度）与本批其他工具同批调用时延后到最后串行执行（见
+# _execute_tools_parallel）：wait 计时不能与启动/查询外部进度的工具同时开始。
+WAIT_TOOL_NAME = "wait"
+
 
 def _stream_kept_breaker_wait(rounds: int) -> int:
     """断流保留响应熔断：按连续保留轮数计算限频等待秒数（0=不等待）
@@ -8847,6 +8851,9 @@ class ToolExecutionEngine:
         """
         并行执行多个工具调用
 
+        wait 工具（等待外部进度）与本批其他工具同批调用时，其他工具全部执行完毕后
+        才串行执行 wait：wait 计时不能与启动/查询外部进度的工具同时开始，否则等待无意义。
+
         Args:
             tool_calls: 工具调用列表
 
@@ -8859,8 +8866,19 @@ class ToolExecutionEngine:
         if not tool_calls:
             return []
 
-        tasks = [self._execute_tool(tc) for tc in tool_calls]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # wait 调用延后到本批其他工具全部完成之后（按原顺序串行），结果按下标回填
+        deferred: list[int] = []
+        tasks: list[asyncio.Future[str | DualOutput]] = []
+        for idx, tc in enumerate(tool_calls):
+            name, _ = self._get_tool_call_name_and_args(tc)
+            if name == WAIT_TOOL_NAME:
+                deferred.append(idx)
+            else:
+                tasks.append(self._execute_tool(tc))
+        results: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
+
+        for idx in deferred:
+            results.insert(idx, await self._execute_tool(tool_calls[idx]))
 
         # 处理异常结果
         final_results: list[str | DualOutput] = []
