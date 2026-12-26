@@ -255,6 +255,31 @@ class TestUpdateWorkdirHistory:
         finally:
             mod._get_selected_nest_conn = orig
 
+    def test_group_platform_uses_majority_not_first(self):
+        """#3942：分组平台按多数路径风格推断，不被首位污染带偏
+
+        存量旧纯列表可能污染路径恰在首位（{epyc: ["/mnt/..", "D:/..", "D:/.."]}），
+        若按首条推断会误判整组为 posix，滤掉正确的 Windows 路径、保留污染。
+        """
+        import peng.webui.routes.workdir_config as mod
+
+        orig = mod._get_selected_nest_conn
+        try:
+            mod._get_selected_nest_conn = lambda n: None  # 连接不可用，走路径风格推断
+            # 污染在首位，但 Windows 占多数(2:1) → 判为 windows，保留 Windows 滤除 POSIX
+            polluted = ["/mnt/leak", "D:\\a", "D:\\b"]
+            assert mod._group_platform(polluted, "epyc") == "windows"
+            got = mod._get_workdir_history_by_nest({"workdir_history_by_nest": {"epyc": polluted}})
+            assert got == {"epyc": ["D:\\a", "D:\\b"]}, got
+            # 反向：Windows 污染在首位，POSIX 占多数 → 判为 posix
+            polluted2 = ["D:\\leak", "/mnt/a", "/mnt/b"]
+            assert mod._group_platform(polluted2, "ub") == "posix"
+            # 平票(1:1) → 回退首条
+            tie = ["/mnt/x", "D:\\y"]
+            assert mod._group_platform(tie, "z") == "posix"
+        finally:
+            mod._get_selected_nest_conn = orig
+
     def test_persisted_platform_filters_polluted_storage(self):
         """#3942：读出口按已持久化的分组平台滤除污染（不依赖连接）"""
         import peng.webui.routes.workdir_config as mod

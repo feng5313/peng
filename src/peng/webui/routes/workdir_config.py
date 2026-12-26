@@ -202,7 +202,12 @@ def _nest_platform(nest: str | None) -> str | None:
 
 def _group_platform(group: object, nest: str | None) -> str | None:
     """历史分组的平台：优先已持久化的 platform 字段，其次 nest 平台，最后由组内
-    首条可判定路径的风格推断（连接不可用时的兜底，确保过滤永不失效）"""
+    **多数**路径的风格推断（连接不可用时的兜底，确保过滤永不失效）
+
+    用多数而非首条：存量污染可能恰在首位（如旧纯列表 {epyc: ["/mnt/..","D:/.."]}），
+    以首条推断会把整组误判为 posix，反而滤掉正确的 Windows 路径、保留污染路径。
+    正确路径必然占多数，故按计数取多数；平票回退首条。
+    """
     if isinstance(group, dict):
         p = group.get("platform")
         if p in ("windows", "posix"):
@@ -210,12 +215,21 @@ def _group_platform(group: object, nest: str | None) -> str | None:
     np = _nest_platform(nest)
     if np:
         return np
-    paths = group.get("paths", []) if isinstance(group, dict) else (group if isinstance(group, list) else [])
-    for h in paths if isinstance(paths, list) else []:
-        pp = _path_platform(h) if isinstance(h, str) else None
-        if pp:
-            return pp
-    return None
+    counts: dict[str, int] = {}
+    first: str | None = None
+    for h in _group_paths(group):
+        pp = _path_platform(h)
+        if not pp:
+            continue
+        if first is None:
+            first = pp
+        counts[pp] = counts.get(pp, 0) + 1
+    if not counts:
+        return None
+    # 多数平台；平票回退首条（正确路径占多数，污染为少数）
+    max_count = max(counts.values())
+    winners = [p for p, n in counts.items() if n == max_count]
+    return winners[0] if len(winners) == 1 else (first or winners[0])
 
 
 def _group_paths(group: object) -> list[str]:
