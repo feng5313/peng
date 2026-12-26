@@ -580,17 +580,29 @@ class LocalExecutor:
                 )
 
             # 2. 保存到 config/nest.json（触发重新注册同步给host）
+            #    统一走 peng.nest.config：原子写 + 备份镜像；主文件损坏时拒绝覆盖（事务#3767）
+            from peng.nest.config import (
+                NestConfigError,
+                load_nest_config,
+                nest_config_path,
+                save_nest_config,
+            )
+
             project_root = Path(__file__).resolve().parent.parent.parent.parent
-            nest_json_path = project_root / "config" / "nest.json"
+            nest_json_path = nest_config_path(project_root)
 
             if not nest_json_path.exists():
                 return NestResponse.make_error(
                     params.get("_request_id", ""), f"配置文件不存在: {nest_json_path}"
                 )
 
-            # 读取并更新
-            with open(nest_json_path, encoding="utf-8") as f:
-                nest_data = json.load(f)
+            try:
+                nest_data = load_nest_config(project_root)
+            except NestConfigError as e:
+                logger.error(f"set_workdir 拒绝写入损坏的 nest.json: {e}")
+                return NestResponse.make_error(
+                    params.get("_request_id", ""), f"config/nest.json 已损坏，拒绝覆盖: {e}"
+                )
 
             instances = nest_data.setdefault("instances", {})
 
@@ -616,8 +628,7 @@ class LocalExecutor:
             instance = instances.setdefault(target_name, {})
             instance["workdir"] = workdir
 
-            with open(nest_json_path, "w", encoding="utf-8") as f:
-                json.dump(nest_data, f, ensure_ascii=False, indent=2)
+            save_nest_config(nest_data, project_root)
 
             logger.info(f"远程workdir已保存到nest.json: {nest_name} -> {workdir}")
 

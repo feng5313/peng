@@ -24,10 +24,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def _get_project_root() -> Path:
@@ -36,14 +39,16 @@ def _get_project_root() -> Path:
 
 
 def _load_nest_config() -> dict:
-    """加载 config/nest.json 配置"""
-    config_path = _get_project_root() / "config" / "nest.json"
-    if not config_path.exists():
-        return {}
+    """加载 config/nest.json 配置（统一入口 peng.nest.config）
+
+    损坏且无法恢复时记 warning 并返回 {}（此处只用于推断默认 nest/本机身份，无更优选择）。
+    """
+    from peng.nest.config import NestConfigError, load_nest_config
+
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+        return load_nest_config(_get_project_root())
+    except NestConfigError as e:
+        logger.warning(f"config/nest.json 不可用: {e}")
         return {}
 
 

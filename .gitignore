@@ -68,7 +68,11 @@ parts2/
 # 🔧 事务#2609：反斜杠整串文件名形态（'C:\Users\...' 是单个文件名、无/）[A-Za-z]:/ 匹配不到，
 # 曾被 iteration backup / AutoCodeUpdate 的 git add -A 卷入提交；[A-Za-z]:* 同时兜住两形态
 [A-Za-z]:*
+# nest 实例配置（config/nest.json）：本机运行时状态（实例/host/port/self/workdir），各机器不同，禁止入库；
+# .bak 为崩溃恢复备份、.tmp 为 fsync 原子写临时文件（事务#3767）
 nest.json
+nest.json.bak
+nest.json.tmp
 test_large_file.py
 
 # 🔧 事务#2402：项目根散落的调试截图/临时图像（窗口截屏、UI状态图等

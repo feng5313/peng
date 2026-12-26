@@ -174,6 +174,45 @@ def test_preserve_round_trip_restore():
     assert out1 == out2
 
 
+# ==================== 事务#3938：clear_all_thinking 后 qwen 不再输出思考 ====================
+
+
+def test_qwen_preserve_clear_thinking_strips_empty_reasoning():
+    """事务#3938（风主#17490）：clear_all_thinking 把 reasoning_content 置空串后，
+    qwen/preserve_thinking 保留模式序列化不得输出空串 rc 键，也不得产生空 assistant
+
+    #3936 实测根因：95 条 assistant 带空串 rc → Qwen3.8 模板（preserve_thinking=true）
+    渲染 '<think>\\n\\n</think>\\n\\n' 空块，与关闭思考格式相同 → 模型被 priming 成
+    不再思考。剥离空串键后模板按"无思考轮"渲染（与模型未思考的自然形态一致）。
+    """
+    h = _make_history()
+    ok, msg = h.clear_all_thinking()
+    assert ok and "已清空全部历史思考内容" in msg
+    out = h.to_api_format(
+        thinking_type="chat_template_kwargs", vision=False, preserve_thinking=True
+    )
+    # 无任何空串 reasoning_content；清空的 thinking-only 消息不产生空 assistant
+    assert all(m.get("reasoning_content") != "" for m in out), out
+    for m in _assistant_msgs(out):
+        assert m.get("content") or m.get("tool_calls"), m
+    # 非 DeepSeek 风格也不回填空串
+    assert all("reasoning_content" not in m for m in _assistant_msgs(out))
+    # tool_calls 前驱关系保持完整，tool 结果不丢（_make_history：sys(as user)+任务+追问）
+    roles = [m["role"] for m in out]
+    assert roles == ["user", "user", "assistant", "tool", "assistant", "user"], roles
+    assert any(m.get("role") == "tool" and _body(m["content"]) == "文件内容A" for m in out)
+    assert _assistant_msgs(out)[0]["tool_calls"][0]["id"] == "c1"
+
+
+def test_deepseek_clear_thinking_keeps_empty_reasoning():
+    """事务#3938：DeepSeek "thinking" 风格 clear 后空串 rc 必须保留（API 强制字段，缺失 400）"""
+    h = _make_history()
+    h.clear_all_thinking()
+    out = h.to_api_format(thinking_type="thinking", vision=False)
+    assistants = _assistant_msgs(out)
+    assert all(m.get("reasoning_content") == "" for m in assistants), assistants
+
+
 # ==================== DeepSeek "thinking" 回归（行为不变） ====================
 
 

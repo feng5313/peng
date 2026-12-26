@@ -385,9 +385,12 @@ class TestIterationSnapshotManifest:
             ToolBackupManager, "_snapshot_git_dispatch",
             lambda *a, **k: dict(git_meta),
         )
+        _heads_calls: list[dict] = []
+        def _fake_get_all_heads(task_id, nest_name=None, remote_heads=None):
+            _heads_calls.append({"nest": nest_name, "remote_heads": remote_heads})
+            return "head1234"
         monkeypatch.setattr(
-            ExternalFileBackup, "get_all_heads",
-            staticmethod(lambda task_id, nest_name=None: "head1234"),
+            ExternalFileBackup, "get_all_heads", staticmethod(_fake_get_all_heads),
         )
         monkeypatch.setattr(
             tb.HistoryBackupManager, "backup",
@@ -401,6 +404,33 @@ class TestIterationSnapshotManifest:
         assert meta["external_head_commit"] == "head1234"
         assert meta["external_manifest"] == ["/ext/f.txt", "/ext2/g.txt"]
         assert meta["backup_policy"] == "workdir_scope"
+        # 🔧 事务#3903：git meta 无 drive_heads 键（非远程/未收集）→ remote_heads=None 现取
+        assert _heads_calls == [{"nest": None, "remote_heads": None}]
+
+    def test_meta_reuses_drive_heads_from_git_snapshot(self, tmp_path, monkeypatch):
+        """事务#3903：远程 git 快照脚本顺路收集的盘符 HEAD 直接复用（省一次 HTTP）"""
+        monkeypatch.setattr(tb.HistoryBackupManager, "backup", staticmethod(lambda *a, **k: "h"))
+        monkeypatch.setattr(tb, "manifest_get", lambda task_id: [])
+        git_meta = {
+            "commit_hash": "aaa", "branch_name": "b", "workdir": str(tmp_path),
+            "nest_name": "epyc", "file_paths": [], "timestamp": "", "rollback_cmd": "",
+            "drive_heads": {"D": "dhead"},
+        }
+        monkeypatch.setattr(
+            ToolBackupManager, "_snapshot_git_dispatch",
+            lambda *a, **k: dict(git_meta),
+        )
+        seen: list[dict] = []
+        def _fake(task_id, nest_name=None, remote_heads=None):
+            seen.append({"nest": nest_name, "remote_heads": remote_heads})
+            return {"": "local", **(remote_heads or {})}
+        monkeypatch.setattr(ExternalFileBackup, "get_all_heads", staticmethod(_fake))
+        meta = ToolBackupManager.create_iteration_snapshot(
+            task_id=882, history_context="{}", checklist="", iteration=1,
+            workdir=str(tmp_path), nest_name="epyc",
+        )
+        assert seen == [{"nest": "epyc", "remote_heads": {"D": "dhead"}}]
+        assert meta["external_head_commit"] == {"": "local", "D": "dhead"}
 
 
 # ==================== 7. 迭代回滚：manifest 精确恢复集 ====================

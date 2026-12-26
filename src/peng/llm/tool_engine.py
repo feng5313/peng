@@ -265,6 +265,10 @@ _STREAM_KEPT_WAIT_MAX_SECONDS = 300
 # 同哲学），走正常迭代流程让跨迭代死循环检测自然接管。
 _EMPTY_ARGS_RETRY_MAX = 3
 
+# wait 工具（等待外部进度）与本批其他工具同批调用时延后到最后串行执行（见
+# _execute_tools_parallel）：wait 计时不能与启动/查询外部进度的工具同时开始。
+WAIT_TOOL_NAME = "wait"
+
 
 def _stream_kept_breaker_wait(rounds: int) -> int:
     """断流保留响应熔断：按连续保留轮数计算限频等待秒数（0=不等待）
@@ -1357,6 +1361,7 @@ class MessageHistory:
         vision: bool = False,
         preserve_thinking: bool = False,
         apply_system_prompt_as_user: bool = True,
+        thinking_persistence: bool = True,
     ) -> list[dict]:
         """转换为 API 格式
 
@@ -1374,6 +1379,13 @@ class MessageHistory:
                   reasoning_content。实机验证 swift/llama.cpp 后端会把 assistant
                   消息中的 reasoning_content 渲染回 prompt（模型可复用上轮思考），
                   代价是消耗额外输入 token，故默认 False 剥离以节省 token
+            thinking_persistence: provider 配置 thinking_persistence（默认 True）。
+                thinking_type="thinking" 时是否把历史 reasoning_content 回传给模型：
+                - True: DeepSeek 风格，API 要求所有 assistant 消息携带该字段，始终保留
+                - False: GLM-5.x 等——响应带 reasoning_content 字段但实测不复用历史思考，
+                  回传只会让模型被自身退化思考 priming 复读（事务#3875 根治#3874
+                  "I'm repeating myself..." 144 轮字节级相同死循环），与 thinking_type=None
+                  同款路径剥离
             apply_system_prompt_as_user: 是否应用 llm.system_prompt_as_user 转换
                 （事务#3328，默认 True=发送API请求与持久化to_context均应用）：
                 - "on": 系统提示词改为上下文用户提示词第一项（不发送 system role）
@@ -1422,7 +1434,17 @@ class MessageHistory:
 
         # 是否在序列化中保留思考内容（事务#2111：qwen 系列 preserve_thinking 可选，
         # 默认 False；DeepSeek 风格 "thinking" 因 API 强制要求始终保留）
-        keep_reasoning = thinking_type == "thinking" or bool(preserve_thinking)
+        # 🔧 事务#3875：thinking_type="thinking" 只决定"响应里 reasoning_content 字段的
+        # 解析方式"，是否把历史思考回传给模型还须看 provider 的 thinking_persistence：
+        # GLM-5.x 响应同样带 reasoning_content 字段却配置 thinking_persistence=false
+        # （实测 GLM 不复用历史思考，每次重新思考），此前仍被逐轮原样回传——一旦某轮
+        # 思考退化（#3874 实测：616 字符退化思考原样回传 13 轮、72 字符
+        # "I'm repeating myself. Let me stop thinking and give a direct answer now."
+        # 原样回传 144 轮，字节级完全相同），模型被自身复读模式 priming，后续每轮
+        # thinking 都是同一串模式补全，tool 结果再长也不读，死循环提示全部无效。
+        keep_reasoning = bool(preserve_thinking) or (
+            thinking_type == "thinking" and thinking_persistence
+        )
 
         # 跟踪最近一次带 tool_calls 的 assistant 在 result 中的索引
         pending_tc_idx = -1
@@ -1471,6 +1493,17 @@ class MessageHistory:
 
             is_thinking_only = msg.get("role") == "assistant" and msg.get(self._THINKING_ONLY)
 
+            # 🔧 事务#3938（风主#17490）：思考已被清空（clear_all_thinking 置空串，或模型
+            # 本轮未产出思考）的 thinking-only 消息在保留模式下同样跳过——否则合并进相邻
+            # assistant 会把空串 reasoning_content 注入一条本无思考的消息，独立输出则产生
+            # content:"" + reasoning_content:"" 的空 assistant。#3936 实测：clear 后 95 条
+            # assistant 带空串 rc，Qwen3.8 模板（preserve_thinking=true）渲染为
+            # '<think>\n\n</think>\n\n' 空块——与模板关闭思考时的格式完全相同，连续数十轮
+            # 空块把模型 priming 成"不需要思考"，此后再也不输出思考（88 轮新消息 rc 全空）
+            if is_thinking_only and not (msg.get("reasoning_content") or "").strip():
+                i += 1
+                continue
+
             if is_thinking_only:
                 if not keep_reasoning:
                     # 非保留模式：跳过纯 thinking 消息
@@ -1512,14 +1545,22 @@ class MessageHistory:
             # 带 reasoning_content 的 assistant 消息
             if msg.get("role") == "assistant" and "reasoning_content" in msg:
                 _flush_pending_cleanup()
+                out = _clean_output(msg)
                 if keep_reasoning:
-                    out = _clean_output(msg)
-                    result.append(out)
+                    # 🔧 事务#3938（风主#17490）：空串 reasoning_content 只在 DeepSeek 风格
+                    # （API 强制每条 assistant 携带该字段）保留；qwen/preserve_thinking 路径
+                    # 剥离空串键——Qwen3.8 模板对空串渲染 '<think>\n\n</think>\n\n' 空块，
+                    # 与关闭思考格式相同，clear_all_thinking 后连续数十轮空块把模型
+                    # priming 成不再思考（#3936 实测）。剥离后与模型未思考时的自然形态
+                    # 一致（无 rc 键），模板按无思考轮渲染（见 test2111 no_empty_backfill）
+                    if not (out.get("reasoning_content") or "").strip() and not (
+                        thinking_type == "thinking" and thinking_persistence
+                    ):
+                        out.pop("reasoning_content", None)
                 else:
                     # 非保留模式：去掉 reasoning_content
-                    out = _clean_output(msg)
                     out.pop("reasoning_content", None)
-                    result.append(out)
+                result.append(out)
                 if "tool_calls" in msg:
                     pending_tc_idx = len(result) - 1
                 i += 1
@@ -1573,6 +1614,7 @@ class MessageHistory:
             # 失败死循环（20:08~20:19 连续 7 轮）。
             if (
                 thinking_type == "thinking"
+                and keep_reasoning  # 事务#3875：不回传思考的模型（GLM thinking_persistence=false）走 thinking_type=None 同款路径，不补空串
                 and msg.get("role") == "assistant"
                 and "reasoning_content" not in msg
                 and "reasoning_content" not in out
@@ -1819,6 +1861,7 @@ class MessageHistory:
         end=-1,
         thinking_type: str | None = None,
         preserve_thinking: bool = False,
+        thinking_persistence: bool = True,
     ) -> int:
         """估算 token 数量（基于实际 API payload 大小）
 
@@ -1837,7 +1880,10 @@ class MessageHistory:
             thinking_type: 当前provider的thinking处理类型（None/其他=剥离思考）
             preserve_thinking: 是否保留思考内容（与to_api_format同义）
         """
-        keep_reasoning = thinking_type == "thinking" or bool(preserve_thinking)
+        # 事务#3875：与 to_api_format 同口径——thinking_type="thinking" 还须 thinking_persistence
+        keep_reasoning = bool(preserve_thinking) or (
+            thinking_type == "thinking" and thinking_persistence
+        )
         all_msgs = ([self._system_message] if self._system_message else []) + self._messages
         if end == -1:
             sliced = all_msgs[begin:]
@@ -2640,6 +2686,10 @@ class ToolExecutionEngine:
         # 下一轮迭代开始时若指纹相同（如API受限重试期间history无任何变化），
         # 跳过回滚备份记录等操作。None 表示尚无成功备份基线。
         self._last_backup_fingerprint: str | None = None
+        # 🔧 事务#3903：迭代快照后台 task（与 LLM 流式并行，首个工具执行前 join）
+        self._iter_snap_task: asyncio.Future | None = None
+        self._iter_snap_started: float = 0.0
+        self._iter_snap_budget: float = 0.0
 
         # 系统报错去重：追踪最近的系统报错签名，避免重复报告撑爆上下文
         self._recent_system_errors: list[str] = []
@@ -3481,6 +3531,9 @@ class ToolExecutionEngine:
             hint = f"⚠️ 这是第{loop_n}次检测到死循环！行为模式重复。{hint} 如果再次陷入同样的循环，系统将中止事务！"
         else:
             hint = f"⚠️  死循环检测： {similar_count}轮迭代相似度≥{THRESHOLD}。{hint}"
+        # 事务#3875：先清空回传的退化思考（priming 样本），再注入提示，否则提示会被
+        # 上百份相同 reasoning 模式淹没（#3874 实测 22 次提示全部无效）
+        self._break_reasoning_priming(task_id, history, f"跨轮相似度{similar_count}轮≥{THRESHOLD}")
         history.add_user(hint)
         self._save_history(history)
         get_output_manager().write_output(
@@ -4710,6 +4763,17 @@ class ToolExecutionEngine:
         cfg = getattr(self.llm, "provider_config", None)
         return bool(cfg.get("preserve_thinking", False)) if isinstance(cfg, dict) else False
 
+    def _provider_thinking_persistence(self) -> bool:
+        """读取当前 provider 的 thinking_persistence 配置（事务#3875）
+
+        含义：thinking_type="thinking"（响应带 reasoning_content 字段）的模型是否会复用
+        history 中的 reasoning_content。DeepSeek 风格默认 True；GLM-5.x 等配置 false
+        （实测不复用、每次重新思考）。provider_config 缺失时按默认 True 处理，
+        与 loader.thinking_persistence 默认值一致，保证既有 DeepSeek 行为不变。
+        """
+        cfg = getattr(self.llm, "provider_config", None)
+        return bool(cfg.get("thinking_persistence", True)) if isinstance(cfg, dict) else True
+
     # ==================== 上下文长度优化（事务#2114） ====================
 
     def _get_compact_hint_threshold(self) -> int:
@@ -4910,6 +4974,11 @@ class ToolExecutionEngine:
             history: 消息历史对象
         """
         try:
+            # 🔧 事务#3903：先收口上一轮后台快照（正常路径已在首个工具执行前 join，
+            # 此处兜底 LLM 重试/钩子阻断等未经工具批次直接进入下一轮的情况，
+            # 保证指纹比较与快照串行语义）
+            await self._join_iteration_backup(task_id)
+
             # 🔧 事务#2484：退避期内直接跳过——快照失败后立即重试大概率再超时
             # （每轮烧满预算）；指数退避给系统留出恢复窗口，成功后清零。
             if time.monotonic() < self._iter_snap_skip_until:
@@ -4966,80 +5035,129 @@ class ToolExecutionEngine:
 
             iteration = self._iteration + 1  # self._iteration 在工具执行后才自增
 
-            # 🔧 事务#2087：迭代快照同样受总预算约束——大仓库 add -A 分钟级
-            # 耗时会卡住整轮迭代（LLM 调用前静默）。超预算跳过本轮快照
-            # （to_thread 线程后台自然完成），无回滚链接为安全降级。
+            # 🔧 事务#2087：迭代快照受总预算约束——大仓库 add -A 分钟级耗时
+            # 超预算跳过本轮快照（无回滚链接为安全降级）+ 指数退避（#2484）。
+            # 🔧 事务#3903：快照后台化——与 LLM 流式调用并行。LLM 生成期间不修改
+            # 任何文件，快照记录的仍是"本轮起点状态"，语义不变；在首个工具执行前
+            # （_run_tool_batch 开头）join，超预算则 cancel（to_thread 线程自然完成、
+            # 结果丢弃）+ 退避，与旧版串行超时同口径。
+            # epyc 实测（#3902，114 轮）：串行快照每轮 2.3~3.1s 占迭代周期 39%，
+            # 而 LLM 输出均 4.2s → 并行后快照耗时基本被 LLM 生成完全掩盖。
             from peng.config.loader import get_snapshot_budget_seconds
 
             _iter_budget = get_snapshot_budget_seconds()
-            try:
-                if _iter_budget > 0:
-                    meta = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            ToolBackupManager.create_iteration_snapshot,
-                            task_id=task_id,
-                            history_context=history_context,
-                            checklist=checklist,
-                            iteration=iteration,
-                            workdir=task_workdir,
-                            nest_name=task_nest,
-                        ),
-                        timeout=_iter_budget,
-                    )
-                else:
-                    meta = await asyncio.to_thread(
-                        ToolBackupManager.create_iteration_snapshot,
-                        task_id=task_id,
-                        history_context=history_context,
-                        checklist=checklist,
-                        iteration=iteration,
-                        workdir=task_workdir,
-                        nest_name=task_nest,
-                    )
-            except asyncio.TimeoutError:
-                # 🔧 事务#2484：指数退避（60/120/240/480s 封顶）——失败立即
-                # 重试会每轮烧满预算；退避期间跳过快照，无回滚点为安全降级
-                self._iter_snap_fail_count += 1
-                _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
-                self._iter_snap_skip_until = time.monotonic() + _backoff
-                logger.warning(
-                    f"迭代快照超预算{_iter_budget}s(task#{task_id}, iter#{iteration})，"
-                    f"跳过本轮快照，{_backoff:.0f}s 后自动重试"
-                )
-                _iter_warn = (
-                    f"⚠️ 迭代备份快照超过 {_iter_budget}s 预算已跳过"
-                    f"（本轮无回滚点，上一轮快照仍可用，{_backoff:.0f}s 后重试）。\n"
-                )
+            self._iter_snap_started = time.monotonic()
+            self._iter_snap_budget = _iter_budget
+            self._iter_snap_task = asyncio.ensure_future(self._iteration_snapshot_bg(
+                task_id=task_id,
+                history_context=history_context,
+                checklist=checklist,
+                iteration=iteration,
+                workdir=task_workdir,
+                nest_name=task_nest,
+                fingerprint=fingerprint,
+            ))
+        except Exception as e:
+            logger.debug(f"迭代备份失败(task#{task_id}): {e}", exc_info=True)
+
+    async def _iteration_snapshot_bg(
+        self,
+        task_id: int,
+        history_context: str,
+        checklist: str,
+        iteration: int,
+        workdir: str,
+        nest_name: str | None,
+        fingerprint: str,
+    ) -> None:
+        """后台迭代快照（事务#3903）：create_iteration_snapshot → 成功更新指纹基线 +
+        写回滚链接；全部备份失败计入退避。超时由 _join_iteration_backup 统一控制
+        （cancel 本 task：CancelledError 原样抛出，不更新指纹、不写链接）。"""
+        try:
+            meta = await asyncio.to_thread(
+                ToolBackupManager.create_iteration_snapshot,
+                task_id=task_id,
+                history_context=history_context,
+                checklist=checklist,
+                iteration=iteration,
+                workdir=workdir,
+                nest_name=nest_name,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"迭代备份失败(task#{task_id}): {e}", exc_info=True)
+            return
+        if not meta:
+            # 🔧 事务#2484：全部备份失败同样计入退避（轻度：60s 起步）
+            self._iter_snap_fail_count += 1
+            _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
+            self._iter_snap_skip_until = time.monotonic() + _backoff
+            logger.debug(
+                f"迭代备份未生成(task#{task_id}, iter#{iteration})，{_backoff:.0f}s 后重试"
+            )
+            return
+
+        # 备份成功：更新指纹基线（全部失败时不更新，下一轮自动重试）
+        self._last_backup_fingerprint = fingerprint
+        self._iter_snap_fail_count = 0
+        self._iter_snap_skip_until = 0.0
+
+        display = ToolBackupManager.generate_iteration_backup_display(meta)
+        if display:
+            get_output_manager().write_output(
+                task_id=task_id,
+                content=f"{ANSI_COLORS.get('bright_cyan', '')}{display}{ANSI_COLORS.get('reset', '')}\n",
+                source="system",
+            )
+
+    async def _join_iteration_backup(self, task_id: int | None = None) -> None:
+        """等待后台迭代快照完成——快照与主流程之间唯一的同步点（事务#3903）。
+
+        调用时机：①首个工具执行前（_run_tool_batch 开头，保证快照不混入本轮工具
+        修改）②下一轮迭代准备前（_create_iteration_backup 开头，LLM 重试/钩子
+        阻断等路径兜底）③事务结束前（CompleteEvent 退出点）。
+        通常 LLM 已生成数秒、快照早已完成（瞬时返回）；LLM 极快时等待剩余预算；
+        超预算 → cancel 后台 task（to_thread 线程自然完成、commit 结果丢弃）+
+        指数退避 + 黄字提示，与旧版串行超时行为一致。"""
+        task = self._iter_snap_task
+        if task is None:
+            return
+        self._iter_snap_task = None
+        if self._iter_snap_budget > 0:
+            remaining = max(
+                self._iter_snap_budget - (time.monotonic() - self._iter_snap_started), 0.0
+            )
+        else:
+            remaining = None  # 预算 ≤0 = 不限时（与旧版 _iter_budget>0 分支同口径）
+        try:
+            await asyncio.wait_for(task, timeout=remaining)
+        except asyncio.TimeoutError:
+            # wait_for 已 cancel task；to_thread 线程后台自然完成，结果丢弃
+            self._iter_snap_fail_count += 1
+            _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
+            self._iter_snap_skip_until = time.monotonic() + _backoff
+            _tid = task_id if task_id is not None else (self._task or {}).get("id")
+            logger.warning(
+                f"迭代快照超预算{self._iter_snap_budget:.0f}s(task#{_tid})，"
+                f"跳过本轮快照，{_backoff:.0f}s 后自动重试"
+            )
+            _iter_warn = (
+                f"⚠️ 迭代备份快照超过 {self._iter_snap_budget:.0f}s 预算已跳过"
+                f"（本轮无回滚点，上一轮快照仍可用，{_backoff:.0f}s 后重试）。\n"
+            )
+            if _tid is not None:
                 get_output_manager().write_output(
-                    task_id=task_id,
+                    task_id=_tid,
                     content=f"{ANSI_COLORS.get('bright_yellow')}{_iter_warn}{ANSI_COLORS.get('reset')}",
                     source="system",
                 )
-                return
-            if not meta:
-                # 🔧 事务#2484：全部备份失败同样计入退避（轻度：60s 起步）
-                self._iter_snap_fail_count += 1
-                _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
-                self._iter_snap_skip_until = time.monotonic() + _backoff
-                logger.debug(
-                    f"迭代备份未生成(task#{task_id}, iter#{iteration})，{_backoff:.0f}s 后重试"
-                )
-                return
-
-            # 备份成功：更新指纹基线（全部失败时不更新，下一轮自动重试）
-            self._last_backup_fingerprint = fingerprint
-            self._iter_snap_fail_count = 0
-            self._iter_snap_skip_until = 0.0
-
-            display = ToolBackupManager.generate_iteration_backup_display(meta)
-            if display:
-                get_output_manager().write_output(
-                    task_id=task_id,
-                    content=f"{ANSI_COLORS.get('bright_cyan', '')}{display}{ANSI_COLORS.get('reset', '')}\n",
-                    source="system",
-                )
+        except asyncio.CancelledError:
+            # 外层（事务取消/生成器关闭）取消主流程：原样传播，后台 task 由 loop 结束
+            raise
         except Exception as e:
-            logger.debug(f"迭代备份失败(task#{task_id}): {e}", exc_info=True)
+            # 后台 task 自身异常（_iteration_snapshot_bg 已兜底，此处仅防御）
+            logger.debug(f"迭代备份 join 异常(task#{task_id}): {e}", exc_info=True)
 
     def _count_output_lines(self, task_id: int) -> int:
         """统计事务输出文件当前总行数"""
@@ -5327,12 +5445,51 @@ class ToolExecutionEngine:
         return n if n > 0 else 8
 
     def _keeps_reasoning_in_context(self) -> bool:
-        """历史思考内容是否随请求回传（thinking_type="thinking" 或 provider preserve_thinking=true）
+        """历史思考内容是否随请求回传（provider preserve_thinking=true，或 thinking_type="thinking"
+        且 provider thinking_persistence=true）
 
         与 to_api_format/estimate_tokens 的 keep_reasoning 同口径。为 false 时请求序列化本就
         剥离 reasoning_content，clear_thinking 清空不减少请求 token（提醒中注明可跳过、不催促）。
+        🔧 事务#3875：thinking_type="thinking" 单独不再意味着回传——GLM-5.x 配置
+        thinking_persistence=false，此前退化 reasoning 逐轮回传导致 #3874 复读死循环。
         """
-        return self.llm.thinking_type == "thinking" or self._provider_preserve_thinking()
+        if self._provider_preserve_thinking():
+            return True
+        return self.llm.thinking_type == "thinking" and self._provider_thinking_persistence()
+
+    def _break_reasoning_priming(self, task_id, history, trigger: str) -> bool:
+        """死循环干预：清空历史 reasoning_content 的回传，打破模型被自身退化思考 priming 的复读模式（事务#3875）
+
+        根因：历史思考随请求回传时（_keeps_reasoning_in_context），一旦某轮思考退化，prompt 里就
+        累积 N 份相同的 reasoning→tool→result 三元组，模型对此只会做模式补全（#3874 实测：
+        72 字符 "I'm repeating myself. Let me stop thinking and give a direct answer now."
+        字节级相同回传 144 轮，tool 结果再长也不读，22 次死循环提示全部无效）。
+        清空回传的 reasoning = 删掉 prompt 里的 priming 样本；仅置空 reasoning_content，
+        不动 content/tool_calls（DeepSeek 要求键存在、空串可接受）。provider 本就不回传思考时为空操作。
+
+        Returns:
+            是否实际清空了思考内容
+        """
+        try:
+            if not self._keeps_reasoning_in_context():
+                return False
+            ok, msg = history.clear_all_thinking()
+            if not ok:
+                return False
+            logger.warning(f"🧹 [ToolEngine] 事务#{task_id}死循环干预[{trigger}]：{msg}")
+            get_output_manager().write_output(
+                task_id=task_id,
+                content=(
+                    f"{ANSI_COLORS.get('bright_red')}🧹 死循环干预：已清空历史思考回传"
+                    f"（{trigger}）。模型此前被自身重复的思考模式锁定，"
+                    f"下一轮请基于工具结果重新思考，不要再复述之前的思考。{ANSI_COLORS.get('reset')}\n"
+                ),
+                source="system",
+            )
+            return True
+        except Exception as e:  # 干预失败不能影响主流程
+            logger.debug(f"_break_reasoning_priming failed: {e}")
+            return False
 
     def check_progress_and_compact(self, threshold: int, history: MessageHistory):
         # 🔧 事务#2061：上下文紧张检测取「API真实值」与「估算值」的较大者。
@@ -5353,6 +5510,7 @@ class ToolExecutionEngine:
             history.estimate_tokens(
                 thinking_type=self.llm.thinking_type,
                 preserve_thinking=self._provider_preserve_thinking(),
+                thinking_persistence=self._provider_thinking_persistence(),  # 事务#3875：与请求序列化同口径
             ),
         )
         task = self.task_manager.get_task(self._task_id)
@@ -5673,6 +5831,7 @@ class ToolExecutionEngine:
             after = hist.estimate_tokens(
                 thinking_type=self.llm.thinking_type,
                 preserve_thinking=self._provider_preserve_thinking(),
+                thinking_persistence=self._provider_thinking_persistence(),  # 事务#3875：与请求序列化同口径
             )
         pct = (
             f"（压缩阈值 {threshold // 1024}K 的 {int(after * 100 / threshold)}%）"
@@ -5749,6 +5908,7 @@ class ToolExecutionEngine:
             hist.estimate_tokens(
                 thinking_type=self.llm.thinking_type,
                 preserve_thinking=self._provider_preserve_thinking(),
+                thinking_persistence=self._provider_thinking_persistence(),  # 事务#3875：与请求序列化同口径
             )
             if hist is not None
             else 0
@@ -5828,6 +5988,9 @@ class ToolExecutionEngine:
         # 跳过快照（无回滚点为安全降级），成功后清零。
         self._iter_snap_fail_count: int = 0
         self._iter_snap_skip_until: float = 0.0
+        # 🔧 事务#3903：上一轮运行遗留的后台快照 task 不再等待（线程自然完成、
+        # 结果丢弃），本次运行重新建立基线
+        self._iter_snap_task = None
         # 死循环检测
         self._iteration_strings: list[str] = []
         self._consecutive_dead_loops: int = 0
@@ -6054,6 +6217,8 @@ class ToolExecutionEngine:
                     # flow==prompt 时，block 则结束 run_stream
                     if reason:
                         history.add_user(reason)
+                    # 🔧 事务#3903：本轮 LLM 未调用、未经工具批次，收口后台快照
+                    await self._join_iteration_backup(task_id)
                     yield CompleteEvent(
                         content=reason or "钩子阻止了 LLM 调用",
                         iterations=self._iteration,
@@ -6091,10 +6256,13 @@ class ToolExecutionEngine:
             # 🔧 事务#2111：qwen 系列 preserve_thinking=True 时请求中保留
             # reasoning_content（模型可复用上轮思考，代价是额外输入token）
             _preserve_thinking = self._provider_preserve_thinking()
+            # 🔧 事务#3875：GLM 等 thinking_persistence=false 的 "thinking" 类型不回传历史思考
+            _thinking_persistence = self._provider_thinking_persistence()
             current_messages = history.to_api_format(
                 thinking_type=self.llm.thinking_type,
                 vision=_vision_provider,
                 preserve_thinking=_preserve_thinking,
+                thinking_persistence=_thinking_persistence,
             )
             if history.size() > 5:
                 # 🔧 事务#2002：序列化键（provider+thinking_type+vision+preserve_thinking）
@@ -6110,6 +6278,7 @@ class ToolExecutionEngine:
                     self.llm.thinking_type,
                     _vision_provider,
                     _preserve_thinking,
+                    _thinking_persistence,  # 事务#3875：与 preserve_thinking 同理，热改配置改变序列化格式
                     load_config().llm.get_system_prompt_as_user_mode(),
                 )
                 if self._api_format_key is not None and _fmt_key != self._api_format_key:
@@ -6210,6 +6379,7 @@ class ToolExecutionEngine:
                                 and self._has_vision_provider_available()
                             ),
                             preserve_thinking=self._provider_preserve_thinking(),
+                            thinking_persistence=self._provider_thinking_persistence(),  # 事务#3875
                         )
 
                     # 思考模式确定（优先级从高到低）：
@@ -7990,6 +8160,18 @@ class ToolExecutionEngine:
                 """
                 rollback_metas_inner: list[dict | None] = []
 
+                # 🔧 事务#3903：迭代快照与本轮 LLM 生成并行，必须在首个工具执行
+                # 前 join（工具会修改 workdir，否则快照可能混入本轮修改）。
+                # 通常 LLM 生成数秒后快照早已完成（瞬时）；等待计入 _snap_elapsed。
+                _iter_snap_t0 = time.monotonic()
+                await self._join_iteration_backup(task_id)
+                _iter_snap_wait = time.monotonic() - _iter_snap_t0
+                if _iter_snap_wait > 1.0:
+                    logger.info(
+                        f"迭代快照join等待{_iter_snap_wait:.1f}s(task#{task_id})："
+                        f"LLM 生成快于快照，已被串行化"
+                    )
+
                 async def _snapshots() -> None:
                     for tc in tool_calls:
                         tool_name_sn = (
@@ -8226,6 +8408,9 @@ class ToolExecutionEngine:
                     content=f"{ANSI_COLORS.get('bright_yellow')}{_tl_intervention}{ANSI_COLORS.get('reset')}\n",
                     source="system",
                 )
+                # 事务#3875：同签名复读往往伴随退化思考回传 priming（#3874 12:27:10 即触发本检测，
+                # 3 次提示均无效），先清空回传的思考再注入提示
+                self._break_reasoning_priming(task_id, history, f"连续{_loop_count + 1}轮同签名工具调用")
                 history.add_user(_tl_intervention)
                 self._save_history(history)
 
@@ -8654,6 +8839,9 @@ class ToolExecutionEngine:
                 # 🔧 事务#3598：子事务处理正常结束，把report通过info发送给父事务（根事务/无父则忽略）。
                 # 此时状态仍为running（completed由服务在进程退出后标记），因此不能靠状态检测，必须在此显式发送。
                 self._notify_parent_finished(content, exit_control=exit_control)
+                # 🔧 事务#3903：最后一轮若无工具调用则未经工具批次，收口后台快照
+                # （保证末轮回滚链接写入 output 后再结束）
+                await self._join_iteration_backup(task_id)
                 # 无钩子提示，正常结束（使用钩子可能修改过的 response）
                 yield CompleteEvent(content=content, iterations=self._iteration)
                 return
@@ -8662,6 +8850,9 @@ class ToolExecutionEngine:
     async def _execute_tools_parallel(self, tool_calls: list[Any]) -> list[str | DualOutput]:
         """
         并行执行多个工具调用
+
+        wait 工具（等待外部进度）与本批其他工具同批调用时，其他工具全部执行完毕后
+        才串行执行 wait：wait 计时不能与启动/查询外部进度的工具同时开始，否则等待无意义。
 
         Args:
             tool_calls: 工具调用列表
@@ -8675,8 +8866,19 @@ class ToolExecutionEngine:
         if not tool_calls:
             return []
 
-        tasks = [self._execute_tool(tc) for tc in tool_calls]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # wait 调用延后到本批其他工具全部完成之后（按原顺序串行），结果按下标回填
+        deferred: list[int] = []
+        tasks: list[asyncio.Future[str | DualOutput]] = []
+        for idx, tc in enumerate(tool_calls):
+            name, _ = self._get_tool_call_name_and_args(tc)
+            if name == WAIT_TOOL_NAME:
+                deferred.append(idx)
+            else:
+                tasks.append(self._execute_tool(tc))
+        results: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
+
+        for idx in deferred:
+            results.insert(idx, await self._execute_tool(tool_calls[idx]))
 
         # 处理异常结果
         final_results: list[str | DualOutput] = []

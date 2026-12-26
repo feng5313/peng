@@ -140,11 +140,15 @@ class TestFileChannelRouting:
         assert r.returncode == 0 and r.stdout == '{"commit_hash": "abc123"}'
         assert len(api_calls) == 1 and api_calls[0][0] == "/api/nest/write_file"
         body = api_calls[0][1]
-        assert body["nest"] == "testnest" and body["content"] == big_code
+        assert body["nest"] == "testnest"
+        # 🔧 事务#3903：下发的脚本由 _wrap_self_deleting 包为"执行完自删"引导脚本
+        # （原脚本以字符串常量嵌入、exec 运行），不再是裸脚本
+        assert body["content"] == tb._wrap_self_deleting(big_code, body["path"])
+        assert "_PENG_SRC = " in body["content"] and "payload_line_x" in body["content"]
+        assert "_peng_os.remove(_PENG_PATH)" in body["content"]
         assert body["path"].startswith("/tmp/peng_pyexec_") and body["path"].endswith(".py")
-        # 命令行只放路径 + best-effort 清理
-        assert exec_calls[0] == f'python "{body["path"]}"', "命令行只放路径"
-        assert len(exec_calls) == 2 and "os.remove" in exec_calls[1]
+        # 命令行只放路径；自删包装后不再追加 os.remove 往返（#3903：省一次 HTTP）
+        assert exec_calls == [f'python "{body["path"]}"'], "命令行只放路径且无清理往返"
 
     def test_write_failure_returns_error_without_exec(self, monkeypatch):
         big_code = "# " + ("payload_line_x" * 480 + "\n")
