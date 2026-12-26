@@ -3578,12 +3578,34 @@ def cmd_info(args):
         return 0
 
     # 如果 info_value 参数有内容，追加到列表末尾（使用新格式，默认未读）
-    if isinstance(info_value, list):
-        new_info = " ".join(info_value)
-    else:
-        new_info = info_value
+    args.info = info_value
+    return _append_task_info(tm, args, task)
 
-    # 将 \n 转换为真正的换行符
+
+# 🔧 事务#3986：compact 指令固定文案。{task_id} 在运行时替换为选中事务ID。
+# 发送给目标事务后，目标事务大模型按指令把上下文要点记录到 checklist，再通过
+# `task restart <id>`（不带 --force，保留 checklist）重启自身，达到压缩上下文的目的。
+COMPACT_INFO_TEMPLATE = (
+    "事务#{task_id}当前上下文紧张，大模型降智严重，且进展缓慢！ "
+    "立刻把已完成事项，需要继续处理的事项，当前上下文内所有对继续处理的事项有用的信息,"
+    "重要决策的依据和结论，以及当前进展，相关代码详细位置和其他新发现的重要信息，"
+    "记录到 checklist。然后用工具调用'task restart {task_id}'（禁止添加--force）重启本事务。"
+)
+
+
+def _append_task_info(tm, args, task) -> int:
+    """
+    向事务追加一条注入信息（info），并按事务状态决定是否插入 resume 控制信号。
+
+    cmd_info / cmd_compact 共用的底层实现：
+    - running 状态下 info 会在下一次迭代自动注入，不插入 resume（避免多进程竞态）
+    - 其他状态插入 resume 控制信号，唤醒事务消费该 info
+    """
+    formatted_id = format_task_id(args.id, task)
+
+    new_info = getattr(args, "info", None)
+    if isinstance(new_info, list):
+        new_info = " ".join(new_info)
     new_info = get_text_from_args(new_info)
 
     # 发送者标识（事务#2089）：CLI调用者默认为风主；LLM工具调用时显式传入 事务#N
@@ -3610,10 +3632,30 @@ def cmd_info(args):
             tm.db.insert_task_control(args.id, "resume")
         else:
             print(f"{Colors.DIM}  事务正在运行中，info将在下一次迭代自动注入{Colors.RESET}")
-    else:
-        print(f"{Colors.RED}❌ 无法更新事务{Colors.RESET}", file=sys.stderr)
+        return 0
+
+    print(f"{Colors.RED}❌ 无法更新事务{Colors.RESET}", file=sys.stderr)
+    return 1
+
+
+def cmd_compact(args):
+    """
+    压缩指定事务的上下文（事务#3986）
+
+    向目标事务发送固定指令的 info：要求其把上下文要点（已完成事项、待办、重要决策依据、
+    代码位置、当前进展等）记录到 checklist，然后用 `task restart <id>`（不带 --force，
+    保留 checklist）重启自身，以清理上下文恢复大模型智力。
+    """
+    tm = get_task_manager()
+
+    task = tm.get_task(args.id)
+    if not task:
+        _print_task_not_found_debug_info(args.id)
         return 1
-    return 0
+
+    # 固定文案，{task_id} 自动替换为选中事务的ID
+    args.info = COMPACT_INFO_TEMPLATE.format(task_id=args.id)
+    return _append_task_info(tm, args, task)
 
 
 def cmd_prompt(args):
@@ -4718,6 +4760,21 @@ output/context 子命令的搜索参数:
         "LLM工具调用时会显式传入事务#ID）",
     )
     info_parser.set_defaults(func=cmd_info)
+
+    # compact 命令（事务#3986）：向指定事务发送固定指令 info，令其记录 checklist 后
+    # 通过 `task restart <id>`（不带 --force）重启自身以压缩上下文
+    compact_parser = subparsers.add_parser(
+        "compact",
+        help="压缩指定事务上下文（发送info令其记录checklist后重启自身，不带--force）",
+    )
+    compact_parser.add_argument("id", type=int, help="事务ID")
+    compact_parser.add_argument(
+        "--sender",
+        type=str,
+        default=None,
+        help="发送者标识（如 事务#2089；缺省=风主🍃，LLM工具调用时会显式传入事务#ID）",
+    )
+    compact_parser.set_defaults(func=cmd_compact)
 
     # output 命令（范围控制参数 --begin/--end/--head/--tail/--line-count 由全局注入，
     # 作用于输出文件自身行号，cmd_output 内部原生处理；--search 正则过滤内容列，事务#3725）

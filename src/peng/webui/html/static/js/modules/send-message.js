@@ -91,6 +91,13 @@ function processBuiltinCommand(content) {
     return { handled: true, command: 'task', args };
   }
 
+  // 事务#3986：/compact 压缩当前选中事务的上下文——发送固定指令 info，令其把上下文要点
+  // 记录到 checklist 后通过 `task restart <id>`（不带 --force）重启自身
+  if (trimmed === '/compact') {
+    const args = `compact ${state.currentTaskId}`;
+    return { handled: true, command: 'task', args };
+  }
+
   // /continue - 继续最近的消息
   if (trimmed === '/continue') {
     return { handled: true, command: 'continue' };
@@ -1473,6 +1480,7 @@ function showHelp() {
       <tr><td style="padding:4px 12px;color:#d29922;white-space:nowrap;font-family:monospace;">/cd &lt;目录&gt;</td><td style="padding:4px 8px;">切换后端工作目录</td></tr>
       <tr><td style="padding:4px 12px;color:#d29922;white-space:nowrap;font-family:monospace;">/go [提示]</td><td style="padding:4px 8px;">启动/继续执行事务</td></tr>
       <tr><td style="padding:4px 12px;color:#d29922;white-space:nowrap;font-family:monospace;">/restart</td><td style="padding:4px 8px;">清空上下文重启事务</td></tr>
+      <tr><td style="padding:4px 12px;color:#d29922;white-space:nowrap;font-family:monospace;">/compact</td><td style="padding:4px 8px;">压缩事务上下文（令其记录checklist后重启自身，保留checklist）</td></tr>
       <tr><td style="padding:4px 12px;color:#d29922;white-space:nowrap;font-family:monospace;">/clear-all-data --force</td><td style="padding:4px 8px;">清空所有数据</td></tr>
       <tr><td style="padding:4px 12px;color:#d29922;white-space:nowrap;font-family:monospace;">/reset-webui</td><td style="padding:4px 8px;">全面清理浏览器数据并刷新页面</td></tr>
       <tr><td style="padding:4px 12px;color:#d29922;white-space:nowrap;font-family:monospace;">/help</td><td style="padding:4px 8px;">显示帮助</td></tr>

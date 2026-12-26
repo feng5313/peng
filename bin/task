@@ -30,6 +30,7 @@
     task start <ID>             启动待定事务
     task status <ID> [状态]     显示或设置事务状态（pending/running/completed/failed）
     task info <ID> [信息]       事务信息操作（无参数=显示，有内容=添加，-d=清空）
+    task compact <ID>           压缩指定事务上下文（发送info令其记录checklist后重启自身，不带--force）
     task checklist <ID> [内容]  事务检查清单操作（无参数=显示，有内容=设置，-d=清空）
     task report <ID> [内容]     事务汇报操作（无参数=显示，有内容=设置，-d=清空）
     task output <ID> [选项]     显示事务输出文件内容（含回滚链接的行尾追加 [↩️R<ID>] 回滚ID标记）
