@@ -1489,6 +1489,17 @@ class MessageHistory:
 
             is_thinking_only = msg.get("role") == "assistant" and msg.get(self._THINKING_ONLY)
 
+            # 🔧 事务#3938（风主#17490）：思考已被清空（clear_all_thinking 置空串，或模型
+            # 本轮未产出思考）的 thinking-only 消息在保留模式下同样跳过——否则合并进相邻
+            # assistant 会把空串 reasoning_content 注入一条本无思考的消息，独立输出则产生
+            # content:"" + reasoning_content:"" 的空 assistant。#3936 实测：clear 后 95 条
+            # assistant 带空串 rc，Qwen3.8 模板（preserve_thinking=true）渲染为
+            # '<think>\n\n</think>\n\n' 空块——与模板关闭思考时的格式完全相同，连续数十轮
+            # 空块把模型 priming 成"不需要思考"，此后再也不输出思考（88 轮新消息 rc 全空）
+            if is_thinking_only and not (msg.get("reasoning_content") or "").strip():
+                i += 1
+                continue
+
             if is_thinking_only:
                 if not keep_reasoning:
                     # 非保留模式：跳过纯 thinking 消息
@@ -1530,14 +1541,22 @@ class MessageHistory:
             # 带 reasoning_content 的 assistant 消息
             if msg.get("role") == "assistant" and "reasoning_content" in msg:
                 _flush_pending_cleanup()
+                out = _clean_output(msg)
                 if keep_reasoning:
-                    out = _clean_output(msg)
-                    result.append(out)
+                    # 🔧 事务#3938（风主#17490）：空串 reasoning_content 只在 DeepSeek 风格
+                    # （API 强制每条 assistant 携带该字段）保留；qwen/preserve_thinking 路径
+                    # 剥离空串键——Qwen3.8 模板对空串渲染 '<think>\n\n</think>\n\n' 空块，
+                    # 与关闭思考格式相同，clear_all_thinking 后连续数十轮空块把模型
+                    # priming 成不再思考（#3936 实测）。剥离后与模型未思考时的自然形态
+                    # 一致（无 rc 键），模板按无思考轮渲染（见 test2111 no_empty_backfill）
+                    if not (out.get("reasoning_content") or "").strip() and not (
+                        thinking_type == "thinking" and thinking_persistence
+                    ):
+                        out.pop("reasoning_content", None)
                 else:
                     # 非保留模式：去掉 reasoning_content
-                    out = _clean_output(msg)
                     out.pop("reasoning_content", None)
-                    result.append(out)
+                result.append(out)
                 if "tool_calls" in msg:
                     pending_tc_idx = len(result) - 1
                 i += 1
@@ -2663,6 +2682,10 @@ class ToolExecutionEngine:
         # 下一轮迭代开始时若指纹相同（如API受限重试期间history无任何变化），
         # 跳过回滚备份记录等操作。None 表示尚无成功备份基线。
         self._last_backup_fingerprint: str | None = None
+        # 🔧 事务#3903：迭代快照后台 task（与 LLM 流式并行，首个工具执行前 join）
+        self._iter_snap_task: asyncio.Future | None = None
+        self._iter_snap_started: float = 0.0
+        self._iter_snap_budget: float = 0.0
 
         # 系统报错去重：追踪最近的系统报错签名，避免重复报告撑爆上下文
         self._recent_system_errors: list[str] = []
@@ -4947,6 +4970,11 @@ class ToolExecutionEngine:
             history: 消息历史对象
         """
         try:
+            # 🔧 事务#3903：先收口上一轮后台快照（正常路径已在首个工具执行前 join，
+            # 此处兜底 LLM 重试/钩子阻断等未经工具批次直接进入下一轮的情况，
+            # 保证指纹比较与快照串行语义）
+            await self._join_iteration_backup(task_id)
+
             # 🔧 事务#2484：退避期内直接跳过——快照失败后立即重试大概率再超时
             # （每轮烧满预算）；指数退避给系统留出恢复窗口，成功后清零。
             if time.monotonic() < self._iter_snap_skip_until:
@@ -5003,80 +5031,129 @@ class ToolExecutionEngine:
 
             iteration = self._iteration + 1  # self._iteration 在工具执行后才自增
 
-            # 🔧 事务#2087：迭代快照同样受总预算约束——大仓库 add -A 分钟级
-            # 耗时会卡住整轮迭代（LLM 调用前静默）。超预算跳过本轮快照
-            # （to_thread 线程后台自然完成），无回滚链接为安全降级。
+            # 🔧 事务#2087：迭代快照受总预算约束——大仓库 add -A 分钟级耗时
+            # 超预算跳过本轮快照（无回滚链接为安全降级）+ 指数退避（#2484）。
+            # 🔧 事务#3903：快照后台化——与 LLM 流式调用并行。LLM 生成期间不修改
+            # 任何文件，快照记录的仍是"本轮起点状态"，语义不变；在首个工具执行前
+            # （_run_tool_batch 开头）join，超预算则 cancel（to_thread 线程自然完成、
+            # 结果丢弃）+ 退避，与旧版串行超时同口径。
+            # epyc 实测（#3902，114 轮）：串行快照每轮 2.3~3.1s 占迭代周期 39%，
+            # 而 LLM 输出均 4.2s → 并行后快照耗时基本被 LLM 生成完全掩盖。
             from peng.config.loader import get_snapshot_budget_seconds
 
             _iter_budget = get_snapshot_budget_seconds()
-            try:
-                if _iter_budget > 0:
-                    meta = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            ToolBackupManager.create_iteration_snapshot,
-                            task_id=task_id,
-                            history_context=history_context,
-                            checklist=checklist,
-                            iteration=iteration,
-                            workdir=task_workdir,
-                            nest_name=task_nest,
-                        ),
-                        timeout=_iter_budget,
-                    )
-                else:
-                    meta = await asyncio.to_thread(
-                        ToolBackupManager.create_iteration_snapshot,
-                        task_id=task_id,
-                        history_context=history_context,
-                        checklist=checklist,
-                        iteration=iteration,
-                        workdir=task_workdir,
-                        nest_name=task_nest,
-                    )
-            except asyncio.TimeoutError:
-                # 🔧 事务#2484：指数退避（60/120/240/480s 封顶）——失败立即
-                # 重试会每轮烧满预算；退避期间跳过快照，无回滚点为安全降级
-                self._iter_snap_fail_count += 1
-                _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
-                self._iter_snap_skip_until = time.monotonic() + _backoff
-                logger.warning(
-                    f"迭代快照超预算{_iter_budget}s(task#{task_id}, iter#{iteration})，"
-                    f"跳过本轮快照，{_backoff:.0f}s 后自动重试"
-                )
-                _iter_warn = (
-                    f"⚠️ 迭代备份快照超过 {_iter_budget}s 预算已跳过"
-                    f"（本轮无回滚点，上一轮快照仍可用，{_backoff:.0f}s 后重试）。\n"
-                )
+            self._iter_snap_started = time.monotonic()
+            self._iter_snap_budget = _iter_budget
+            self._iter_snap_task = asyncio.ensure_future(self._iteration_snapshot_bg(
+                task_id=task_id,
+                history_context=history_context,
+                checklist=checklist,
+                iteration=iteration,
+                workdir=task_workdir,
+                nest_name=task_nest,
+                fingerprint=fingerprint,
+            ))
+        except Exception as e:
+            logger.debug(f"迭代备份失败(task#{task_id}): {e}", exc_info=True)
+
+    async def _iteration_snapshot_bg(
+        self,
+        task_id: int,
+        history_context: str,
+        checklist: str,
+        iteration: int,
+        workdir: str,
+        nest_name: str | None,
+        fingerprint: str,
+    ) -> None:
+        """后台迭代快照（事务#3903）：create_iteration_snapshot → 成功更新指纹基线 +
+        写回滚链接；全部备份失败计入退避。超时由 _join_iteration_backup 统一控制
+        （cancel 本 task：CancelledError 原样抛出，不更新指纹、不写链接）。"""
+        try:
+            meta = await asyncio.to_thread(
+                ToolBackupManager.create_iteration_snapshot,
+                task_id=task_id,
+                history_context=history_context,
+                checklist=checklist,
+                iteration=iteration,
+                workdir=workdir,
+                nest_name=nest_name,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"迭代备份失败(task#{task_id}): {e}", exc_info=True)
+            return
+        if not meta:
+            # 🔧 事务#2484：全部备份失败同样计入退避（轻度：60s 起步）
+            self._iter_snap_fail_count += 1
+            _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
+            self._iter_snap_skip_until = time.monotonic() + _backoff
+            logger.debug(
+                f"迭代备份未生成(task#{task_id}, iter#{iteration})，{_backoff:.0f}s 后重试"
+            )
+            return
+
+        # 备份成功：更新指纹基线（全部失败时不更新，下一轮自动重试）
+        self._last_backup_fingerprint = fingerprint
+        self._iter_snap_fail_count = 0
+        self._iter_snap_skip_until = 0.0
+
+        display = ToolBackupManager.generate_iteration_backup_display(meta)
+        if display:
+            get_output_manager().write_output(
+                task_id=task_id,
+                content=f"{ANSI_COLORS.get('bright_cyan', '')}{display}{ANSI_COLORS.get('reset', '')}\n",
+                source="system",
+            )
+
+    async def _join_iteration_backup(self, task_id: int | None = None) -> None:
+        """等待后台迭代快照完成——快照与主流程之间唯一的同步点（事务#3903）。
+
+        调用时机：①首个工具执行前（_run_tool_batch 开头，保证快照不混入本轮工具
+        修改）②下一轮迭代准备前（_create_iteration_backup 开头，LLM 重试/钩子
+        阻断等路径兜底）③事务结束前（CompleteEvent 退出点）。
+        通常 LLM 已生成数秒、快照早已完成（瞬时返回）；LLM 极快时等待剩余预算；
+        超预算 → cancel 后台 task（to_thread 线程自然完成、commit 结果丢弃）+
+        指数退避 + 黄字提示，与旧版串行超时行为一致。"""
+        task = self._iter_snap_task
+        if task is None:
+            return
+        self._iter_snap_task = None
+        if self._iter_snap_budget > 0:
+            remaining = max(
+                self._iter_snap_budget - (time.monotonic() - self._iter_snap_started), 0.0
+            )
+        else:
+            remaining = None  # 预算 ≤0 = 不限时（与旧版 _iter_budget>0 分支同口径）
+        try:
+            await asyncio.wait_for(task, timeout=remaining)
+        except asyncio.TimeoutError:
+            # wait_for 已 cancel task；to_thread 线程后台自然完成，结果丢弃
+            self._iter_snap_fail_count += 1
+            _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
+            self._iter_snap_skip_until = time.monotonic() + _backoff
+            _tid = task_id if task_id is not None else (self._task or {}).get("id")
+            logger.warning(
+                f"迭代快照超预算{self._iter_snap_budget:.0f}s(task#{_tid})，"
+                f"跳过本轮快照，{_backoff:.0f}s 后自动重试"
+            )
+            _iter_warn = (
+                f"⚠️ 迭代备份快照超过 {self._iter_snap_budget:.0f}s 预算已跳过"
+                f"（本轮无回滚点，上一轮快照仍可用，{_backoff:.0f}s 后重试）。\n"
+            )
+            if _tid is not None:
                 get_output_manager().write_output(
-                    task_id=task_id,
+                    task_id=_tid,
                     content=f"{ANSI_COLORS.get('bright_yellow')}{_iter_warn}{ANSI_COLORS.get('reset')}",
                     source="system",
                 )
-                return
-            if not meta:
-                # 🔧 事务#2484：全部备份失败同样计入退避（轻度：60s 起步）
-                self._iter_snap_fail_count += 1
-                _backoff = min(60 * (2 ** (self._iter_snap_fail_count - 1)), 480)
-                self._iter_snap_skip_until = time.monotonic() + _backoff
-                logger.debug(
-                    f"迭代备份未生成(task#{task_id}, iter#{iteration})，{_backoff:.0f}s 后重试"
-                )
-                return
-
-            # 备份成功：更新指纹基线（全部失败时不更新，下一轮自动重试）
-            self._last_backup_fingerprint = fingerprint
-            self._iter_snap_fail_count = 0
-            self._iter_snap_skip_until = 0.0
-
-            display = ToolBackupManager.generate_iteration_backup_display(meta)
-            if display:
-                get_output_manager().write_output(
-                    task_id=task_id,
-                    content=f"{ANSI_COLORS.get('bright_cyan', '')}{display}{ANSI_COLORS.get('reset', '')}\n",
-                    source="system",
-                )
+        except asyncio.CancelledError:
+            # 外层（事务取消/生成器关闭）取消主流程：原样传播，后台 task 由 loop 结束
+            raise
         except Exception as e:
-            logger.debug(f"迭代备份失败(task#{task_id}): {e}", exc_info=True)
+            # 后台 task 自身异常（_iteration_snapshot_bg 已兜底，此处仅防御）
+            logger.debug(f"迭代备份 join 异常(task#{task_id}): {e}", exc_info=True)
 
     def _count_output_lines(self, task_id: int) -> int:
         """统计事务输出文件当前总行数"""
@@ -5907,6 +5984,9 @@ class ToolExecutionEngine:
         # 跳过快照（无回滚点为安全降级），成功后清零。
         self._iter_snap_fail_count: int = 0
         self._iter_snap_skip_until: float = 0.0
+        # 🔧 事务#3903：上一轮运行遗留的后台快照 task 不再等待（线程自然完成、
+        # 结果丢弃），本次运行重新建立基线
+        self._iter_snap_task = None
         # 死循环检测
         self._iteration_strings: list[str] = []
         self._consecutive_dead_loops: int = 0
@@ -6133,6 +6213,8 @@ class ToolExecutionEngine:
                     # flow==prompt 时，block 则结束 run_stream
                     if reason:
                         history.add_user(reason)
+                    # 🔧 事务#3903：本轮 LLM 未调用、未经工具批次，收口后台快照
+                    await self._join_iteration_backup(task_id)
                     yield CompleteEvent(
                         content=reason or "钩子阻止了 LLM 调用",
                         iterations=self._iteration,
@@ -8074,6 +8156,18 @@ class ToolExecutionEngine:
                 """
                 rollback_metas_inner: list[dict | None] = []
 
+                # 🔧 事务#3903：迭代快照与本轮 LLM 生成并行，必须在首个工具执行
+                # 前 join（工具会修改 workdir，否则快照可能混入本轮修改）。
+                # 通常 LLM 生成数秒后快照早已完成（瞬时）；等待计入 _snap_elapsed。
+                _iter_snap_t0 = time.monotonic()
+                await self._join_iteration_backup(task_id)
+                _iter_snap_wait = time.monotonic() - _iter_snap_t0
+                if _iter_snap_wait > 1.0:
+                    logger.info(
+                        f"迭代快照join等待{_iter_snap_wait:.1f}s(task#{task_id})："
+                        f"LLM 生成快于快照，已被串行化"
+                    )
+
                 async def _snapshots() -> None:
                     for tc in tool_calls:
                         tool_name_sn = (
@@ -8741,6 +8835,9 @@ class ToolExecutionEngine:
                 # 🔧 事务#3598：子事务处理正常结束，把report通过info发送给父事务（根事务/无父则忽略）。
                 # 此时状态仍为running（completed由服务在进程退出后标记），因此不能靠状态检测，必须在此显式发送。
                 self._notify_parent_finished(content, exit_control=exit_control)
+                # 🔧 事务#3903：最后一轮若无工具调用则未经工具批次，收口后台快照
+                # （保证末轮回滚链接写入 output 后再结束）
+                await self._join_iteration_backup(task_id)
                 # 无钩子提示，正常结束（使用钩子可能修改过的 response）
                 yield CompleteEvent(content=content, iterations=self._iteration)
                 return

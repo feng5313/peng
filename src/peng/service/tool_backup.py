@@ -1139,13 +1139,38 @@ def _remote_temp_dir_cached(nest_name: str) -> str | None:
     return d
 
 
+def _wrap_self_deleting(code: str, remote_path: str) -> str:
+    """把远程脚本包装为"执行完自删"的引导脚本（事务#3903：省掉 os.remove 那次 HTTP 往返）
+
+    - 原脚本以字符串常量嵌入、不改动任何缩进/三引号内容，exec 方式运行；
+    - try/finally 自删：正常返回、异常、sys.exit(n) 均覆盖且退出码不变；
+      watchdog taskkill / os._exit 强杀路径无法自删，temp 残留无害（与旧版一致）；
+    - `__name__`/`__file__` 与直接 `python <file>` 运行保持一致。
+    """
+    return (
+        "import os as _peng_os\n"
+        f"_PENG_SRC = {code!r}\n"
+        f"_PENG_PATH = {remote_path!r}\n"
+        "try:\n"
+        "    _peng_g = {'__name__': '__main__', '__file__': _PENG_PATH}\n"
+        "    exec(compile(_PENG_SRC, _PENG_PATH, 'exec'), _peng_g, _peng_g)\n"
+        "finally:\n"
+        "    try:\n"
+        "        _peng_os.remove(_PENG_PATH)\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
+
+
 def _run_python_remote_via_file(
     code: str, timeout: int, nest_name: str
 ) -> subprocess.CompletedProcess:
     """长脚本文件通道：脚本经协议 write 下发远程 temp → `python <file>`
 
-    命令行只放路径（短），彻底摆脱远端 OS 命令行长度硬限；执行后尽力
-    删除远程脚本文件（watchdog 被杀场景无法自删，temp 残留无害）。
+    命令行只放路径（短），彻底摆脱远端 OS 命令行长度硬限。
+    事务#3903：下发的脚本由 _wrap_self_deleting 包为"执行完自删"，
+    不再追加一次 `os.remove` HTTP 往返（epyc 实测每次 ~0.4s）；
+    watchdog 被杀场景无法自删，temp 残留无害。
     """
     temp_dir = _remote_temp_dir_cached(nest_name)
     if not temp_dir:
@@ -1156,7 +1181,10 @@ def _run_python_remote_via_file(
     remote_path = temp_dir.rstrip("/\\") + "/" + f"peng_pyexec_{uuid.uuid4().hex[:12]}.py"
     write_res = _nest_api_post_json(
         "/api/nest/write_file",
-        {"nest": nest_name, "path": remote_path, "content": code, "timeout": 30},
+        {
+            "nest": nest_name, "path": remote_path,
+            "content": _wrap_self_deleting(code, remote_path), "timeout": 30,
+        },
     )
     if not isinstance(write_res, dict) or not write_res.get("success"):
         err = write_res.get("error") if isinstance(write_res, dict) else None
@@ -1165,13 +1193,7 @@ def _run_python_remote_via_file(
             stderr=f"文件通道写入失败: {str(err or 'write_file无响应')[:200]}",
         )
     # 双引号包路径：Windows cmd 与 bash 均接受（uuid/temp 路径无 shell 特殊字符）
-    result = _nest_exec_post(f'python "{remote_path}"', timeout, nest_name)
-    # best-effort 清理（失败仅记日志，不影响执行结果）
-    try:
-        _nest_exec_post(f"python -c \"import os;os.remove(r'{remote_path}')\"", 10, nest_name)
-    except Exception as e:
-        logger.debug(f"文件通道清理失败(忽略): {remote_path}: {e}")
-    return result
+    return _nest_exec_post(f'python "{remote_path}"', timeout, nest_name)
 
 
 def _run_python_remote(
@@ -1363,12 +1385,17 @@ class ToolBackupManager:
         workdir: str, task_id: int, tool_name: str, tool_args: dict[str, Any],
         commit_msg: str, timestamp: str, nest_name: str | None,
         internal_files: list[str] | None = None,
+        collect_drive_heads: bool = False,
     ) -> dict[str, Any] | None:
         """git 快照分派（远程探测结果缓存；None=非git或失败→external 备份路径）
 
         🔧 事务#2107：internal_files（workdir 内文件）提供时，远程批量脚本
         顺路计算其中嵌套 git 仓库文件（workdir 快照只记 gitlink 无法恢复
         内容，需进 external 备份），放入 meta["nested_internal"]——零额外HTTP。
+        🔧 事务#3903：collect_drive_heads=True 时远程脚本顺路收集各盘符
+        外部备份仓库 HEAD → meta["drive_heads"]（迭代快照第3步不再单独发
+        一次HTTP，epyc实测每次~0.7s）；缺失该键=脚本未收集（非git/旧版），
+        调用方回退 ExternalFileBackup.get_all_heads 远程获取。
         """
         if nest_name and nest_name != "local":
             ts = ToolBackupManager._NON_GIT_WD_CACHE.get(workdir, 0)
@@ -1377,7 +1404,7 @@ class ToolBackupManager:
             try:
                 meta = ToolBackupManager._snapshot_git(
                     workdir, task_id, tool_name, tool_args, commit_msg, timestamp,
-                    nest_name, internal_files,
+                    nest_name, internal_files, collect_drive_heads,
                 )
             except _SnapshotTransientError as e:
                 # 🔧 事务#2402：临时失败（网络断连/超时/命令行超限）不写
@@ -1396,7 +1423,7 @@ class ToolBackupManager:
         if _is_git_repo_local(workdir, nest_name):
             return ToolBackupManager._snapshot_git(
                 workdir, task_id, tool_name, tool_args, commit_msg, timestamp,
-                nest_name, internal_files,
+                nest_name, internal_files, collect_drive_heads,
             )
         return None
 
@@ -1820,7 +1847,8 @@ class ToolBackupManager:
             #    时精确备份；迭代点全量基线对巨型 workdir（如 D:\work）是灾难）
             try:
                 meta = ToolBackupManager._snapshot_git_dispatch(
-                    workdir, task_id, "iteration_start", {}, commit_msg, timestamp, nest_name
+                    workdir, task_id, "iteration_start", {}, commit_msg, timestamp, nest_name,
+                    None, True,  # internal_files=None；collect_drive_heads=True（#3903 顺路收集盘符HEAD）
                 )
             except Exception as e:
                 logger.warning(f"迭代快照文件备份失败(task#{task_id}): {e}", exc_info=True)
@@ -1871,7 +1899,13 @@ class ToolBackupManager:
             #    的文件，全量恢复=跨事务覆盖事故（#2080）。
             #    迭代点也记录当前累积 manifest（本迭代开始时的基线文件集）。
             try:
-                ext_heads = ExternalFileBackup.get_all_heads(task_id, nest_name=nest_name)
+                # 🔧 事务#3903：远程 git 快照脚本已顺路收集盘符 HEAD（meta["drive_heads"]）
+                # 时直接复用，省掉一次远程 HTTP 往返；键缺失（非git/旧版/收集失败）
+                # → None → get_all_heads 现取（行为同旧版）
+                ext_heads = ExternalFileBackup.get_all_heads(
+                    task_id, nest_name=nest_name,
+                    remote_heads=meta.get("drive_heads") if isinstance(meta, dict) else None,
+                )
                 if ext_heads:
                     meta["external_head_commit"] = ext_heads
                     # manifest 基线快照（迭代回滚的精确恢复集；截断保护）
@@ -2389,17 +2423,20 @@ class ToolBackupManager:
         timestamp: str,
         nest_name: str | None = None,
         internal_files: list[str] | None = None,
+        collect_drive_heads: bool = False,
     ) -> dict[str, Any] | None:
         """git工作目录快照：用临时索引创建镜像commit到备份分支（纯文件操作）
 
         🔧 事务#2107：internal_files 仅远程分支使用（批量脚本顺路算嵌套仓库
         文件，meta["nested_internal"]）；本地由 create_snapshot 直接过滤。
+        🔧 事务#3903：collect_drive_heads 仅远程分支生效（顺路收集盘符仓库
+        HEAD → meta["drive_heads"]）；本地 nest 无远程盘符仓库，忽略。
         """
         # 🔧 远程nest：使用批量Python脚本，一次HTTP完成全部git操作
         if nest_name and nest_name != "local":
             return ToolBackupManager._snapshot_git_remote_batch(
                 workdir, task_id, tool_name, tool_args, commit_msg, timestamp,
-                nest_name, internal_files,
+                nest_name, internal_files, collect_drive_heads,
             )
 
         git_dir = _get_git_dir(workdir, nest_name)
@@ -2516,6 +2553,7 @@ class ToolBackupManager:
         timestamp: str,
         nest_name: str,
         internal_files: list[str] | None = None,
+        collect_drive_heads: bool = False,
     ) -> dict[str, Any] | None:
         """🔧 远程批量git快照：一次HTTP调用完成全部git操作
 
@@ -2563,6 +2601,7 @@ class ToolBackupManager:
             f"commit_msg = {commit_msg!r}\n"
             f"_rel_files = {rel_files!r}\n"
             f"_kill_after = {kill_after!r}\n"
+            f"_collect_heads = {bool(collect_drive_heads)!r}\n"
             # 相对路径还原为绝对路径（嵌套仓库识别需要向上找 .git）
             "internal_files = [os.path.normpath(os.path.join(workdir, r)) for r in _rel_files]\n"
             f"excl_dirs = {sorted(_FORCE_EXCLUDE_DIR_NAMES)!r}\n"
@@ -2724,6 +2763,23 @@ class ToolBackupManager:
             "                    p = np_\n"
             "            if nested:\n"
             "                result_data['nested_internal'] = nested\n"
+            "    if _collect_heads:\n"
+            "        # 🔧 事务#3903：顺路收集各盘符外部备份仓库 HEAD（与\n"
+            "        # ExternalFileBackup._remote_get_drive_heads 同口径：仅\n"
+            "        # <盘符>:\\.peng\\backups 且含 .git 的仓库），迭代快照第3步\n"
+            "        # 不再单独发一次HTTP。独立 subprocess，失败只丢键（调用方回退）。\n"
+            "        dh = {}\n"
+            "        for c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':\n"
+            "            repo = c + ':\\\\.peng\\\\backups'\n"
+            "            if not os.path.isdir(os.path.join(repo, '.git')):\n"
+            "                continue\n"
+            "            try:\n"
+            "                rr = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, capture_output=True, timeout=60)\n"
+            "                if rr.returncode == 0 and rr.stdout.strip():\n"
+            "                    dh[c] = rr.stdout.decode('utf-8', 'replace').strip()\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "        result_data['drive_heads'] = dh\n"
             "except Exception as e:\n"
             f"    result_data['error'] = str(e)\n"
             "print(json.dumps(result_data))\n"
@@ -2799,6 +2855,10 @@ class ToolBackupManager:
         # 🔧 事务#2107：嵌套 git 仓库文件清单（远程顺路算出；键恒存在——
         # 空列表表示"已算且无"，防止 create_snapshot 走本地fallback再发HTTP）
         meta["nested_internal"] = list(data.get("nested_internal") or [])
+        # 🔧 事务#3903：盘符外部备份仓库 HEAD（仅 collect_drive_heads=True 时脚本
+        # 收集；键缺失=未收集/非git/旧版 → create_iteration_snapshot 回退远程获取）
+        if "drive_heads" in data:
+            meta["drive_heads"] = dict(data.get("drive_heads") or {})
         return meta
 
     # ==================== 非git 工作目录快照 ====================
@@ -6583,11 +6643,14 @@ class ExternalFileBackup:
 
     @staticmethod
     def get_all_heads(
-        task_id: int, nest_name: str | None = None
+        task_id: int, nest_name: str | None = None,
+        remote_heads: dict[str, str] | None = None,
     ) -> str | dict[str, str]:
         """获取全部外部文件备份仓库的 HEAD（本地默认/本地盘符 + 远程nest盘符）
 
         仅默认仓库有内容 → str（兼容旧 meta 格式）；涉及盘符仓库 → dict。
+        🔧 事务#3903：remote_heads 非 None 时直接采用（迭代快照远程脚本顺路
+        收集的盘符 HEAD，省一次HTTP）；None=未收集 → 现取。
         """
         heads: dict[str, str] = {}
         local = ExternalFileBackup._get_all_heads_local(task_id)
@@ -6596,12 +6659,15 @@ class ExternalFileBackup:
         elif isinstance(local, str) and local:
             heads[""] = local
         if ExternalFileBackup._is_remote_nest(nest_name):
-            try:
-                heads.update(
-                    ExternalFileBackup._remote_get_drive_heads(nest_name, task_id)
-                )
-            except Exception as e:
-                logger.debug(f"外部文件基线: 远程盘符HEAD获取失败({nest_name}): {e}")
+            if remote_heads is not None:
+                heads.update(remote_heads)
+            else:
+                try:
+                    heads.update(
+                        ExternalFileBackup._remote_get_drive_heads(nest_name, task_id)
+                    )
+                except Exception as e:
+                    logger.debug(f"外部文件基线: 远程盘符HEAD获取失败({nest_name}): {e}")
         if not heads:
             return ""
         if set(heads.keys()) == {""}:
