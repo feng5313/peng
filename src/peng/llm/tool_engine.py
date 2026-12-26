@@ -1314,7 +1314,7 @@ class MessageHistory:
                     msg.get("tool_call_id", ""), msg.get("name", ""), content, add_timestamp=False
                 )
 
-    def clear_all_thinking(self) -> tuple[bool, str]:
+    def clear_all_thinking(self, keep_recent: int = 0) -> tuple[bool, str]:
         """清空全历史 assistant 消息的思考内容（reasoning_content 整体置空串；事务#3679，风主#17302）
 
         上下文达 compact_hint_high_ratio 提醒后，模型先把重要决策依据与结论记入 checklist，
@@ -1327,16 +1327,43 @@ class MessageHistory:
           消息保留（非保留模式序列化本就跳过，保留模式合并到下一条 assistant 或独立输出）
         - 不受迭代窗口限制：思考内容不承载工具契约，当前迭代（正在产出本轮工具调用）的
           思考一并清空——模型须先输出正式内容总结/记入 checklist，思考不再需要
+        - 🔧 事务#3938（风主#17490/#17558）：keep_recent>0 时保留最近 keep_recent 条**带思考的**
+          assistant 消息不清（含 thinking-only）。实测 Qwen（qwen4-35b/seppia）在工具循环中
+          是否思考由历史最近若干条 assistant 是否带思考决定（in-context 模式延续）：全部清空
+          后历史成为"从不思考、直接调工具"的示范，模型延续该模式，此后每轮
+          reasoning_tokens=0 且自我强化永不恢复（#3936/#3995/#3996 三例实锤）。
+          死循环干预（_break_reasoning_priming）须删掉全部 priming 样本，调用时 keep_recent=0。
+
+        Args:
+            keep_recent: 保留最近多少条带思考的 assistant 消息不清（0=全部清空）
 
         Returns:
             (是否清空了内容, 说明文本)。成功文案以"已清空全部历史思考内容"开头，
             并含"从N字符清空到0字符"（cli._task_impl._COMPACT_OK_CLEAR_RE 统计契约）
         """
+        keep_recent = max(int(keep_recent or 0), 0)
+        # 从尾向头收集带思考的 assistant 索引，前 keep_recent 条受保护
+        protected: set[int] = set()
+        if keep_recent:
+            found = 0
+            for i in range(len(self._messages) - 1, -1, -1):
+                m = self._messages[i]
+                if m.get("role") == "assistant" and m.get("reasoning_content"):
+                    protected.add(i)
+                    found += 1
+                    if found >= keep_recent:
+                        break
         count = 0
         saved = 0
+        kept = 0
+        kept_chars = 0
         before_est = self.estimate_tokens(thinking_type="thinking")  # 含思考口径的精简前估算
-        for m in self._messages:
+        for i, m in enumerate(self._messages):
             if m.get("role") == "assistant" and m.get("reasoning_content"):
+                if i in protected:
+                    kept += 1
+                    kept_chars += len(m["reasoning_content"])
+                    continue
                 saved += len(m["reasoning_content"])
                 count += 1
                 m["reasoning_content"] = ""
@@ -1350,9 +1377,15 @@ class MessageHistory:
             "before": before_est,
             "after": self.estimate_tokens(thinking_type="thinking"),
         }
+        kept_note = (
+            f"（保留最近 {kept} 条/{kept_chars}字符作为思考模式锚点——Qwen 全部清空后将不再思考）"
+            if kept
+            else ""
+        )
         return (
             True,
-            f"已清空全部历史思考内容：{count} 条 assistant 消息的 reasoning_content，从{saved}字符清空到0字符。",
+            f"已清空全部历史思考内容：{count} 条 assistant 消息的 reasoning_content，"
+            f"从{saved}字符清空到0字符{kept_note}。",
         )
 
     def to_api_format(

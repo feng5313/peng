@@ -41,6 +41,7 @@ import logging
 import re
 from typing import Any
 
+from peng.config.loader import load_config
 from peng.tools.base import Tool
 
 logger = logging.getLogger(__name__)
@@ -155,8 +156,18 @@ class CompactTool(Tool):
 
         if str(clear_thinking).strip().lower() in ("true", "1", "yes", "on"):
             # 🔧 事务#3679：一次性清空全部历史思考（引擎在执行后按精简后上下文决定是否清除提醒标记）
+            # 🔧 事务#3938（风主#17490/#17558）：保留最近 N 条带思考的 assistant（llm.
+            # compact_clear_thinking_keep_recent）作为思考模式锚点——Qwen 全部清空后将不再思考
             try:
-                success, message = history.clear_all_thinking()
+                try:
+                    keep_recent = int(
+                        getattr(load_config().llm, "compact_clear_thinking_keep_recent", 5)
+                    )
+                except Exception:
+                    keep_recent = 5
+                success, message = history.clear_all_thinking(
+                    keep_recent=keep_recent if keep_recent > 0 else 0
+                )
             except Exception as e:
                 logger.error(f"[CompactTool] 清空历史思考失败: {e}")
                 return f"错误：清空历史思考失败: {e}"

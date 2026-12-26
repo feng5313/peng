@@ -473,8 +473,117 @@ def test_clear_all_thinking():
     assert h._last_clear_thinking_est is None
 
 
-def test_compact_tool_clear_thinking_routing():
+def test_clear_all_thinking_keep_recent():
+    """事务#3938（风主#17490/#17558）：keep_recent=N 保留最近 N 条带思考的 assistant（含 thinking-only）
+
+    Qwen 在工具循环中是否思考由历史最近若干条 assistant 是否带思考决定；全部清空后模型
+    延续"从不思考"模式永不恢复（#3936/#3995/#3996）。更早的照常清空，死循环干预 keep_recent=0。
+    """
+    h = MessageHistory()
+    h.add_system("sys")
+    h.add_user("任务", merge=False)
+    for i in range(4):
+        h.add_assistant(f"回答{i}", tool_calls=[_tc(f"c{i}", "read")], _reasoning=f"思考{i}" * 50)
+        h.add_tool_result(f"c{i}", "read", "结果")
+    h.add_thinking("思考T" * 50)  # thinking-only（最近第 1 条带思考）
+    h.add_assistant("回答末")  # 无思考
+    before = h.estimate_tokens(thinking_type="thinking")
+    ok, msg = h.clear_all_thinking(keep_recent=2)
+    assert ok is True
+    asst = [m for m in h._messages if m.get("role") == "assistant"]
+    # 早先 3 条清空；最近 2 条（thinking-only + 回答3）保留
+    assert [m["reasoning_content"] for m in asst[:3]] == ["", "", ""]
+    assert asst[3]["reasoning_content"] == "思考3" * 50
+    assert asst[4]["reasoning_content"] == "思考T" * 50
+    assert "reasoning_content" not in asst[5]
+    saved = len("思考0" * 50) * 3
+    assert msg == (
+        f"已清空全部历史思考内容：3 条 assistant 消息的 reasoning_content，从{saved}字符清空到0字符"
+        f"（保留最近 2 条/{len('思考3' * 50) + len('思考T' * 50)}字符作为思考模式锚点——Qwen 全部清空后将不再思考）。"
+    )
+    assert h._last_clear_thinking_est["before"] == before
+    # keep_recent 大于带思考条数：全部受保护 → 无需清空
+    h2 = MessageHistory()
+    h2.add_thinking("x" * 10)
+    assert h2.clear_all_thinking(keep_recent=5)[0] is False
+    # 负数/非法值按 0 处理（全部清空）
+    h3 = MessageHistory()
+    h3.add_thinking("y" * 10)
+    ok3, msg3 = h3.clear_all_thinking(keep_recent=-3)
+    assert ok3 is True and "锚点" not in msg3
+    # 保留模式下序列化：锚点思考正常回传，清空的按无思考轮（qwen 剥离空串键）
+    api = h.to_api_format(thinking_type="chat_template_kwargs", preserve_thinking=True)
+    rc = [m.get("reasoning_content") for m in api if m.get("role") == "assistant"]
+    assert all(v != "" for v in rc) and sum(1 for v in rc if v) == 2
+
+
+def test_compact_tool_clear_thinking_reads_keep_recent(monkeypatch):
+    """事务#3938：compact(clear_thinking=true) 读取 llm.compact_clear_thinking_keep_recent 传给 clear_all_thinking"""
+    from peng.config.loader import LLMConfig
+    from peng.tools.compact import COMPACT_TOOL
+
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    for i in range(6):
+        h.add_assistant(f"a{i}", _reasoning=f"r{i}" * 20)
+    captured = {}
+    orig = MessageHistory.clear_all_thinking
+
+    def spy(self, keep_recent=0):
+        captured["keep_recent"] = keep_recent
+        return orig(self, keep_recent=keep_recent)
+
+    monkeypatch.setattr(MessageHistory, "clear_all_thinking", spy)
+    monkeypatch.setattr(
+        "peng.tools.compact.load_config",
+        lambda: type("C", (), {"llm": LLMConfig(compact_clear_thinking_keep_recent=4)})(),
+    )
+    COMPACT_TOOL.set_context(history=h)
+    r = asyncio.run(COMPACT_TOOL.execute(clear_thinking="true"))
+    assert captured["keep_recent"] == 4 and r.startswith("已清空全部历史思考内容：2 条")
+    assert [m.get("reasoning_content") for m in h._messages if m.get("role") == "assistant"] == [
+        "",
+        "",
+        "r2" * 20,
+        "r3" * 20,
+        "r4" * 20,
+        "r5" * 20,
+    ]
+    # 配置缺失/非法 → 回退 5
+    monkeypatch.setattr(
+        "peng.tools.compact.load_config",
+        lambda: type("C", (), {"llm": LLMConfig(compact_clear_thinking_keep_recent=0)})(),
+    )
+    h2 = MessageHistory()
+    h2.add_user("任务", merge=False)
+    for i in range(8):
+        h2.add_assistant(f"a{i}", _reasoning=f"r{i}" * 20)
+    COMPACT_TOOL.set_context(history=h2)
+    asyncio.run(COMPACT_TOOL.execute(clear_thinking=True))
+    assert captured["keep_recent"] == 0  # 0=用户显式要求全部清空（不回退）
+    # 非法字符串 → 异常回退 5
+    monkeypatch.setattr(
+        "peng.tools.compact.load_config",
+        lambda: type("C", (), {"llm": LLMConfig(compact_clear_thinking_keep_recent="abc")})(),
+    )
+    h3 = MessageHistory()
+    h3.add_user("任务", merge=False)
+    for i in range(8):
+        h3.add_assistant(f"a{i}", _reasoning=f"r{i}" * 20)
+    COMPACT_TOOL.set_context(history=h3)
+    asyncio.run(COMPACT_TOOL.execute(clear_thinking=True))
+    assert captured["keep_recent"] == 5
+
+
+def test_compact_tool_clear_thinking_routing(monkeypatch):
     """CompactTool：clear_thinking=true 清空全部历史思考（忽略 id/ts/replace/force）；id/ts 寻址缺 replace 报错"""
+    from peng.config.loader import LLMConfig
+
+    # 本用例验证 routing：显式 keep_recent=0（默认 5 会保护唯一一条思考，见 keep_recent 用例）
+    monkeypatch.setattr(
+        "peng.tools.compact.load_config",
+        lambda: type("C", (), {"llm": LLMConfig(compact_clear_thinking_keep_recent=0)})(),
+    )
     tool = CompactTool()
     h = MessageHistory()
     h.add_user("任务", merge=False)

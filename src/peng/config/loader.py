@@ -1738,6 +1738,14 @@ class LLMConfig(BaseModel):
     # 🔧 事务#3679（风主#17302）：提醒后多少轮迭代内未调用 clear_thinking 的 compact 则再次催促
     # （循环提醒直到调用为止；peng.json llm 内可调，非法值回退 8）
     compact_hint_nag_iterations: int = 8
+    # 🔧 事务#3938（风主#17490/#17558）：compact(clear_thinking=true) 清空历史思考时保留最近 N 条
+    # 带思考的 assistant 消息不清（peng.json llm 内可调，非法值回退 5）。
+    # 实测（#3936/#3995/#3996，qwen4-35b/seppia 后端）：Qwen 在工具循环中是否思考由历史中最近
+    # 若干条 assistant 是否带思考决定（in-context 模式延续）——全部清空后历史变成"从不思考、
+    # 直接调工具"的示范，模型延续该模式，此后每轮 reasoning_tokens=0 且自我强化永不恢复。
+    # 对照实验：同一上下文无注入→0 思考；仅给最近 1~5 条 assistant 注入真实思考→恢复 74~96
+    # 思考 tokens。保留最近 N 条作为模式锚点，更早的照常清空（绝大部分体积在早期）。
+    compact_clear_thinking_keep_recent: int = 5
     # 向后兼容：顶层 model 字段（将从 current_provider 获取）
     model: str = ""
     # 向后兼容：顶层 model 字段（将从 current_provider 获取）
