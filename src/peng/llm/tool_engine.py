@@ -3404,6 +3404,108 @@ class ToolExecutionEngine:
                 return True
         return False
 
+    # ==================== 同一文件反复短读取检测（事务#3947） ====================
+    # read 窗口与阈值：窗口内对同一文件的 read 次数 / 窗口总 read 次数
+    READ_LOOP_WINDOW: int = 8
+    READ_LOOP_MIN_SAME_FILE: int = 5
+    # 单次读取行数低于此值视为「短读取」
+    READ_LOOP_SHORT_LINES: int = 300
+
+    @classmethod
+    def _extract_read_calls(cls, tool_calls: list) -> list[tuple[str, dict]]:
+        """从本轮工具调用中提取全部 read 调用的 (工具名, 参数) 列表
+
+        兼容对象式（tc.name/tc.arguments）与字典式（tc["function"]）两种格式，
+        与 _iteration_to_str 的解析方式保持一致。
+        """
+        reads: list[tuple[str, dict]] = []
+        for tc in tool_calls or []:
+            name = getattr(tc, "name", None) or (
+                tc.get("name") if isinstance(tc, dict) else None
+            )
+            if name is None and isinstance(tc, dict):
+                name = (tc.get("function") or {}).get("name")
+            if name != "read":
+                continue
+            args = getattr(tc, "arguments", None)
+            if args is None and isinstance(tc, dict):
+                args = tc.get("arguments")
+                if args is None:
+                    args = (tc.get("function") or {}).get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except (TypeError, ValueError):
+                    args = {}
+            if isinstance(args, dict) and args.get("filePath"):
+                reads.append(("read", args))
+        return reads
+
+    def _check_repeated_short_reads(
+        self,
+        tool_calls: list,
+        history: MessageHistory,
+        task_id: int,
+    ) -> bool:
+        """检测「同一文件反复短读取」模式并注入针对性提示
+
+        事务#3946 实测：对同一大文件连续 179 次 30~80 行分段读取（offset 逐步
+        递增），每轮参数不同，跨迭代相似度签名并不完全相同，但行为本质是
+        低效的逐段爬读：既浪费大量轮次，也容易触发通用死循环警告。
+
+        检测方法（与轮次无关，按 read 调用次数计数）：
+        1. 维护最近 READ_LOOP_WINDOW 次 read 调用的滑动窗口
+        2. 窗口内同一 filePath 的调用占比达到阈值，且多数为短读取 → 命中
+        3. 命中后注入「一次读取最多 800 行 + compact 精简」的针对性提示
+
+        Returns:
+            True 表示命中并已注入提示
+        """
+        reads = self._extract_read_calls(tool_calls)
+        if not reads:
+            return False
+        if not hasattr(self, "_read_calls"):
+            self._read_calls = []
+        self._read_calls.extend(reads)
+        if len(self._read_calls) > self.READ_LOOP_WINDOW:
+            self._read_calls = self._read_calls[-self.READ_LOOP_WINDOW:]
+
+        # 统计窗口内各文件的出现次数及短读取次数
+        file_count: dict[str, int] = {}
+        file_short: dict[str, int] = {}
+        for _name, args in self._read_calls:
+            fp = args.get("filePath") or ""
+            file_count[fp] = file_count.get(fp, 0) + 1
+            limit = args.get("limit")
+            if isinstance(limit, int) and 0 < limit < self.READ_LOOP_SHORT_LINES:
+                file_short[fp] = file_short.get(fp, 0) + 1
+
+        target = max(file_count, key=file_count.get)
+        n = file_count[target]
+        if n < self.READ_LOOP_MIN_SAME_FILE:
+            return False
+        # 多数读取必须是短读取（整文件读取属于正常行为，不提示）
+        if file_short.get(target, 0) * 2 < n:
+            return False
+
+        hint = self._prompts.read_loop_hint
+        logger.warning(
+            f"⚡ [ToolEngine] 事务#{task_id}检测到同一文件反复短读取："
+            f"{target}（窗口{n}/{len(self._read_calls)}次）"
+        )
+        history.add_user(hint)
+        self._save_history(history)
+        self.write_output(
+            task_id=task_id,
+            content=f"{ANSI_COLORS.get('bright_red')}{hint}{ANSI_COLORS.get('reset')}\n",
+            source="system",
+        )
+        # 清空窗口：给模型一个全新的窗口去执行「一次读 800 行」的正确行为，
+        # 避免正确读取后仍被旧记录立即再次警告
+        self._read_calls = []
+        return True
+
+
     def _check_cross_iteration_loop(
         self,
         tool_calls: list,
@@ -5994,6 +6096,9 @@ class ToolExecutionEngine:
         # 死循环检测
         self._iteration_strings: list[str] = []
         self._consecutive_dead_loops: int = 0
+        # 🔧 事务#3947：read 调用滑动窗口 [(name, args), ...]（与轮次无关，
+        # 一轮可能并行多个 read），用于检测「同一文件反复短读取」模式
+        self._read_calls: list[tuple[str, dict]] = []
         # 🔧 事务#3280：连续空参数重试轮数（pop+hint 路径熔断计数，
         # 模型生成有效参数或合法空参数放行执行时重置为0）
         self._empty_args_rounds: int = 0
@@ -8618,6 +8723,9 @@ class ToolExecutionEngine:
             self._check_cross_iteration_loop(
                 tool_calls, content, thinking, history, task_id, tool_results=tool_exec_results
             )
+            # 🔧 事务#3947：同一文件反复短读取检测（每轮参数不同的逐段爬读不会
+            # 命中跨迭代死循环，但对同一大文件几十次短读取同样是低效循环）
+            self._check_repeated_short_reads(tool_calls, history, task_id)
             self._iteration += 1
             # LLM发出了工具调用，说明在正常工作，重置连续block计数器
             if tool_calls:

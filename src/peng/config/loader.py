@@ -1580,6 +1580,14 @@ class LLMPromptsConfig(BaseModel):
         ]
     )
 
+    # 🔧 事务#3947：同一文件反复短读取提示（逐段爬读大文件属于低效循环）
+    read_loop_hint: str = (
+        "⚠️  检测到你在反复短读取同一个文件！禁止继续分段小读取："
+        "一次读取最多 800 行（offset/limit 一次给足），读完立刻用 compact 工具"
+        "精简结果中无用的部分，只保留需要的代码位置与结论。"
+        "如果只是确认某处代码，优先用 grep 精确定位，不要用 read 逐步爬行！"
+    )
+
     # thinking内容截断提示（{truncated_count} 为被截断的行数）
     thinking_truncated: str = "[已截断前 {truncated_count} 行思考内容...]"
 
