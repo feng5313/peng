@@ -103,13 +103,9 @@ class ReportHook(BaseHook):
                             count = len(unread_items)
                             hint = f"🪝⚠️ 还有 {count} 条未读信息待处理。"
                             return "block", hint
-                        # 无未读info，检查@endless标记
-                        task_content = task.get("content", "") if task else ""
-                        if "@endless" in task_content:
-                            return (
-                                "block",
-                                "🪝 checklist检查清单是否全部完成？ 是否还有其他没完成的工作？ 你确定已达到完美状态，完全无需迭代测试、分析、优化吗？",
-                            )
+                        # 已汇报且无未读info，直接结束事务，跳过@endless检查
+                        # （修复事务#3540重复report问题：@endless检查在report成功后仍触发，
+                        #  强制模型再次确认checklist并重复report）
                         return "continue", None  # 已汇报，可以正常结束
                 # 未在最近3条消息中找到report调用
                 # 检查是否之前已成功report过，且满足跳过条件
