@@ -81,6 +81,20 @@ class ReportHook(BaseHook):
                             return "block", "🪝✅ 系统检测到工作汇报成功，强制结束事务处理。"
 
             # === flow:complete before-hook ===
+            # 🔧 事务#3946：after-hook已对report成功做出终局裁决（block=结束事务），
+            # 此处不得再推翻。否则progress<100时（如事务#3995：report绕过门禁时
+            # checklist进度45%）flow:complete会再次block要求"设置progress并report"，
+            # 覆盖after-hook的结束意图→模型被迫第二次report→反复report。
+            # 判定依据：tool_engine在metadata中传递的结构化hook_block状态。
+            if (
+                category == "flow"
+                and name == "complete"
+                and metadata.get("hook_block")
+            ):
+                logger.info(
+                    f"[report] 事务#{task_id} after-hook已裁决结束流程，flow:complete放行"
+                )
+                return "continue", None
             # 仅在history足够大时强制要求使用report工具
             # 短对话（简单问答）无需强制report
             if category == "flow" and name == "complete" and history and history.size() > 0:

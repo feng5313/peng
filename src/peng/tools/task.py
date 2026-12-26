@@ -590,7 +590,7 @@ class ReportTool(Tool):
                 },
                 "progress": {
                     "type": "string",
-                    "description": "事务总体进度，0-100的整数（write操作时必填）。根据checklist完成情况估算：全部完成=100，完成一半=50，刚开始=10等。report工具要求progress=100才允许汇报！",
+                    "description": "事务总体进度，0-100的整数（可选，仅作自查提示，不参与门禁判断）。report门禁以checklist工具记录的真实进度为准：必须先用checklist工具把进度更新到100，report才会成功！",
                 },
                 "action": {
                     "type": "string",
@@ -618,9 +618,8 @@ class ReportTool(Tool):
         try:
             action: str | None = kwargs.get("action")
             report_content: str = kwargs.get("summary", "")
-            # 进度解析容错（兼容str/int/None；无效值按0处理以维持原有拒绝语义）
-            parsed_progress = _parse_progress(kwargs.get("progress"))
-            progress = parsed_progress if parsed_progress is not None else 0
+            # 注：progress参数不再解析用于门禁（事务#3946：门禁以DB真实进度为准，
+            # 见下方db_progress检查）。参数保留在schema中仅为提示模型自查。
             target_id_param: int | None = kwargs.get("id")
             my_task_id = self.get_context("task_id")
             task_manager = self.get_context("task_manager")
@@ -671,10 +670,18 @@ class ReportTool(Tool):
                     summary="❌ write操作需要提供summary参数",
                     display="❌ write操作需要提供summary参数",
                 )
-            if not progress:
-                progress = task.get("progress") or 0
-            if progress < 100:
-                output = f"❌ 事务#{target_id}进度为 {progress}，尚未完成！report工具仅允许在事务全部完成（progress=100）后使用。请继续完成未完成的工作，更新 checklist 以推进进度。"
+            # 🔧 事务#3946：progress门禁以DB中checklist的真实进度为唯一事实源。
+            # 原逻辑优先取模型传入的progress参数，模型可在checklist进度45%时自称
+            # progress=100绕过门禁（事务#3995实例：第一次report未被拒绝→反复report）。
+            # 模型参数仅作展示参考，不参与门禁判断；要汇报必须先用checklist工具
+            # 把真实进度写到100。
+            db_progress = task.get("progress") or 0
+            if db_progress < 100:
+                output = (
+                    f"❌ 事务#{target_id}进度为 {db_progress}，尚未完成！"
+                    f"report工具仅允许在事务全部完成（progress=100）后使用。"
+                    f"请继续完成未完成的工作，用 checklist 工具更新进度至100后再汇报。"
+                )
                 return DualOutput(summary=output, display=output)
 
             # 🔧 事务#2507：存活daemon汇报门禁——汇报前确认本事务daemon已清理或注明保留。

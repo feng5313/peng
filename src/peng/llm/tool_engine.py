@@ -8891,6 +8891,10 @@ class ToolExecutionEngine:
                     "history": history,
                     "flow": flow_metadata,
                     "task": self._task,
+                    # 🔧 事务#3946：传递本轮after-hook已block的状态。after-hook
+                    # （如report成功）已做出终局裁决时，before钩子不得再推翻
+                    # （事务#3995实例：report成功后flow:complete再次block→反复report）
+                    "hook_block": hook_block,
                 }
 
                 results = await hook_manager.execute_before_hooks(
