@@ -1581,12 +1581,15 @@ class LLMPromptsConfig(BaseModel):
     )
 
     # 🔧 事务#3947：同一文件反复短读取提示（逐段爬读大文件属于低效循环）
+    # {read_limit} 在注入时替换为 read_loop_hint_lines（默认与 ReadTool 默认 limit 一致）
     read_loop_hint: str = (
         "⚠️  检测到你在反复短读取同一个文件！禁止继续分段小读取："
-        "一次读取最多 800 行（offset/limit 一次给足），读完立刻用 compact 工具"
+        "一次读取最多 {read_limit} 行（offset/limit 一次给足），读完立刻用 compact 工具"
         "精简结果中无用的部分，只保留需要的代码位置与结论。"
         "如果只是确认某处代码，优先用 grep 精确定位，不要用 read 逐步爬行！"
     )
+    # read_loop_hint 中建议的单次读取行数（默认 2000 = ReadTool 默认 limit）
+    read_loop_hint_lines: int = 2000
 
     # thinking内容截断提示（{truncated_count} 为被截断的行数）
     thinking_truncated: str = "[已截断前 {truncated_count} 行思考内容...]"

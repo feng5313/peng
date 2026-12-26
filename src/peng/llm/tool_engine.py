@@ -3456,7 +3456,7 @@ class ToolExecutionEngine:
         检测方法（与轮次无关，按 read 调用次数计数）：
         1. 维护最近 READ_LOOP_WINDOW 次 read 调用的滑动窗口
         2. 窗口内同一 filePath 的调用占比达到阈值，且多数为短读取 → 命中
-        3. 命中后注入「一次读取最多 800 行 + compact 精简」的针对性提示
+        3. 命中后注入「一次读取最多 ReadTool 默认 limit 行 + compact 精简」的针对性提示
 
         Returns:
             True 表示命中并已注入提示
@@ -3488,19 +3488,24 @@ class ToolExecutionEngine:
         if file_short.get(target, 0) * 2 < n:
             return False
 
-        hint = self._prompts.read_loop_hint
+        # {read_limit} 替换为配置的 read_loop_hint_lines（默认与 ReadTool 默认 limit 一致）。
+        # 用 replace 而非 str.format：用户自定义提示里若含其他花括号（如 JSON 示例）
+        # 会让 format 抛 KeyError/IndexError，导致整个检测路径崩溃。
+        hint = self._prompts.read_loop_hint.replace(
+            "{read_limit}", str(self._prompts.read_loop_hint_lines)
+        )
         logger.warning(
             f"⚡ [ToolEngine] 事务#{task_id}检测到同一文件反复短读取："
             f"{target}（窗口{n}/{len(self._read_calls)}次）"
         )
         history.add_user(hint)
         self._save_history(history)
-        self.write_output(
+        get_output_manager().write_output(
             task_id=task_id,
             content=f"{ANSI_COLORS.get('bright_red')}{hint}{ANSI_COLORS.get('reset')}\n",
             source="system",
         )
-        # 清空窗口：给模型一个全新的窗口去执行「一次读 800 行」的正确行为，
+        # 清空窗口：给模型一个全新的窗口去执行「一次读足 limit 行」的正确行为，
         # 避免正确读取后仍被旧记录立即再次警告
         self._read_calls = []
         return True
