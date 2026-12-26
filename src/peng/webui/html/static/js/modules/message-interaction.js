@@ -55,6 +55,11 @@ function _prepareNestState(nestName) {
   if (typeof _resolveNestPlatform === 'function') {
     state.nestPlatform = _resolveNestPlatform(nestName);
   }
+  // 🔧 事务#3942：历史按 nest 分别显示——nest 状态切换后立即从分组缓存重建当前
+  // nest 的历史（validateAndSetWorkdir 同路径时提前返回不会刷新；随后其响应再更新最新值）
+  if (typeof _refreshWorkdirHistoryForNest === 'function') {
+    _refreshWorkdirHistoryForNest();
+  }
 }
 
 // 从 nest 名称同步下拉框（选中消息/事务时调用）

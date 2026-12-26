@@ -101,8 +101,11 @@ const state = {
   masterName: 'master',
   // 工作目录
   workdir: '~/',
-  // 🔧 事务#3360：历史工作目录（MRU排序，最多10条，后端 webui.json 持久化）
+  // 🔧 事务#3360：历史工作目录（MRU排序，后端 webui.json 持久化）
+  // 🔧 事务#3942：workdirHistory 始终为当前 nest 的历史；workdirHistoryByNest 缓存
+  // 全部分组 {nest名: [路径...]}（本地键 'local'），每个 nest 独立上限20条
   workdirHistory: [],
+  workdirHistoryByNest: {},
   // 🔧 远程nest相关状态
   remoteNest: null,        // 当前选中的远程nest名称（null表示本地）
   remoteNestRoot: null,    // 远程nest的根路径（如 '/' 或 'C:/'）

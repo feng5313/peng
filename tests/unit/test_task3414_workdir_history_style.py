@@ -152,7 +152,7 @@ class TestUpdateWorkdirHistory:
         """新写入 Windows 路径（远程分支正斜杠入参）→ 存储统一反斜杠"""
         result = _update_workdir_history("D:/work/fcc/")
         assert result == ["D:\\work\\fcc"]
-        assert self.store["webui"]["workdir_history"] == ["D:\\work\\fcc"]
+        assert self.store["webui"]["workdir_history_by_nest"] == {"local": ["D:\\work\\fcc"]}
 
     def test_existing_forward_slash_dedup_with_new_backslash(self):
         """存量正斜杠 'D:/a' 与新写入 'D:\\a' 同构去重（不得出现两条）"""
@@ -165,21 +165,63 @@ class TestUpdateWorkdirHistory:
         self.store["webui"] = {"workdir_history": ["D:/old", "/mnt/keep", "E:\\x"]}
         result = _update_workdir_history("D:\\new")
         assert result == ["D:\\new", "D:\\old", "/mnt/keep", "E:\\x"]
-        assert self.store["webui"]["workdir_history"] == result
+        assert self.store["webui"]["workdir_history_by_nest"] == {"local": result}
 
     def test_mru_and_limit(self):
         """MRU 置顶 + 上限截断，跨风格统一后计数"""
         self.store["webui"] = {
-            "workdir_history": [f"D:\\dir{i}" for i in range(WORKDIR_HISTORY_LIMIT)]
+            "workdir_history_by_nest": {
+                "local": [f"D:\\dir{i}" for i in range(WORKDIR_HISTORY_LIMIT)]
+            }
         }
         result = _update_workdir_history("D:\\fresh")
         assert result[0] == "D:\\fresh"
         assert len(result) == WORKDIR_HISTORY_LIMIT
         assert "D:\\dir0" in result and f"D:\\dir{WORKDIR_HISTORY_LIMIT - 1}" not in result
 
+    def test_per_nest_isolation_and_mru(self):
+        """#3942：各 nest 历史独立（MRU/上限互不影响）， nest 参数决定归属"""
+        self.store["webui"] = {
+            "workdir_history_by_nest": {"local": ["D:\\local"], "epyc": ["/p/epyc"]}
+        }
+        assert _update_workdir_history("D:\\local2") == ["D:\\local2", "D:\\local"]
+        assert _update_workdir_history("/p/epyc2", "epyc") == ["/p/epyc2", "/p/epyc"]
+        assert _update_workdir_history("/p/other", "other") == ["/p/other"]
+        assert self.store["webui"]["workdir_history_by_nest"] == {
+            "local": ["D:\\local2", "D:\\local"],
+            "epyc": ["/p/epyc2", "/p/epyc"],
+            "other": ["/p/other"],
+        }
+
+    def test_legacy_flat_field_migrated_to_local(self):
+        """#3942：存量平铺 workdir_history 视为较旧历史并入 local 组，写盘时物理清除平铺字段"""
+        self.store["webui"] = {"workdir_history": ["D:/a", "D:\\b"]}
+        result = _update_workdir_history("D:\\c")
+        assert result == ["D:\\c", "D:\\a", "D:\\b"]
+        assert "workdir_history" not in self.store["webui"]
+        assert self.store["webui"]["workdir_history_by_nest"] == {"local": result}
+
+    def test_legacy_migration_persisted_even_when_idempotent(self):
+        """#3942：目标已在首位（幂等）但平铺字段未固化时仍须写盘，否则迁移永不落盘"""
+        self.store["webui"] = {"workdir_history": ["D:\\a", "D:\\b"]}
+        result = _update_workdir_history("D:\\a")
+        assert result == ["D:\\a", "D:\\b"]
+        assert "workdir_history" not in self.store["webui"]
+        assert self.store["webui"]["workdir_history_by_nest"] == {"local": ["D:\\a", "D:\\b"]}
+
+    def test_legacy_read_does_not_mutate_config(self):
+        """#3942：读出口纯读无副作用——平铺字段与分组合并且顺序稳定（分组在前、平铺在后）"""
+        import peng.webui.routes.workdir_config as mod
+
+        cfg = {"workdir_history": ["D:/old"], "workdir_history_by_nest": {"local": ["D:\\new"], "epyc": ["/p"]}}
+        got = mod._get_workdir_history_by_nest(cfg)
+        assert got == {"local": ["D:\\new", "D:\\old"], "epyc": ["/p"]}
+        # 原字典未被修改（无写盘副作用，读出口幂等）
+        assert cfg == {"workdir_history": ["D:/old"], "workdir_history_by_nest": {"local": ["D:\\new"], "epyc": ["/p"]}}
+
     def test_idempotent_skip_write(self):
-        """目标已在最前且未超限：跳过写盘（store 不变），返回统一格式"""
-        self.store["webui"] = {"workdir_history": ["D:\\same", "/mnt/x"]}
+        """目标已在最前且未超限（迁移已完成，无平铺字段）：跳过写盘（store 不变）"""
+        self.store["webui"] = {"workdir_history_by_nest": {"local": ["D:\\same", "/mnt/x"]}}
         before = dict(self.store)
         result = _update_workdir_history("D:/same")
         assert result == ["D:\\same", "/mnt/x"]
