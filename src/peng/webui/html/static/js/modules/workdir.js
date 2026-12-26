@@ -230,6 +230,19 @@ function setWorkdirHistory(history, nestKey) {
 }
 
 /**
+ * 判断路径是否符合当前 nest 平台格式（事务#3942：历史列表只显示本平台路径）
+ * 当前 nest 为 Windows → 只认盘符/UNC 开头；Linux/其他 → 只认 / 开头
+ * @param {string} p - 历史路径
+ * @returns {boolean}
+ */
+function _isNativePlatformPath(p) {
+  if (typeof p !== 'string') return false;
+  const s = p.trim();
+  const isWin = /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\') || s.startsWith('//');
+  return isCurrentNestWindows() ? isWin : s.startsWith('/') && !s.startsWith('//');
+}
+
+/**
  * 渲染历史工作目录下拉列表（支持输入过滤：不区分大小写、斜杠方向互通的子串匹配）
  * @param {string} filter - 过滤关键字（空串显示全部）
  */
@@ -238,7 +251,8 @@ function _renderWorkdirHistory(filter) {
   const list = document.getElementById('workdir-history-list');
   if (!list) return;
   list.innerHTML = '';
-  const all = state.workdirHistory || [];
+  // 🔧 事务#3942：只显示符合当前 nest 平台格式的路径，异平台路径（历史污染）不显示
+  const all = (state.workdirHistory || []).filter(_isNativePlatformPath);
   if (all.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'workdir-history-empty';
