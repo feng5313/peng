@@ -865,6 +865,8 @@ def _run_git(
                 cwd=str(cwd),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=full_env,
                 timeout=timeout,
             )
@@ -897,7 +899,7 @@ def _run_git_remote(
         f"env = dict(os.environ)\n"
         f"env.update({{{env_items}}})\n"
         f"result = subprocess.run(['git', {git_args_py}], "
-        f"cwd={cwd!r}, env=env, capture_output=True, text=True, timeout={timeout})\n"
+        f"cwd={cwd!r}, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout={timeout})\n"
         "sys.stdout.write(result.stdout)\n"
         "sys.stderr.write(result.stderr)\n"
         "sys.exit(result.returncode)\n"
@@ -928,6 +930,8 @@ def _run_shell(
                 cwd=str(cwd) if cwd else None,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
@@ -1468,7 +1472,7 @@ class ToolBackupManager:
         try:
             r = subprocess.run(
                 ["git", "rev-parse", "--show-toplevel"], cwd=str(workdir),
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             )
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip().replace("\\", "/")
@@ -1553,7 +1557,7 @@ class ToolBackupManager:
                 "if scope == 'workdir':\n"
                 "    try:\n"
                 "        r = subprocess.run(['git', 'rev-parse', '--show-toplevel'],"
-                " cwd=workdir, capture_output=True, text=True, timeout=10)\n"
+                " cwd=workdir, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10)\n"
                 "        if r.returncode == 0 and r.stdout.strip():\n"
                 "            wd_root = r.stdout.strip()\n"
                 "    except Exception:\n"
@@ -2144,7 +2148,7 @@ class ToolBackupManager:
             "        full_env = dict(os.environ)\n"
             "        if env: full_env.update(env)\n"
             "        return subprocess.run(['git'] + list(args), cwd=workdir, env=full_env,\n"
-            "                              capture_output=True, text=True, timeout=timeout)\n"
+            "                              capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)\n"
             "    def purge_excluded(env_idx):\n"
             "        r = git('ls-files', '-c', env=env_idx)\n"
             "        if r.returncode != 0: return -1\n"
@@ -2634,7 +2638,7 @@ class ToolBackupManager:
             "    full_env = dict(os.environ)\n"
             "    if env: full_env.update(env)\n"
             "    r = subprocess.run(['git'] + list(args), cwd=workdir, env=full_env,\n"
-            "                          capture_output=True, text=True, timeout=timeout)\n"
+            "                          capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)\n"
             "    if r.returncode != 0 and 'File exists' in (r.stderr or ''):\n"
             "        m = re.search(r\"Unable to create '([^']+peng_backup_idx[^']+\\\\.lock)'\", r.stderr)\n"
             "        if m and os.path.isfile(m.group(1)):\n"
@@ -2642,7 +2646,7 @@ class ToolBackupManager:
             "                if time.time() - os.path.getmtime(m.group(1)) > _stale_margin:\n"
             "                    os.unlink(m.group(1))\n"
             "                    r = subprocess.run(['git'] + list(args), cwd=workdir, env=full_env,\n"
-            "                                          capture_output=True, text=True, timeout=timeout)\n"
+            "                                          capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)\n"
             "            except OSError:\n"
             "                pass\n"
             "    return r\n"
@@ -2929,18 +2933,18 @@ class ToolBackupManager:
                 env = {"GIT_INDEX_FILE": idx}
                 subprocess.run(
                     ["git"] + base + ["add", "-A", "--"] + specs,
-                    cwd=workdir, capture_output=True, text=True, timeout=300,
+                    cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
                 )
                 r = subprocess.run(
                     ["git"] + base + ["write-tree"], cwd=workdir,
-                    capture_output=True, text=True, timeout=60,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                 )
                 if r.returncode != 0:
                     return None
                 current_tree = r.stdout.strip()
                 r = subprocess.run(
                     ["git"] + base + ["rev-parse", f"{commit_hash}^{{tree}}"], cwd=workdir,
-                    capture_output=True, text=True, timeout=30,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                 )
                 if r.returncode != 0:
                     return None
@@ -2950,7 +2954,7 @@ class ToolBackupManager:
                     return ([], [], bt, ct) if with_trees else ([], [])
                 r = subprocess.run(
                     ["git"] + base + ["diff", "--name-status", backup_tree, current_tree],
-                    cwd=workdir, capture_output=True, text=True, timeout=60,
+                    cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                 )
                 raw = r.stdout
             else:
@@ -3038,13 +3042,13 @@ class ToolBackupManager:
             if checkout_files:
                 r = subprocess.run(
                     ["git"] + base + ["checkout", commit_hash, "--"] + checkout_files,
-                    cwd=workdir, capture_output=True, text=True, timeout=120,
+                    cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
                 )
                 if r.returncode != 0:
                     for fp in checkout_files:
                         subprocess.run(
                             ["git"] + base + ["checkout", commit_hash, "--", fp],
-                            cwd=workdir, capture_output=True, text=True, timeout=30,
+                            cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                         )
                 restored = len(checkout_files)
             for fp in added_files:
@@ -4578,7 +4582,7 @@ class ToolBackupManager:
                     r = subprocess.run(
                         ["git"] + base + ["-c", "core.quotepath=false", "diff", "--no-color",
                                           current_tree, backup_tree],
-                        cwd=workdir, capture_output=True, text=True, timeout=60,
+                        cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                     )
                     if r.returncode == 0:
                         diff_text = r.stdout
@@ -5096,7 +5100,7 @@ class HistoryBackupManager:
             if HistoryBackupManager._worktree_matches_head(repo, history_context, checklist):
                 result = subprocess.run(
                     ["git", "rev-parse", "HEAD"],
-                    cwd=repo, capture_output=True, text=True, timeout=5,
+                    cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
                 )
                 if result.returncode == 0 and result.stdout.strip():
                     logger.debug(f"history备份去重: 内容无变化，复用HEAD {result.stdout.strip()[:8]}")
@@ -5111,6 +5115,8 @@ class HistoryBackupManager:
                 cwd=repo,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
 
@@ -5119,6 +5125,8 @@ class HistoryBackupManager:
                 cwd=repo,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             if result.returncode == 0:
@@ -5152,13 +5160,13 @@ class HistoryBackupManager:
             r = subprocess.run(
                 ["git", "hash-object", "--stdin"],
                 input=strip_context_stats(history_context),
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
             )
             if r.returncode != 0:
                 return False
             r2 = subprocess.run(
                 ["git", "rev-parse", "HEAD:context.json"],
-                cwd=repo, capture_output=True, text=True, timeout=5,
+                cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
             )
             if r2.returncode != 0 or r2.stdout.strip() != r.stdout.strip():
                 return False
@@ -5166,13 +5174,13 @@ class HistoryBackupManager:
             # checklist.md 工作树内容 vs HEAD blob
             r = subprocess.run(
                 ["git", "hash-object", cl_rel],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
             )
             if r.returncode != 0:
                 return False
             r2 = subprocess.run(
                 ["git", "rev-parse", "HEAD:checklist.md"],
-                cwd=repo, capture_output=True, text=True, timeout=5,
+                cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
             )
             if r2.returncode != 0 or r2.stdout.strip() != r.stdout.strip():
                 return False
@@ -5213,7 +5221,7 @@ class HistoryBackupManager:
             if include_context:
                 r = subprocess.run(
                     ["git", "show", f"{history_commit}:context.json"],
-                    cwd=repo, capture_output=True, text=True, timeout=10,
+                    cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                 )
                 if r.returncode != 0:
                     return True  # 无备份内容，视为有变化（保守）
@@ -5224,7 +5232,7 @@ class HistoryBackupManager:
             if include_checklist:
                 r = subprocess.run(
                     ["git", "show", f"{history_commit}:checklist.md"],
-                    cwd=repo, capture_output=True, text=True, timeout=10,
+                    cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                 )
                 backup_checklist = r.stdout if r.returncode == 0 else None
 
@@ -5298,6 +5306,8 @@ class HistoryBackupManager:
                     cwd=repo,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=10,
                 )
                 if result.returncode != 0:
@@ -5373,7 +5383,7 @@ class HistoryBackupManager:
                 tm = TaskManager()
                 cl_result = subprocess.run(
                     ["git", "show", f"{history_commit}:checklist.md"],
-                    cwd=repo, capture_output=True, text=True, timeout=10,
+                    cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                 )
                 if cl_result.returncode == 0:
                     tm.db.update_task(task_id, checklist=cl_result.stdout)
@@ -5604,7 +5614,7 @@ class ExternalFileBackup:
             # （git init 对已存在的 .git 也会补全结构，rmtree 是双保险）
             shutil.rmtree(os.path.join(repo_path, ".git"), ignore_errors=True)
             r = subprocess.run(
-                ["git", "init"], cwd=repo_path, capture_output=True, text=True, timeout=15
+                ["git", "init"], cwd=repo_path, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15
             )
             if r.returncode != 0:
                 logger.warning(f"备份仓库 git init 失败({repo_path}): {r.stderr[:200]}")
@@ -6054,7 +6064,7 @@ class ExternalFileBackup:
             default_repo = ExternalFileBackup._get_backup_repo(task_id)
             r = subprocess.run(
                 ["git", "rev-parse", "HEAD"], cwd=default_repo,
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
             )
             if r.returncode == 0 and r.stdout.strip():
                 heads[""] = r.stdout.strip()
@@ -6066,7 +6076,7 @@ class ExternalFileBackup:
                 repo = ExternalFileBackup._repo_path_for_key(task_id, key)
                 r = subprocess.run(
                     ["git", "rev-parse", "HEAD"], cwd=repo,
-                    capture_output=True, text=True, timeout=5,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
                 )
                 if r.returncode == 0 and r.stdout.strip():
                     heads[key] = r.stdout.strip()
@@ -6243,7 +6253,7 @@ class ExternalFileBackup:
                 if not ExternalFileBackup.check_changes(task_id, [fp for fp, _ in files]):
                     result = subprocess.run(
                         ["git", "rev-parse", "HEAD"],
-                        cwd=repo, capture_output=True, text=True, timeout=5,
+                        cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
                     )
                     if result.returncode == 0 and result.stdout.strip():
                         commit_hash = result.stdout.strip()
@@ -6260,11 +6270,11 @@ class ExternalFileBackup:
                     )
                     subprocess.run(
                         ["git", "commit", "-m", msg],
-                        cwd=repo, capture_output=True, text=True, timeout=10,
+                        cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                     )
                     result = subprocess.run(
                         ["git", "rev-parse", "HEAD"],
-                        cwd=repo, capture_output=True, text=True, timeout=5,
+                        cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
                     )
                     if result.returncode == 0 and result.stdout.strip():
                         commit_hash = result.stdout.strip()
@@ -6321,6 +6331,8 @@ class ExternalFileBackup:
                     cwd=repo,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15,
                 )
             except Exception as e:
@@ -6413,6 +6425,8 @@ class ExternalFileBackup:
                     ["git", "hash-object", fp],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                 )
                 if result.returncode != 0:
@@ -6427,6 +6441,8 @@ class ExternalFileBackup:
                     cwd=repo,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                 )
                 if result.returncode != 0:
@@ -6490,7 +6506,7 @@ class ExternalFileBackup:
                 # 同样成功但内容非文件字节，写回=制造垃圾）
                 tcheck = subprocess.run(
                     ["git", "cat-file", "-t", f"{source}:{rel}"],
-                    cwd=repo, capture_output=True, text=True, timeout=5,
+                    cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
                 )
                 if tcheck.returncode == 0 and tcheck.stdout.strip() != "blob":
                     logger.warning(f"外部文件恢复: 基线非blob，跳过 {source}:{rel}")
