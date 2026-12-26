@@ -180,10 +180,12 @@ def _path_platform(p: str) -> str | None:
 
 
 def _nest_platform(nest: str | None) -> str | None:
-    """nest 所属平台：'windows' / 'posix'，未知返回 None（不做平台过滤）
+    """nest 所属平台：'windows' / 'posix'，未知返回 None
 
     本地（nest 空/None/'local'）取服务器 os.name；远程 nest 取连接注册信息
     的 platform 字段（nest 注册时上报，与文件操作路由同源）。
+    连接不可用时返回 None——**不可据此跳过过滤**，须由路径自身风格兜底
+    （见 _group_platform / _path_platform）。
     """
     if not nest or nest == _LOCAL_NEST_KEY:
         return "windows" if os.name == "nt" else "posix"
@@ -196,6 +198,41 @@ def _nest_platform(nest: str | None) -> str | None:
         if low in ("posix", "linux", "darwin", "mac", "macos"):
             return "posix"
     return None
+
+
+def _group_platform(group: object, nest: str | None) -> str | None:
+    """历史分组的平台：优先已持久化的 platform 字段，其次 nest 平台，最后由组内
+    首条可判定路径的风格推断（连接不可用时的兜底，确保过滤永不失效）"""
+    if isinstance(group, dict):
+        p = group.get("platform")
+        if p in ("windows", "posix"):
+            return p
+    np = _nest_platform(nest)
+    if np:
+        return np
+    paths = group.get("paths", []) if isinstance(group, dict) else (group if isinstance(group, list) else [])
+    for h in paths if isinstance(paths, list) else []:
+        pp = _path_platform(h) if isinstance(h, str) else None
+        if pp:
+            return pp
+    return None
+
+
+def _group_paths(group: object) -> list[str]:
+    """取分组内的路径列表（兼容旧纯列表形态）"""
+    if isinstance(group, dict):
+        paths = group.get("paths", [])
+        return [h for h in paths if isinstance(h, str)] if isinstance(paths, list) else []
+    if isinstance(group, list):
+        return [h for h in group if isinstance(h, str)]
+    return []
+
+
+def _make_group(platform: str | None, paths: list[str]) -> dict:
+    g: dict = {"paths": paths}
+    if platform in ("windows", "posix"):
+        g["platform"] = platform
+    return g
 
 
 def _to_windows_style(p: str) -> str:
@@ -277,43 +314,49 @@ def _nest_history_key(nest: str | None) -> str:
 def _get_workdir_history_by_nest(config_webui: dict) -> dict[str, list[str]]:
     """读取按 nest 分组的历史（webui.workdir_history_by_nest），纯读无副作用
 
-    每个 nest 的历史只保留**该 nest 平台**的路径（路径自身风格 vs nest 平台）：
-    一个 nest 的文件系统只存在一种平台路径，异平台路径必然是污染（切 nest 瞬间
-    输入框残留、#3414 时期跨 nest 混合存量等），读出口统一滤除。
+    每个 nest 的历史只保留**该 nest 平台**的路径：一个 nest 的文件系统只存在一种
+    平台路径，异平台路径必然是污染（切 nest 瞬间输入框残留、#3414 时期跨 nest
+    混合存量等），读出口统一滤除。分组平台取自已持久化的 platform 字段
+    （_group_platform：持久化 > nest 平台 > 组内首条路径风格推断），**绝不因
+    连接不可用而放过过滤**——这是上一版修复的致命漏洞。
 
-    存量平铺字段 workdir_history（#3360/#3414 时期不区分 nest、跨 nest 混合）读取时
+    存量平铺字段 workdir_history（#3360/#3414 时期不区分 nest、跨 nest 淨合）读取时
     按本地平台过滤后并入 local 组（视为较旧历史，排在已有 local 条目之后）。
-    平铺字段的物理清除由写出口负责（_update_workdir_history 写盘时 pop），
-    读出口保持幂等：基础层字段未清除前每次读取结果一致，不产生写盘副作用。
+    平铺字段的固化由写出口负责（空列表覆盖），读出口保持幂等无副作用。
     """
-    by_nest = config_webui.get("workdir_history_by_nest")
-    by_nest = dict(by_nest) if isinstance(by_nest, dict) else {}
+    raw = config_webui.get("workdir_history_by_nest")
+    raw = dict(raw) if isinstance(raw, dict) else {}
+    by_nest: dict[str, list[str]] = {}
+    for k, group in raw.items():
+        platform = _group_platform(group, k)
+        paths = [
+            h
+            for h in _sanitize_workdir_history(_group_paths(group))
+            if platform is None or _path_platform(h) in (None, platform)
+        ][:WORKDIR_HISTORY_LIMIT]
+        by_nest[k] = paths
     legacy = config_webui.get("workdir_history")
     if isinstance(legacy, list) and legacy:
         local_platform = _nest_platform(_LOCAL_NEST_KEY)
         # 已有 local 条目（较新）在前，平铺存量（较旧，按本地平台滤除异平台）在后
-        by_nest[_LOCAL_NEST_KEY] = [
-            h for h in by_nest.get(_LOCAL_NEST_KEY, []) if isinstance(h, str)
-        ] + [
+        by_nest[_LOCAL_NEST_KEY] = by_nest.get(_LOCAL_NEST_KEY, []) + [
             h
             for h in _sanitize_workdir_history(legacy)
             if local_platform is None or _path_platform(h) in (None, local_platform)
         ]
-    for k in list(by_nest):
-        if isinstance(by_nest[k], list):
-            platform = _nest_platform(k)
-            by_nest[k] = [
-                h
-                for h in _sanitize_workdir_history(by_nest[k])
-                if platform is None or _path_platform(h) in (None, platform)
-            ][:WORKDIR_HISTORY_LIMIT]
-        else:
-            del by_nest[k]
+        by_nest[_LOCAL_NEST_KEY] = by_nest[_LOCAL_NEST_KEY][:WORKDIR_HISTORY_LIMIT]
     return by_nest
 
 
-def _set_workdir_history_by_nest(config_webui: dict, by_nest: dict[str, list[str]]) -> None:
-    config_webui["workdir_history_by_nest"] = by_nest
+def _set_workdir_history_by_nest(
+    config_webui: dict, by_nest: dict[str, list[str]], platforms: dict[str, str] | None = None
+) -> None:
+    """写回分组历史；platforms 为各分组已确定的平台（持久化后过滤不再依赖运行时连接）"""
+    stored: dict[str, dict] = {}
+    for k, paths in by_nest.items():
+        platform = (platforms or {}).get(k) or _group_platform(paths, k)
+        stored[k] = _make_group(platform, paths)
+    config_webui["workdir_history_by_nest"] = stored
     # 平铺字段已废弃：写盘时用空列表覆盖固化迁移结果。
     # 不能 pop——_save_webui_json 只写 data 覆盖层，基础层 config/webui.json 的平铺
     # 字段改不了；_deep_merge 对 list 是整体覆盖，data 层写 [] 才能让合并结果为空，
@@ -325,7 +368,8 @@ def _update_workdir_history(workdir: str, nest: str | None = None) -> list[str]:
     """更新指定 nest 的历史工作目录列表（MRU：最近使用排在最前，去重）
 
     每个 nest 独立维护，写入 data 目录覆盖层 webui.json 的
-    webui.workdir_history_by_nest[nest]（本地为 "local"），各上限 WORKDIR_HISTORY_LIMIT 条。
+    webui.workdir_history_by_nest[nest]（本地为 "local"；分组结构 {platform, paths}），
+    各上限 WORKDIR_HISTORY_LIMIT 条。
     幂等优化：目标目录已在最前且未超限时跳过写盘（仅存量平铺字段迁移待固化时写盘固化）。
     """
     try:
@@ -338,10 +382,13 @@ def _update_workdir_history(workdir: str, nest: str | None = None) -> list[str]:
         by_nest = _get_workdir_history_by_nest(config["webui"])
         nest_key = _nest_history_key(nest)
         # 🔧 事务#3942：历史只收本 nest 平台的路径——异平台路径（切 nest 瞬间输入框
-        # 残留、注册信息异常等）必然是污染，拒绝记录并返回该 nest 当前历史
-        nest_platform = _nest_platform(nest_key)
-        if workdir and nest_platform and _path_platform(workdir) not in (None, nest_platform):
+        # 残留、注册信息异常等）必然是污染，拒绝记录并返回该 nest 当前历史。
+        # 平台取自分组持久化字段/nest 平台/组内首条路径风格，连接不可用也不会放过
+        group_platform = _group_platform(config["webui"].get("workdir_history_by_nest", {}).get(nest_key), nest_key)
+        if workdir and group_platform and _path_platform(workdir) not in (None, group_platform):
             return by_nest.get(nest_key, [])
+        # 新路径的风格若与分组平台冲突已被上方拒绝；分组平台未定时由本路径风格确立
+        new_platform = group_platform or _path_platform(workdir)
         # 存量平铺字段迁移后首次访问，或分组损坏时，可能带超限/重复项，先归整
         existing = _sanitize_workdir_history(by_nest.get(nest_key, []))[:WORKDIR_HISTORY_LIMIT]
         workdir_key = _workdir_history_key(workdir)
@@ -361,7 +408,9 @@ def _update_workdir_history(workdir: str, nest: str | None = None) -> list[str]:
             if not has_legacy:
                 return existing
             by_nest[nest_key] = existing
-            _set_workdir_history_by_nest(config["webui"], by_nest)
+            _set_workdir_history_by_nest(
+                config["webui"], by_nest, {nest_key: new_platform} if new_platform else None
+            )
             _save_webui_json(config)
             return existing
         # 同构键过滤：大小写/斜杠方向不同的实质同一路径一并移除，防止重复
@@ -370,7 +419,9 @@ def _update_workdir_history(workdir: str, nest: str | None = None) -> list[str]:
             history.insert(0, workdir)
         history = history[:WORKDIR_HISTORY_LIMIT]
         by_nest[nest_key] = history
-        _set_workdir_history_by_nest(config["webui"], by_nest)
+        _set_workdir_history_by_nest(
+            config["webui"], by_nest, {nest_key: new_platform} if new_platform else None
+        )
         _save_webui_json(config)
         return history
     except Exception as e:

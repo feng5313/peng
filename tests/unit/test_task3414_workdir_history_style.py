@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from peng.webui.routes.workdir_config import (
@@ -148,11 +150,18 @@ class TestUpdateWorkdirHistory:
         monkeypatch.setattr(mod, "_save_webui_json", fake_save)
         yield
 
+    @staticmethod
+    def _g(paths, platform=None):
+        """构造分组结构断言值（#3942 存储形态 {platform, paths}）"""
+        return {"paths": paths, **({"platform": platform} if platform else {})}
+
     def test_new_write_windows_backslash(self):
         """新写入 Windows 路径（远程分支正斜杠入参）→ 存储统一反斜杠"""
         result = _update_workdir_history("D:/work/fcc/")
         assert result == ["D:\\work\\fcc"]
-        assert self.store["webui"]["workdir_history_by_nest"] == {"local": ["D:\\work\\fcc"]}
+        assert self.store["webui"]["workdir_history_by_nest"] == {
+            "local": self._g(["D:\\work\\fcc"], "windows")
+        }
 
     def test_existing_forward_slash_dedup_with_new_backslash(self):
         """存量正斜杠 'D:/a' 与新写入 'D:\\a' 同构去重（不得出现两条）"""
@@ -165,7 +174,7 @@ class TestUpdateWorkdirHistory:
         self.store["webui"] = {"workdir_history": ["D:/old", "D:/keep", "E:\\x"]}
         result = _update_workdir_history("D:\\new")
         assert result == ["D:\\new", "D:\\old", "D:\\keep", "E:\\x"]
-        assert self.store["webui"]["workdir_history_by_nest"] == {"local": result}
+        assert self.store["webui"]["workdir_history_by_nest"] == {"local": self._g(result, "windows")}
 
     def test_mru_and_limit(self):
         """MRU 置顶 + 上限截断，跨风格统一后计数"""
@@ -182,8 +191,9 @@ class TestUpdateWorkdirHistory:
     def test_per_nest_isolation_and_mru(self):
         """#3942：各 nest 历史独立（MRU/上限互不影响）， nest 参数决定归属
 
-        远程 nest 平台由连接注册信息决定；未连接的 nest 平台未知→不做平台过滤，
-        故此处 POSIX 路径可记入 'epyc'/'other' 组（模拟未连接场景）
+        分组平台取自已持久化字段，其次 nest 平台，最后由组内首条路径风格推断——
+        未连接的 nest 同样按首条路径风格确定平台并过滤（#3942 根本修复：
+        不再因连接不可用而放过污染路径）
         """
         self.store["webui"] = {
             "workdir_history_by_nest": {"local": ["D:\\local"], "epyc": ["/p/epyc"]}
@@ -192,9 +202,9 @@ class TestUpdateWorkdirHistory:
         assert _update_workdir_history("/p/epyc2", "epyc") == ["/p/epyc2", "/p/epyc"]
         assert _update_workdir_history("/p/other", "other") == ["/p/other"]
         assert self.store["webui"]["workdir_history_by_nest"] == {
-            "local": ["D:\\local2", "D:\\local"],
-            "epyc": ["/p/epyc2", "/p/epyc"],
-            "other": ["/p/other"],
+            "local": self._g(["D:\\local2", "D:\\local"], "windows"),
+            "epyc": self._g(["/p/epyc2", "/p/epyc"], "posix"),
+            "other": self._g(["/p/other"], "posix"),
         }
 
     def test_legacy_flat_field_migrated_to_local(self):
@@ -207,7 +217,58 @@ class TestUpdateWorkdirHistory:
         result = _update_workdir_history("D:\\c")
         assert result == ["D:\\c", "D:\\a", "D:\\b"]
         assert self.store["webui"]["workdir_history"] == []
-        assert self.store["webui"]["workdir_history_by_nest"] == {"local": result}
+        assert self.store["webui"]["workdir_history_by_nest"] == {"local": self._g(result, "windows")}
+
+    def test_platform_filter_survives_disconnected_nest(self):
+        """#3942 根本修复：连接不可用时平台过滤仍生效（上一版致命漏洞回归守护）
+
+        平台随分组持久化：首次写入时由 nest 平台或路径自身风格确立并落盘，
+        此后过滤依据持久化字段，与运行时连接无关。
+        """
+        import peng.webui.routes.workdir_config as mod
+
+        orig = mod._get_selected_nest_conn
+        try:
+            # 阶段1：epyc 已连接(Windows) → 记录 Windows 路径，平台持久化
+            mod._get_selected_nest_conn = lambda n: (
+                type("C", (), {"name": "epyc", "info": {"platform": "Windows"}})() if n == "epyc" else None
+            )
+            self.store["webui"] = {}
+            assert _update_workdir_history("D:\\work\\fcc", "epyc") == ["D:\\work\\fcc"]
+            grp = self.store["webui"]["workdir_history_by_nest"]["epyc"]
+            assert grp == {"platform": "windows", "paths": ["D:\\work\\fcc"]}, grp
+
+            # 阶段2：连接断开 → 仍拒绝 Linux 路径（上一版此处放过 = 风主报告的 bug）
+            mod._get_selected_nest_conn = lambda n: None
+            assert _update_workdir_history("/mnt/p/leak", "epyc") == ["D:\\work\\fcc"]
+            assert "/mnt/p/leak" not in json.dumps(self.store)
+
+            # 阶段3：全新 nest 无连接无历史 → 由路径自身风格确立平台
+            self.store["webui"] = {}
+            assert _update_workdir_history("/home/feng/proj", "fresh") == ["/home/feng/proj"]
+            assert self.store["webui"]["workdir_history_by_nest"]["fresh"] == {
+                "platform": "posix",
+                "paths": ["/home/feng/proj"],
+            }
+            # 同组再写异平台路径 → 拒绝
+            assert _update_workdir_history("D:\\win", "fresh") == ["/home/feng/proj"]
+        finally:
+            mod._get_selected_nest_conn = orig
+
+    def test_persisted_platform_filters_polluted_storage(self):
+        """#3942：读出口按已持久化的分组平台滤除污染（不依赖连接）"""
+        import peng.webui.routes.workdir_config as mod
+
+        cfg = {
+            "workdir_history_by_nest": {
+                # 新结构：显式 platform
+                "a": {"platform": "posix", "paths": ["/mnt/x", "D:\\y", "/mnt/z"]},
+                # 旧纯列表结构：由组内首条路径风格推断
+                "b": ["/mnt/a", "D:\\b", "/mnt/c"],
+            }
+        }
+        got = mod._get_workdir_history_by_nest(cfg)
+        assert got == {"a": ["/mnt/x", "/mnt/z"], "b": ["/mnt/a", "/mnt/c"]}, got
 
     def test_cross_platform_paths_rejected_and_filtered(self):
         """#3942：历史只收本 nest 平台的路径——异平台路径拒绝记录、读出口滤除存量污染"""
@@ -272,7 +333,9 @@ class TestUpdateWorkdirHistory:
         result = _update_workdir_history("D:\\a")
         assert result == ["D:\\a", "D:\\b"]
         assert self.store["webui"]["workdir_history"] == []  # 空列表覆盖固化
-        assert self.store["webui"]["workdir_history_by_nest"] == {"local": ["D:\\a", "D:\\b"]}
+        assert self.store["webui"]["workdir_history_by_nest"] == {
+            "local": self._g(["D:\\a", "D:\\b"], "windows")
+        }
 
     def test_legacy_read_does_not_mutate_config(self):
         """#3942：读出口纯读无副作用——平铺字段与分组合并且顺序稳定（分组在前、平铺在后）"""
