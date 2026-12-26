@@ -674,9 +674,7 @@ class MessageHistory:
         if len(self._iteration_marks) > 8:
             self._iteration_marks = self._iteration_marks[-8:]
 
-    def add_user(
-        self, content: Any, merge: bool = True, *, add_timestamp: bool = True
-    ) -> None:
+    def add_user(self, content: Any, merge: bool = True, *, add_timestamp: bool = True) -> None:
         """添加用户消息
 
         🔧 事务#3653：新消息正文前置当前时间戳 "[YYYY-MM-DD HH:MM:SS] "（与工具结果
@@ -943,7 +941,6 @@ class MessageHistory:
         # 或被空转挤出——不放开远古历史（破坏前缀缓存保护），需模型加 force
         return (prev_marks[0], end)
 
-
     def compact_by_id(self, compact_id: str, replace: str, force: bool = False) -> tuple[bool, str]:
         """按id精简最近N批迭代内的工具返回结果（事务#2114；事务#2521窗口放宽为N批）
 
@@ -1009,7 +1006,11 @@ class MessageHistory:
         window = self.get_compact_window(n_eff)
         # 终点边界：当前迭代（最后一次mark之后）的工具结果模型尚未见过，force 也不放开；
         # 无mark时（无当前迭代概念）终点取历史末尾
-        end = min(self._iteration_marks[-1], len(self._messages)) if self._iteration_marks else len(self._messages)
+        end = (
+            min(self._iteration_marks[-1], len(self._messages))
+            if self._iteration_marks
+            else len(self._messages)
+        )
         # 🔧 事务#3214：目标结果字符数与实际迭代偏移量（供统计展示）
         offset = sum(1 for m in self._iteration_marks if m > target_idx)
         in_window = window is not None and window[0] <= target_idx < window[1]
@@ -1134,7 +1135,11 @@ class MessageHistory:
                     continue
                 am = self._messages[a]
                 if part_norm == "output":
-                    if am.get("role") == "assistant" and not am.get(self._THINKING_ONLY) and am.get("content"):
+                    if (
+                        am.get("role") == "assistant"
+                        and not am.get(self._THINKING_ONLY)
+                        and am.get("content")
+                    ):
                         target_idx, target_field = a, "content"
                         target_len = len(self._content_text(am["content"]))
                         target_ts = atext[: atext.index("]") + 1]
@@ -1236,7 +1241,6 @@ class MessageHistory:
             f"已精简：{target_ts} {part_label}消息（消息#{target_idx}），"
             f"从{target_len}字符精简到{len(new_text)}字符{multi_note}{forced_note}。",
         )
-
 
     def from_api_format(self, messages):
         """从 API 格式加载消息，兼容旧格式（@思考记录：前缀）和标准格式（reasoning_content）"""
@@ -1377,15 +1381,11 @@ class MessageHistory:
             "before": before_est,
             "after": self.estimate_tokens(thinking_type="thinking"),
         }
-        kept_note = (
-            f"（保留最近 {kept} 条/{kept_chars}字符作为思考模式锚点——Qwen 全部清空后将不再思考）"
-            if kept
-            else ""
-        )
+        kept_note = f"（保留最近 {kept} 条/{kept_chars}字符作为思考模式锚点）" if kept else ""
         return (
             True,
             f"已清空全部历史思考内容：{count} 条 assistant 消息的 reasoning_content，"
-            f"从{saved}字符清空到0字符{kept_note}。",
+            f"从{saved}字符清空{kept_note}。",
         )
 
     def to_api_format(
@@ -2624,16 +2624,11 @@ class _StreamContentChecker:
             phrase_threshold = cfg["content_dead_loop_threshold"]
         self.tool_args_fed += len(text)
         # 1. 重复词语
-        if (
-            cfg["repeated_word_threshold"] > 0
-            and not self.repeated_word_detected
-        ):
+        if cfg["repeated_word_threshold"] > 0 and not self.repeated_word_detected:
             if self.engine._scan_repeated_words(
                 text, self.tool_args_repeated_state, cfg["repeated_word_threshold"]
             ):
-                self._mark_tool_args_stop(
-                    f"连续{cfg['repeated_word_threshold']}个相同词语"
-                )
+                self._mark_tool_args_stop(f"连续{cfg['repeated_word_threshold']}个相同词语")
                 return
         # 2. 重复短语
         if cfg["repeated_phrase_maxlen"] >= 2 and not self.repeated_word_detected:
@@ -2655,7 +2650,6 @@ class _StreamContentChecker:
             f"({detail})，熔断本轮：丢弃未完成参数，保留已输出的thinking/content"
         )
         self._mark_stop("tool_args_loop")
-
 
 
 # ==================== 工具执行引擎 ====================
@@ -3453,9 +3447,7 @@ class ToolExecutionEngine:
         """
         reads: list[tuple[str, dict]] = []
         for tc in tool_calls or []:
-            name = getattr(tc, "name", None) or (
-                tc.get("name") if isinstance(tc, dict) else None
-            )
+            name = getattr(tc, "name", None) or (tc.get("name") if isinstance(tc, dict) else None)
             if name is None and isinstance(tc, dict):
                 name = (tc.get("function") or {}).get("name")
             if name != "read":
@@ -3501,7 +3493,7 @@ class ToolExecutionEngine:
             self._read_calls = []
         self._read_calls.extend(reads)
         if len(self._read_calls) > self.READ_LOOP_WINDOW:
-            self._read_calls = self._read_calls[-self.READ_LOOP_WINDOW:]
+            self._read_calls = self._read_calls[-self.READ_LOOP_WINDOW :]
 
         # 统计窗口内各文件的出现次数及短读取次数
         file_count: dict[str, int] = {}
@@ -3542,7 +3534,6 @@ class ToolExecutionEngine:
         # 避免正确读取后仍被旧记录立即再次警告
         self._read_calls = []
         return True
-
 
     def _check_cross_iteration_loop(
         self,
@@ -4992,7 +4983,9 @@ class ToolExecutionEngine:
             for m in history._messages:
                 if m.get("role") != "tool" or m.get("name") == "compact":
                     continue
-                for mm in re.finditer(r"id (\d{4})", MessageHistory._content_text(m.get("content"))):
+                for mm in re.finditer(
+                    r"id (\d{4})", MessageHistory._content_text(m.get("content"))
+                ):
                     ids.add(int(mm.group(1)))
             if not ids:
                 return
@@ -5004,7 +4997,9 @@ class ToolExecutionEngine:
             if seq >= 9999:  # 初始/回绕哨兵（下一次分配回绕到 1000）：视为"尚未分配"
                 seq = 999
             self._compact_id_seq = max(seq, max(ids))
-            logger.debug(f"[ToolEngine] compact id 播种：历史中已有{len(ids)}个id，游标={self._compact_id_seq}")
+            logger.debug(
+                f"[ToolEngine] compact id 播种：历史中已有{len(ids)}个id，游标={self._compact_id_seq}"
+            )
         except Exception as e:
             logger.debug(f"[ToolEngine] compact id 播种失败(忽略): {e}")
 
@@ -5188,15 +5183,17 @@ class ToolExecutionEngine:
             _iter_budget = get_snapshot_budget_seconds()
             self._iter_snap_started = time.monotonic()
             self._iter_snap_budget = _iter_budget
-            self._iter_snap_task = asyncio.ensure_future(self._iteration_snapshot_bg(
-                task_id=task_id,
-                history_context=history_context,
-                checklist=checklist,
-                iteration=iteration,
-                workdir=task_workdir,
-                nest_name=task_nest,
-                fingerprint=fingerprint,
-            ))
+            self._iter_snap_task = asyncio.ensure_future(
+                self._iteration_snapshot_bg(
+                    task_id=task_id,
+                    history_context=history_context,
+                    checklist=checklist,
+                    iteration=iteration,
+                    workdir=task_workdir,
+                    nest_name=task_nest,
+                    fingerprint=fingerprint,
+                )
+            )
         except Exception as e:
             logger.debug(f"迭代备份失败(task#{task_id}): {e}", exc_info=True)
 
@@ -5802,7 +5799,9 @@ class ToolExecutionEngine:
             (候选表文本, 是否存在窗口外可精简目标)——后者 = 有候选，或窗口外存在带正文/思考的 assistant 输出
         """
         msgs = history._messages
-        end = min(history._iteration_marks[-1], len(msgs)) if history._iteration_marks else len(msgs)
+        end = (
+            min(history._iteration_marks[-1], len(msgs)) if history._iteration_marks else len(msgs)
+        )
         window = history.get_compact_window()
         outside_end = window[0] if window is not None else end
         threshold = max(self._get_compact_hint_threshold(), 1)
@@ -5811,7 +5810,9 @@ class ToolExecutionEngine:
             m = msgs[i]
             if m.get("role") != "tool" or m.get("name") == "compact":
                 continue
-            for cid in set(self._COMPACT_ID_RE.findall(MessageHistory._content_text(m.get("content")))):
+            for cid in set(
+                self._COMPACT_ID_RE.findall(MessageHistory._content_text(m.get("content")))
+            ):
                 resolved.setdefault(cid, i)
         cands: list[tuple[int, str, int]] = []
         for cid, idx in resolved.items():
@@ -5843,8 +5844,12 @@ class ToolExecutionEngine:
                     else ""
                 )
                 plain = self._ANSI_RE.sub("", MessageHistory._content_text(m.get("content")))
-                preview = re.sub(r"\s+", " ", re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*", "", plain))
-                lines.append(f"- id {cid} | {m.get('name') or '?'} | {size}字符{offset_note} | {preview[:48]}")
+                preview = re.sub(
+                    r"\s+", " ", re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*", "", plain)
+                )
+                lines.append(
+                    f"- id {cid} | {m.get('name') or '?'} | {size}字符{offset_note} | {preview[:48]}"
+                )
             total = sum(c[0] for c in cands)
             text = f"共 {len(cands)} 条，合计约 {total} 字符：\n" + "\n".join(lines)
         else:
@@ -5908,7 +5913,9 @@ class ToolExecutionEngine:
                     return True
         return False
 
-    def _seed_compact_hint_state(self, history: MessageHistory) -> tuple[bool, int | None, int | None]:
+    def _seed_compact_hint_state(
+        self, history: MessageHistory
+    ) -> tuple[bool, int | None, int | None]:
         """run_stream 启动时按恢复的历史播种 compact 提醒状态（事务#3679/#3695/#3729）
 
         Returns:
@@ -6053,7 +6060,11 @@ class ToolExecutionEngine:
             if hist is not None
             else 0
         )
-        pct = f"（压缩阈值 {threshold // 1024}K 的 {int(after * 100 / threshold)}%）" if threshold > 0 else ""
+        pct = (
+            f"（压缩阈值 {threshold // 1024}K 的 {int(after * 100 / threshold)}%）"
+            if threshold > 0
+            else ""
+        )
         if getattr(self, "_compact_hint_pending_iter", None) is not None:
             tail = (
                 f"②已完成，当前上下文约 {after // 1024}K tokens{pct}；③仍未完成：请调用 "
@@ -8553,7 +8564,9 @@ class ToolExecutionEngine:
                 )
                 # 事务#3875：同签名复读往往伴随退化思考回传 priming（#3874 12:27:10 即触发本检测，
                 # 3 次提示均无效），先清空回传的思考再注入提示
-                self._break_reasoning_priming(task_id, history, f"连续{_loop_count + 1}轮同签名工具调用")
+                self._break_reasoning_priming(
+                    task_id, history, f"连续{_loop_count + 1}轮同签名工具调用"
+                )
                 history.add_user(_tl_intervention)
                 self._save_history(history)
 
@@ -9251,7 +9264,9 @@ class ToolExecutionEngine:
             tool_call.arguments = new_args
             call_id = getattr(tool_call, "id", None)
         elif isinstance(tool_call, dict):
-            tool_call.setdefault("function", {})["arguments"] = json.dumps(new_args, ensure_ascii=False)
+            tool_call.setdefault("function", {})["arguments"] = json.dumps(
+                new_args, ensure_ascii=False
+            )
             call_id = tool_call.get("id")
         else:
             return
@@ -9531,7 +9546,8 @@ class ToolExecutionEngine:
         now = time.monotonic()
         stall_events.append((now, float(timeout_seconds or 0.0)))
         _threshold = max(
-            _STALL_SWITCH_THRESHOLD_SECONDS, _STALL_SWITCH_MIN_STALLS * float(timeout_seconds or 0.0)
+            _STALL_SWITCH_THRESHOLD_SECONDS,
+            _STALL_SWITCH_MIN_STALLS * float(timeout_seconds or 0.0),
         )
         _window = max(_STALL_WINDOW_SECONDS, _threshold)
         while stall_events and now - stall_events[0][0] > _window:
@@ -9648,7 +9664,9 @@ class ToolExecutionEngine:
             logger.info(f"[ToolEngine] 事务#{task_id} 已向父事务#{parent_id} 发送info通知")
             return True
         except Exception as e:
-            logger.warning(f"[ToolEngine] 事务#{task_id} 向父事务#{parent_id} 发送info失败(忽略): {e}")
+            logger.warning(
+                f"[ToolEngine] 事务#{task_id} 向父事务#{parent_id} 发送info失败(忽略): {e}"
+            )
             return False
 
     @classmethod
@@ -9680,13 +9698,17 @@ class ToolExecutionEngine:
             task = self.task_manager.db.get_task(task_id) or {}
             report = str(task.get("report") or "").strip()
             if report:
-                body = f"report（progress={task.get('progress')}）：\n{self._clip_for_parent(report)}"
+                body = (
+                    f"report（progress={task.get('progress')}）：\n{self._clip_for_parent(report)}"
+                )
             else:
                 body = f"未提交report，最终回复：\n{self._clip_for_parent(final_content) or '(空)'}"
             if exit_control == "pause":
                 head = f"📋 子事务#{task_id} 因反复空响应触发熔断，处理进程已退出，事务将被自动暂停（pause），等待resume"
             elif exit_control == "restart":
-                head = f"📋 子事务#{task_id} 处理已结束，但存在restart控制信号，事务将被清空上下文重启"
+                head = (
+                    f"📋 子事务#{task_id} 处理已结束，但存在restart控制信号，事务将被清空上下文重启"
+                )
             else:
                 head = f"📋 子事务#{task_id} 已正常结束（即将completed）"
             self._parent_notified = True
