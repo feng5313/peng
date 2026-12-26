@@ -163,6 +163,41 @@ def _is_local_platform_path(p: str) -> bool:
     return False
 
 
+def _path_platform(p: str) -> str | None:
+    """按路径自身风格识别其所属平台：'windows' / 'posix'，无法判定返回 None
+
+    Windows 风格：盘符（D:、C:\）或 UNC（\\\\server、//server）开头；
+    POSIX 风格：单 / 开头；相对路径与其他一律 None。
+    """
+    p = p.strip()
+    if not p:
+        return None
+    if _WIN_DRIVE_RE.match(p) or p.startswith("\\\\") or p.startswith("//"):
+        return "windows"
+    if p.startswith("/"):
+        return "posix"
+    return None
+
+
+def _nest_platform(nest: str | None) -> str | None:
+    """nest 所属平台：'windows' / 'posix'，未知返回 None（不做平台过滤）
+
+    本地（nest 空/None/'local'）取服务器 os.name；远程 nest 取连接注册信息
+    的 platform 字段（nest 注册时上报，与文件操作路由同源）。
+    """
+    if not nest or nest == _LOCAL_NEST_KEY:
+        return "windows" if os.name == "nt" else "posix"
+    conn = _get_selected_nest_conn(nest)
+    info_platform = (getattr(conn, "info", None) or {}).get("platform", "") if conn else ""
+    if isinstance(info_platform, str):
+        low = info_platform.strip().lower()
+        if low.startswith("win"):
+            return "windows"
+        if low in ("posix", "linux", "darwin", "mac", "macos"):
+            return "posix"
+    return None
+
+
 def _to_windows_style(p: str) -> str:
     """Windows 风格路径（盘符/UNC 开头）统一为反斜杠分隔，其余路径原样返回
 
@@ -242,8 +277,12 @@ def _nest_history_key(nest: str | None) -> str:
 def _get_workdir_history_by_nest(config_webui: dict) -> dict[str, list[str]]:
     """读取按 nest 分组的历史（webui.workdir_history_by_nest），纯读无副作用
 
-    存量平铺字段 webui.workdir_history（#3360/#3414 时期不区分 nest，实为本地
-    路径）读取时合并进 local 组（视为较旧历史，排在已有 local 条目之后）。
+    每个 nest 的历史只保留**该 nest 平台**的路径（路径自身风格 vs nest 平台）：
+    一个 nest 的文件系统只存在一种平台路径，异平台路径必然是污染（切 nest 瞬间
+    输入框残留、#3414 时期跨 nest 混合存量等），读出口统一滤除。
+
+    存量平铺字段 workdir_history（#3360/#3414 时期不区分 nest、跨 nest 混合）读取时
+    按本地平台过滤后并入 local 组（视为较旧历史，排在已有 local 条目之后）。
     平铺字段的物理清除由写出口负责（_update_workdir_history 写盘时 pop），
     读出口保持幂等：基础层字段未清除前每次读取结果一致，不产生写盘副作用。
     """
@@ -251,13 +290,23 @@ def _get_workdir_history_by_nest(config_webui: dict) -> dict[str, list[str]]:
     by_nest = dict(by_nest) if isinstance(by_nest, dict) else {}
     legacy = config_webui.get("workdir_history")
     if isinstance(legacy, list) and legacy:
-        # 已有 local 条目（较新）在前，平铺存量（较旧）在后
+        local_platform = _nest_platform(_LOCAL_NEST_KEY)
+        # 已有 local 条目（较新）在前，平铺存量（较旧，按本地平台滤除异平台）在后
         by_nest[_LOCAL_NEST_KEY] = [
             h for h in by_nest.get(_LOCAL_NEST_KEY, []) if isinstance(h, str)
-        ] + _sanitize_workdir_history(legacy)
+        ] + [
+            h
+            for h in _sanitize_workdir_history(legacy)
+            if local_platform is None or _path_platform(h) in (None, local_platform)
+        ]
     for k in list(by_nest):
         if isinstance(by_nest[k], list):
-            by_nest[k] = _sanitize_workdir_history(by_nest[k])[:WORKDIR_HISTORY_LIMIT]
+            platform = _nest_platform(k)
+            by_nest[k] = [
+                h
+                for h in _sanitize_workdir_history(by_nest[k])
+                if platform is None or _path_platform(h) in (None, platform)
+            ][:WORKDIR_HISTORY_LIMIT]
         else:
             del by_nest[k]
     return by_nest
@@ -265,9 +314,11 @@ def _get_workdir_history_by_nest(config_webui: dict) -> dict[str, list[str]]:
 
 def _set_workdir_history_by_nest(config_webui: dict, by_nest: dict[str, list[str]]) -> None:
     config_webui["workdir_history_by_nest"] = by_nest
-    # 平铺字段已废弃：写盘时从合并配置中摘除，固化迁移结果
-    # （data 层整体覆盖 webui 节点，残留会随写盘回流）
-    config_webui.pop("workdir_history", None)
+    # 平铺字段已废弃：写盘时用空列表覆盖固化迁移结果。
+    # 不能 pop——_save_webui_json 只写 data 覆盖层，基础层 config/webui.json 的平铺
+    # 字段改不了；_deep_merge 对 list 是整体覆盖，data 层写 [] 才能让合并结果为空，
+    # 否则基础层存量会被读出口反复合并进 local 组（迁移永不生效）
+    config_webui["workdir_history"] = []
 
 
 def _update_workdir_history(workdir: str, nest: str | None = None) -> list[str]:
@@ -286,6 +337,11 @@ def _update_workdir_history(workdir: str, nest: str | None = None) -> list[str]:
         # 自动合并，保序保留首条），与新写入（反斜杠）同构比较
         by_nest = _get_workdir_history_by_nest(config["webui"])
         nest_key = _nest_history_key(nest)
+        # 🔧 事务#3942：历史只收本 nest 平台的路径——异平台路径（切 nest 瞬间输入框
+        # 残留、注册信息异常等）必然是污染，拒绝记录并返回该 nest 当前历史
+        nest_platform = _nest_platform(nest_key)
+        if workdir and nest_platform and _path_platform(workdir) not in (None, nest_platform):
+            return by_nest.get(nest_key, [])
         # 存量平铺字段迁移后首次访问，或分组损坏时，可能带超限/重复项，先归整
         existing = _sanitize_workdir_history(by_nest.get(nest_key, []))[:WORKDIR_HISTORY_LIMIT]
         workdir_key = _workdir_history_key(workdir)

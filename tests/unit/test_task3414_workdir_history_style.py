@@ -156,15 +156,15 @@ class TestUpdateWorkdirHistory:
 
     def test_existing_forward_slash_dedup_with_new_backslash(self):
         """存量正斜杠 'D:/a' 与新写入 'D:\\a' 同构去重（不得出现两条）"""
-        self.store["webui"] = {"workdir_history": ["D:/a", "/mnt/b"]}
+        self.store["webui"] = {"workdir_history": ["D:/a", "D:/b"]}
         result = _update_workdir_history("D:\\a")
-        assert result == ["D:\\a", "/mnt/b"]
+        assert result == ["D:\\a", "D:\\b"]
 
     def test_existing_all_normalized_on_write(self):
         """触发写盘时存量正斜杠 Windows 路径一并规范化"""
-        self.store["webui"] = {"workdir_history": ["D:/old", "/mnt/keep", "E:\\x"]}
+        self.store["webui"] = {"workdir_history": ["D:/old", "D:/keep", "E:\\x"]}
         result = _update_workdir_history("D:\\new")
-        assert result == ["D:\\new", "D:\\old", "/mnt/keep", "E:\\x"]
+        assert result == ["D:\\new", "D:\\old", "D:\\keep", "E:\\x"]
         assert self.store["webui"]["workdir_history_by_nest"] == {"local": result}
 
     def test_mru_and_limit(self):
@@ -180,7 +180,11 @@ class TestUpdateWorkdirHistory:
         assert "D:\\dir0" in result and f"D:\\dir{WORKDIR_HISTORY_LIMIT - 1}" not in result
 
     def test_per_nest_isolation_and_mru(self):
-        """#3942：各 nest 历史独立（MRU/上限互不影响）， nest 参数决定归属"""
+        """#3942：各 nest 历史独立（MRU/上限互不影响）， nest 参数决定归属
+
+        远程 nest 平台由连接注册信息决定；未连接的 nest 平台未知→不做平台过滤，
+        故此处 POSIX 路径可记入 'epyc'/'other' 组（模拟未连接场景）
+        """
         self.store["webui"] = {
             "workdir_history_by_nest": {"local": ["D:\\local"], "epyc": ["/p/epyc"]}
         }
@@ -194,19 +198,80 @@ class TestUpdateWorkdirHistory:
         }
 
     def test_legacy_flat_field_migrated_to_local(self):
-        """#3942：存量平铺 workdir_history 视为较旧历史并入 local 组，写盘时物理清除平铺字段"""
+        """#3942：存量平铺 workdir_history 视为较旧历史并入 local 组，写盘时用空列表覆盖固化
+
+        不能 pop：_save_webui_json 只写 data 覆盖层，基础层 config/webui.json 的平铺
+        字段改不了；_deep_merge 对 list 整体覆盖，data 层写 [] 才能让合并结果为空。
+        """
         self.store["webui"] = {"workdir_history": ["D:/a", "D:\\b"]}
         result = _update_workdir_history("D:\\c")
         assert result == ["D:\\c", "D:\\a", "D:\\b"]
-        assert "workdir_history" not in self.store["webui"]
+        assert self.store["webui"]["workdir_history"] == []
         assert self.store["webui"]["workdir_history_by_nest"] == {"local": result}
+
+    def test_cross_platform_paths_rejected_and_filtered(self):
+        """#3942：历史只收本 nest 平台的路径——异平台路径拒绝记录、读出口滤除存量污染"""
+        import peng.webui.routes.workdir_config as mod
+
+        # 本地平台（测试运行环境的 os.name），构造平台无关的本/异平台路径
+        local_platform = mod._nest_platform("local")
+        native = "D:\\native" if local_platform == "windows" else "/mnt/native"
+        foreign = "/mnt/foreign" if local_platform == "windows" else "D:\\foreign"
+
+        # 拒绝记录异平台路径（未触发写盘）
+        self.store["webui"] = {}
+        assert _update_workdir_history(foreign) == []
+        assert self.store["webui"] == {}
+
+        # 正常记录本平台路径
+        self.store["webui"] = {}
+        assert _update_workdir_history(native) == [native.replace("/", "\\")]
+
+        # 读出口滤除已污染的异平台存量
+        cfg = {"workdir_history_by_nest": {"local": [foreign, native]}}
+        got = mod._get_workdir_history_by_nest(cfg)
+        assert got == {"local": [native.replace("/", "\\")]}, got
+
+    def test_nest_platform_resolution(self):
+        """#3942：nest 平台解析——本地按 os.name，远程按连接注册 platform，未知返回 None"""
+        import peng.webui.routes.workdir_config as mod
+
+        expected_local = "windows" if mod.os.name == "nt" else "posix"
+        assert mod._nest_platform(None) == expected_local
+        assert mod._nest_platform("local") == expected_local
+
+        class _Conn:
+            def __init__(self, platform):
+                self.name, self.info = "x", {"platform": platform}
+
+        orig = mod._get_selected_nest_conn
+        try:
+            mod._get_selected_nest_conn = lambda n: {"w": _Conn("Windows"), "l": _Conn("Linux")}.get(n)
+            assert mod._nest_platform("w") == "windows"
+            assert mod._nest_platform("l") == "posix"
+            assert mod._nest_platform("nope") is None  # 未连接/未知：不过滤
+        finally:
+            mod._get_selected_nest_conn = orig
+
+    def test_path_platform_detection(self):
+        """#3942：路径自身平台识别——盘符/UNC→windows，单/→posix，相对/空→None"""
+        import peng.webui.routes.workdir_config as mod
+
+        assert mod._path_platform("D:\\a") == "windows"
+        assert mod._path_platform("D:/a") == "windows"
+        assert mod._path_platform("\\\\srv\\share") == "windows"
+        assert mod._path_platform("//srv/share") == "windows"
+        assert mod._path_platform("/mnt/p") == "posix"
+        assert mod._path_platform("~/x") is None
+        assert mod._path_platform("relative") is None
+        assert mod._path_platform("") is None
 
     def test_legacy_migration_persisted_even_when_idempotent(self):
         """#3942：目标已在首位（幂等）但平铺字段未固化时仍须写盘，否则迁移永不落盘"""
         self.store["webui"] = {"workdir_history": ["D:\\a", "D:\\b"]}
         result = _update_workdir_history("D:\\a")
         assert result == ["D:\\a", "D:\\b"]
-        assert "workdir_history" not in self.store["webui"]
+        assert self.store["webui"]["workdir_history"] == []  # 空列表覆盖固化
         assert self.store["webui"]["workdir_history_by_nest"] == {"local": ["D:\\a", "D:\\b"]}
 
     def test_legacy_read_does_not_mutate_config(self):
@@ -221,31 +286,37 @@ class TestUpdateWorkdirHistory:
 
     def test_idempotent_skip_write(self):
         """目标已在最前且未超限（迁移已完成，无平铺字段）：跳过写盘（store 不变）"""
-        self.store["webui"] = {"workdir_history_by_nest": {"local": ["D:\\same", "/mnt/x"]}}
+        self.store["webui"] = {"workdir_history_by_nest": {"local": ["D:\\same", "D:\\x"]}}
         before = dict(self.store)
         result = _update_workdir_history("D:/same")
-        assert result == ["D:\\same", "/mnt/x"]
+        assert result == ["D:\\same", "D:\\x"]
         assert self.store == before
 
     def test_duplicate_existing_dedup_without_new_write(self):
         """存量含重复项（斜杠方向不同）+ 幂等命中：返回去重结果，磁盘重复下次写盘清理"""
-        self.store["webui"] = {"workdir_history": ["D:/same", "D:\\same", "/mnt/x"]}
+        self.store["webui"] = {"workdir_history": ["D:/same", "D:\\same", "D:\\x"]}
         result = _update_workdir_history("D:/same")
         # 幂等跳过写盘（existing[0] 同构命中且未超限），但返回值已去重 → 前端立即干净
-        assert result == ["D:\\same", "/mnt/x"]
+        assert result == ["D:\\same", "D:\\x"]
 
     def test_case_insensitive_windows_dedup_on_write(self):
         """Windows 大小写不同（D:\\Work vs d:\\work）：同构合并不重复"""
-        self.store["webui"] = {"workdir_history": ["D:\\Work", "/mnt/b"]}
+        self.store["webui"] = {"workdir_history": ["D:\\Work", "D:\\b"]}
         result = _update_workdir_history("d:\\work")
-        assert result == ["D:\\Work", "/mnt/b"]
+        assert result == ["D:\\Work", "D:\\b"]
 
     def test_case_variant_new_write_moves_to_front(self):
         """大小写变体非首条时：新写入置顶并同构移除旧变体（不重复）"""
-        self.store["webui"] = {"workdir_history": ["/mnt/b", "D:\\Work"]}
+        self.store["webui"] = {"workdir_history": ["D:\\b", "D:\\Work"]}
         result = _update_workdir_history("d:\\work")
-        assert result == ["d:\\work", "/mnt/b"]
+        assert result == ["d:\\work", "D:\\b"]
 
-    def test_posix_untouched(self):
-        result = _update_workdir_history("/mnt/p/feng/")
-        assert result == ["/mnt/p/feng"]
+    def test_foreign_platform_path_rejected(self):
+        """#3942：异平台路径不记录（local 组只收本机平台路径），目标验证替代原 posix_untouched"""
+        self.store["webui"] = {}
+        import peng.webui.routes.workdir_config as mod
+
+        foreign = "/mnt/p/feng/" if mod._nest_platform("local") == "windows" else "D:\\foreign"
+        result = _update_workdir_history(foreign)
+        assert result == []
+        assert self.store["webui"] == {}  # 拒绝记录，未触发写盘
