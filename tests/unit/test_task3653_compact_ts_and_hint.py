@@ -635,6 +635,8 @@ def test_compact_calls_after_last_hint_and_seed_state():
     assert eng._compact_calls_after_last_hint(h) is True
     assert eng._compact_calls_after_last_hint(h, kind="clear_thinking") is True
     # 之后又出现新的提醒 → 以最后一条提醒为准 → 未精简过 → 仍视为已提醒 + ②③催促待办
+    # （事务#4025：③待办还要求历史中有思考内容——加一条带思考的 assistant 消息）
+    h.add_assistant("回答", _reasoning="思考" * 20)
     h.add_user(f"再次提醒 {MARK}", merge=False)
     assert eng._compact_calls_after_last_hint(h) is False
     assert eng._seed_compact_hint_state(h) == (True, 0, 0)
@@ -649,6 +651,14 @@ def test_compact_calls_after_last_hint_and_seed_state():
     assert eng._seed_compact_hint_state(h) == (True, 0, 0)
     eng.llm.thinking_type = None
     assert eng._seed_compact_hint_state(h) == (True, None, 0)
+    # 事务#4025（风主#17621）：provider 回传思考但历史中无思考内容（如刚 clear_thinking 过）→ ③为空操作，不播种
+    eng.llm.thinking_type = "thinking"
+    h._messages = [m for m in h._messages if not m.get("reasoning_content")]
+    assert ToolExecutionEngine._history_has_thinking(h) is False
+    assert eng._seed_compact_hint_state(h) == (True, None, 0)
+    h.add_assistant("回答", _reasoning="新思考")
+    assert ToolExecutionEngine._history_has_thinking(h) is True
+    assert eng._seed_compact_hint_state(h) == (True, 0, 0)
 
 
 # ==================== 上下文紧张精简提醒（一次性） ====================
@@ -699,13 +709,14 @@ def test_hint_at_80_percent_once(monkeypatch):
         and "ts+part" in hints[0]
     )
     assert "上下文紧张" in hints[0]
-    # 事务#3679：①先 checklist 记录重要决策依据与结论 ②再 compact clear_thinking=true 清空历史思考
-    assert "checklist" in hints[0] and "clear_thinking=true" in hints[0]
-    assert "空字符串" in hints[0]
-    assert hints[0].index("checklist") < hints[0].index("clear_thinking=true")
+    # 事务#3679：①先 checklist 记录重要决策依据与结论 ②再 compact force 精简 ③clear_thinking 清空历史思考
+    assert "checklist" in hints[0]
+    assert hints[0].index("checklist") < hints[0].index("force=true")
     assert "8 轮" in hints[0] and "再次提醒" in hints[0]
     # 事务#3679：测试引擎 provider 不回传思考（thinking_type=None 且无 preserve_thinking）→ 追加可跳过说明、不催促
     assert "已剥离历史思考内容" in hints[0] and eng._compact_hint_pending_iter is None
+    # 事务#4025（风主#17621）：③段按需拼接——provider 不回传/历史无思考时不出现③段，结尾只催促②
+    assert "③ ②完成后再调用 compact(clear_thinking=true)" not in hints[0] and "②未完成都会再次提醒" in hints[0]
     for it in range(1, 5):
         eng._iteration = it
         eng.check_progress_and_compact(320000, h)
@@ -801,8 +812,10 @@ def test_hint_flag_cleared_by_ratio_drop_and_by_clear_thinking(monkeypatch):
 
     h = MessageHistory()
     h.add_user("任务", merge=False)
+    h.add_assistant("回答", _reasoning="思考" * 20)  # 事务#4025：历史含思考 → ③待办成立
     h._prompt_tokens = 260000  # 81%
     eng = _thinking_engine(monkeypatch)
+    eng._compact_force_candidates = lambda _h: ("（当前无窗口外超长工具结果候选）", False)  # 专测③标记清除
     eng.check_progress_and_compact(320000, h)
     assert count() == 1 and eng._compact_force_hint_shown is True
     assert eng._compact_hint_pending_iter == 0  # 提醒后进入催促待办
@@ -836,8 +849,11 @@ def test_hint_nags_until_clear_thinking(monkeypatch):
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
     h = MessageHistory()
     h.add_user("任务", merge=False)
+    h.add_assistant("回答", _reasoning="思考" * 20)  # 事务#4025：历史含思考 → ③待办成立
     h._prompt_tokens = 260000
     eng = _thinking_engine(monkeypatch)
+    # 本用例专测③催促：思考消息在无迭代边界时属窗口外②目标，屏蔽候选表以免②待办干扰
+    eng._compact_force_candidates = lambda _h: ("（当前无窗口外超长工具结果候选）", False)
     eng.check_progress_and_compact(320000, h)
 
     def count() -> int:  # 单测未调用 mark_iteration_start，add_user 会合并 → 按标记出现次数计数
@@ -914,7 +930,8 @@ def test_hint_candidates_table_matches_compact_by_id_window(monkeypatch):
     assert hint.index("id 1002") < hint.index("id 1001")  # 按字符数降序
     for absent in ("1003", "1004", "1005", "1006"):
         assert f"id {absent}" not in hint, absent
-    assert eng._compact_hint_pending_iter == 0 and eng._compact_force_pending_iter == 0
+    # 事务#4025：该用例历史无思考内容 → ③待办不设（候选表/②待办行为不受影响）
+    assert eng._compact_hint_pending_iter is None and eng._compact_force_pending_iter == 0
     # 候选表与 compact_by_id 的窗口语义一致：候选 force 可精简、不加 force 报错
     ok, msg = h.compact_by_id("1002", "摘要", force=False)
     assert ok is False and "不在最近3次迭代精简窗口内" in msg
@@ -933,19 +950,20 @@ def test_hint_no_outside_targets_no_force_pending(monkeypatch):
     eng.check_progress_and_compact(320000, h)
     hint = _hints(h)[0]
     assert "（当前无窗口外超长工具结果候选）" in hint and "id 1001" not in hint
-    assert eng._compact_hint_pending_iter == 0 and eng._compact_force_pending_iter is None
-    # 窗口外有带正文的 assistant 输出也算目标（可按 ts+part=output 精简）→ 设③待办
+    # 事务#4025：历史无思考内容 → ③待办不设（原为 == 0）
+    assert eng._compact_hint_pending_iter is None and eng._compact_force_pending_iter is None
+    # 窗口外有带正文/思考的 assistant 输出也算目标（可按 ts+part=output 精简）→ 设②待办；历史含思考 → ③待办
     eng2 = _thinking_engine(monkeypatch)
     h2 = MessageHistory()
     h2.add_user("任务", merge=False)
-    h2.add_assistant("旧输出" * 10)
+    h2.add_assistant("旧输出" * 10, _reasoning="旧思考" * 10)
     h2.mark_iteration_start()
     _add_result(h2, "a1", "read", 4000, "1001")
     h2._prompt_tokens = 260000
     eng2.check_progress_and_compact(320000, h2)
     hint2 = _hints(h2)[0]
     assert "另有 1 条窗口外 assistant 输出可按 ts+part=output 精简" in hint2
-    assert eng2._compact_force_pending_iter == 0
+    assert eng2._compact_force_pending_iter == 0 and eng2._compact_hint_pending_iter == 0
 
 
 def test_hint_nags_for_force_until_done(monkeypatch):
@@ -955,6 +973,7 @@ def test_hint_nags_for_force_until_done(monkeypatch):
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
     h = MessageHistory()
     h.add_user("任务", merge=False)
+    h.add_assistant("回答", _reasoning="思考" * 20)  # 事务#4025：历史含思考 → ③待办成立
     h.mark_iteration_start()  # 第1轮（窗口外）：id 1002 超长结果
     _add_result(h, "a1", "read", 5000, "1002")
     for i in range(3):  # 第2~4轮：窗口内（N=3）
@@ -1037,9 +1056,16 @@ def test_hint_text_force_before_clear_thinking():
     assert "仅当目标属于有混淆判断风险的垃圾上下文" in tool.description
     assert "单纯节省空间不要用" in tool.parameters["properties"]["force"]["description"]
     hint = LLMConfig().prompts.compact_force_hint
-    assert "{candidates}" in hint and "②未完成时③会被拒绝" in hint
-    assert hint.index("checklist") < hint.index("force=true") < hint.index("clear_thinking=true")
-    assert "提醒后 {nag_iters} 轮迭代内②③任一未完成都会再次提醒" in hint
+    assert "{candidates}" in hint and "{step_clear}" in hint and "{tail}" in hint
+    # 事务#4025：③段与结尾催促句拆为独立片段，引擎按历史是否有思考内容拼接
+    step_clear = LLMConfig().prompts.compact_hint_step_clear_thinking
+    tail_both = LLMConfig().prompts.compact_hint_tail_both
+    assert step_clear.startswith("③ ②完成后再调用 compact(clear_thinking=true)") and "②未完成时③会被拒绝" in step_clear
+    assert "提醒后 {nag_iters} 轮迭代内②③任一未完成都会再次提醒" in tail_both
+    assert "提醒后 {nag_iters} 轮迭代内②未完成都会再次提醒" in LLMConfig().prompts.compact_hint_tail_force_only
+    assert "②③任一" not in LLMConfig().prompts.compact_hint_tail_force_only
+    full = hint.replace("{step_clear}", step_clear).replace("{tail}", tail_both)
+    assert full.index("checklist") < full.index("force=true") < full.index("clear_thinking=true")
     nag_force = LLMConfig().prompts.compact_hint_nag_demand_force
     nag_clear = LLMConfig().prompts.compact_hint_nag_demand_clear_thinking
     assert nag_force.startswith("② ") and "{candidates}" in nag_force
@@ -1062,15 +1088,87 @@ def test_hint_no_thinking_provider_no_nag(monkeypatch):
         eng._iteration = it
         eng.check_progress_and_compact(320000, h)
     assert len(_hints(h)) == 1
-    # preserve_thinking=true 同样视为回传思考 → 不加说明、进入催促待办
+    # preserve_thinking=true 同样视为回传思考 → 不加说明；历史中有思考内容才进入催促待办（事务#4025）
     eng2 = _make_check_engine(monkeypatch)
     eng2.llm.provider_config = {"preserve_thinking": True}
     h2 = MessageHistory()
     h2.add_user("任务", merge=False)
     h2._prompt_tokens = 260000
     eng2.check_progress_and_compact(320000, h2)
-    assert "已剥离历史思考内容" not in _hints(h2)[0] and eng2._compact_hint_pending_iter == 0
-    assert eng2._keeps_reasoning_in_context() is True and eng._keeps_reasoning_in_context() is False
+    hint2 = _hints(h2)[0]
+    assert "已剥离历史思考内容" not in hint2 and "历史中当前没有思考内容" in hint2
+    assert "③ ②完成后再调用 compact(clear_thinking=true)" not in hint2 and eng2._compact_hint_pending_iter is None
+    h3 = MessageHistory()
+    h3.add_user("任务", merge=False)
+    h3.add_assistant("回答", _reasoning="思考" * 20)
+    h3._prompt_tokens = 260000
+    eng3 = _make_check_engine(monkeypatch)
+    eng3.llm.provider_config = {"preserve_thinking": True}
+    eng3.check_progress_and_compact(320000, h3)
+    hint3 = _hints(h3)[0]
+    assert "已剥离历史思考内容" not in hint3 and "历史中当前没有思考内容" not in hint3
+    assert "clear_thinking=true" in hint3 and eng3._compact_hint_pending_iter == 0
+    assert eng3._keeps_reasoning_in_context() is True and eng._keeps_reasoning_in_context() is False
+
+
+def test_hint_no_history_thinking_skips_clear_thinking(monkeypatch):
+    """事务#4025（风主#17621）：provider 回传思考但历史中没有思考内容（如刚 clear_thinking 过、上下文又因工具
+    结果堆积而再次达 high 比例）→ 提醒不含③ clear_thinking（无"clear_thinking=true"）、结尾只催促②、
+    追加"历史中当前没有思考内容"注释、不设③待办；②完成后不再催促任何项、尾注为"待办已全部完成"；
+    恢复历史播种同样不设③待办"""
+    MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
+    h = MessageHistory()
+    h.add_user("任务", merge=False)
+    _add_result(h, "a1", "read", 5000, "1001")  # 第1轮（窗口外）：②的 force 目标
+    h.mark_iteration_start()  # 第2轮（当前迭代）
+    h.add_assistant("回答", _reasoning="思考" * 20)
+    h.add_assistant("", tool_calls=[_tcj("c1", "compact", '{"clear_thinking": true}')])
+    h.add_tool_result(
+        "c1",
+        "compact",
+        "已清空全部历史思考内容：1 条 assistant 消息的 reasoning_content，从40字符清空到0字符。",
+    )
+    h._messages = [m for m in h._messages if not m.get("reasoning_content")]  # 模拟 clear_all_thinking 置空
+    eng = _thinking_engine(monkeypatch)
+    assert eng._keeps_reasoning_in_context() is True and ToolExecutionEngine._history_has_thinking(h) is False
+    eng._history = h
+    eng._get_effective_compact_threshold = lambda: 320000
+    eng._seed_compact_hint_state(h)  # 无提醒历史 → 无播种
+    h._prompt_tokens = 260000
+    eng.check_progress_and_compact(320000, h)
+    hint = _hints(h)[0]
+    # ③段不出现（注释里提及 compact(clear_thinking=true) 为空操作属预期）
+    assert "③ ②完成后再调用 compact(clear_thinking=true)" not in hint and "②③任一未完成" not in hint
+    assert "②未完成都会再次提醒" in hint and "历史中当前没有思考内容" in hint
+    assert "已剥离历史思考内容" not in hint
+    assert hint.index("checklist") < hint.index("force=true") < hint.index("id 1001")
+    assert eng._compact_hint_pending_iter is None and eng._compact_force_pending_iter == 0
+    # 8 轮后只催促②（不催促③）
+    eng._iteration = 8
+    eng.check_progress_and_compact(320000, h)
+    nag = _hints(h)[-1]
+    assert "再次催促" in nag and "force=true" in nag and "③ compact(clear_thinking=true)" not in nag
+    assert eng._compact_hint_pending_iter is None
+    # ②完成 → 无任何待办；尾注不说"②③均已完成"（③本就不需要）
+    r = eng._after_compact_force({"force": True, "id": "1001"}, "已精简：id 1001 对应的工具返回结果，从5000字符精简到10字符。")
+    assert "待办已全部完成" in r and "②③均已完成" not in r and "③仍未完成" not in r
+    assert eng._compact_force_pending_iter is None and eng._compact_hint_pending_iter is None
+    for it in range(9, 30):
+        eng._iteration = it
+        eng.check_progress_and_compact(320000, h)
+    assert sum(x.count(MARK) for x in _hints(h)) == 2  # 首次提醒 + 一次②催促，之后无催促（同迭代 add_user 合并，按标记计数）
+    # 对照：同一场景但历史中有思考 → 提醒含③并设③待办
+    h4 = MessageHistory()
+    h4.add_user("任务", merge=False)
+    _add_result(h4, "a1", "read", 5000, "1001")
+    h4.mark_iteration_start()
+    h4.add_assistant("回答", _reasoning="思考" * 20)
+    h4._prompt_tokens = 260000
+    eng4 = _thinking_engine(monkeypatch)
+    eng4.check_progress_and_compact(320000, h4)
+    hint4 = _hints(h4)[0]
+    assert "clear_thinking=true" in hint4 and "②③任一未完成" in hint4 and "历史中当前没有思考内容" not in hint4
+    assert eng4._compact_hint_pending_iter == 0 and eng4._compact_force_pending_iter == 0
 
 
 def test_hint_nag_cancelled_when_context_drops(monkeypatch):
@@ -1079,8 +1177,10 @@ def test_hint_nag_cancelled_when_context_drops(monkeypatch):
     MARK = ToolExecutionEngine._COMPACT_FORCE_HINT_MARK
     h = MessageHistory()
     h.add_user("任务", merge=False)
+    h.add_assistant("回答", _reasoning="思考" * 20)  # 事务#4025：历史含思考 → ③待办成立
     h._prompt_tokens = 260000
     eng = _thinking_engine(monkeypatch)
+    eng._compact_force_candidates = lambda _h: ("（当前无窗口外超长工具结果候选）", False)  # 专测③催促取消
     eng.check_progress_and_compact(320000, h)
     assert eng._compact_hint_pending_iter == 0 and sum(x.count(MARK) for x in _hints(h)) == 1
     h._prompt_tokens = 130000  # 41%（其他精简生效）
@@ -1149,7 +1249,7 @@ def test_hint_nag_iterations_config(monkeypatch):
 
     cfg = LLMConfig()
     assert cfg.compact_hint_nag_iterations == 8
-    assert "{nag_iters}" in cfg.prompts.compact_force_hint
+    assert "{nag_iters}" in cfg.prompts.compact_hint_tail_both  # 事务#4025：结尾催促句拆为独立片段
     assert "{candidates}" in cfg.prompts.compact_force_hint  # 事务#3729：引擎生成的窗口外候选表
     assert "{nag_iters}" in cfg.prompts.compact_hint_nag
     assert ToolExecutionEngine._COMPACT_FORCE_HINT_MARK in cfg.prompts.compact_hint_nag

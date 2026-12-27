@@ -5595,6 +5595,19 @@ class ToolExecutionEngine:
             return True
         return self.llm.thinking_type == "thinking" and self._provider_thinking_persistence()
 
+    @staticmethod
+    def _history_has_thinking(history: MessageHistory) -> bool:
+        """历史中是否仍有思考内容（事务#4025，风主#17621）
+
+        任一 assistant 消息带非空 reasoning_content 即为 True。为 False 时 compact(clear_thinking=true)
+        必为空操作（"历史中无需清空的思考内容"），上下文紧张提醒不含③、不设③待办、不催促——
+        典型场景：刚 clear_thinking 过、上下文随后又因工具结果堆积而再次达 high 比例。
+        """
+        return any(
+            m.get("role") == "assistant" and str(m.get("reasoning_content") or "").strip()
+            for m in history._messages
+        )
+
     def _break_reasoning_priming(self, task_id, history, trigger: str) -> bool:
         """死循环干预：清空历史 reasoning_content 的回传，打破模型被自身退化思考 priming 的复读模式（事务#3875）
 
@@ -5665,6 +5678,9 @@ class ToolExecutionEngine:
         # 带 clear_thinking 的 compact 执行后另按精简后上下文即时清除（_after_compact_clear_thinking），
         # 恢复历史时按"最后一条提醒之后模型是否已精简过"播种（_seed_compact_hint_state）。
         # 当前 provider 不回传思考内容时：提醒中注明可跳过③（clear_thinking），且不催促（清空不减少请求 token）。
+        # 🔧 事务#4025（风主#17621）：provider 回传思考但历史中已无思考内容（刚 clear_thinking 过 / provider 近期
+        # 未返回思考）时同理——③为空操作，提醒不含③（文案由 {step_clear}/{tail} 按需拼接），不设③待办、不催促；
+        # 恢复历史播种时同样按历史是否含思考判定。
         # 🔧 事务#3729（风主#17345）：②（force 精简窗口外旧内容，原③）此前从未被执行——引擎只跟踪③、
         # 模型需全上下文扫描候选成本高。现提醒附带引擎生成的窗口外候选表（_compact_force_candidates），
         # ②独立待办 _compact_force_pending_iter：窗口外有目标才设，force 精简成功后结束
@@ -5674,6 +5690,8 @@ class ToolExecutionEngine:
         high_ratio, low_ratio = self._compact_hint_ratios()
         nag_iters = self._compact_hint_nag_iterations()
         keep_thinking = self._keeps_reasoning_in_context()
+        has_thinking = self._history_has_thinking(history)
+        need_clear = keep_thinking and has_thinking  # ③ clear_thinking 仅在有思考可清且回传时才有意义
         if (
             threshold > 0
             and current < threshold * low_ratio
@@ -5707,10 +5725,19 @@ class ToolExecutionEngine:
             # 🔧 事务#3729：②候选表由引擎生成（窗口外带 id 的超长工具结果，按字符数降序），
             # 窗口外无任何可精简目标时不设②待办（无可催促之事，③ clear_thinking 顺序门亦不设限）
             candidates, has_targets = self._compact_force_candidates(history)
-            text = self._prompts.compact_force_hint.format(**fmt, candidates=candidates)
+            # 事务#4025：③段与结尾催促句按 need_clear 拼接（无思考内容时不含③、只催促②）
+            step_clear = self._prompts.compact_hint_step_clear_thinking.format(nag_iters=nag_iters) if need_clear else ""
+            tail = (
+                self._prompts.compact_hint_tail_both if need_clear else self._prompts.compact_hint_tail_force_only
+            ).format(nag_iters=nag_iters)
+            text = self._prompts.compact_force_hint.format(
+                **fmt, candidates=candidates, step_clear=step_clear, tail=tail
+            )
             if not keep_thinking:
                 text += self._prompts.compact_hint_no_thinking_note
-            self._compact_hint_pending_iter = self._iteration if keep_thinking else None
+            elif not has_thinking:
+                text += self._prompts.compact_hint_no_history_thinking_note
+            self._compact_hint_pending_iter = self._iteration if need_clear else None
             self._compact_force_pending_iter = self._iteration if has_targets else None
         elif shown:
             # 催促（事务#3679/#3729）：②（force 精简窗口外旧内容）与③（clear_thinking）各自按 nag_iters 轮
@@ -5924,8 +5951,8 @@ class ToolExecutionEngine:
             - "已提醒"标记：历史中有提醒标记，且最后一条提醒之后模型尚未调用过 compact → 视为已提醒；
               已精简过则清除，再次达 high 比例可再次提醒（事务#3695：提醒后大幅精简、重启恢复时
               上下文再次紧张，却因历史标记而不再提醒）
-            - ③催促待办：仍视为已提醒且模型尚未调用 clear_thinking（provider 回传思考时）→
-              自恢复起再给 nag 轮催促
+            - ③催促待办：仍视为已提醒且模型尚未调用 clear_thinking（provider 回传思考且历史中仍有思考内容，
+              事务#4025）→ 自恢复起再给 nag 轮催促；历史中无思考内容则③为空操作，不播种
             - ②催促待办（事务#3729，force 精简）：仍视为已提醒（最后一条提醒之后无任何 compact 调用）→
               自恢复起再给 nag 轮催促；窗口外是否仍有目标由 check 按候选表复核，无目标则结束待办。
               模型已精简过（任意 compact）则标记已清除、不播种，再次达 high 比例会重新完整提醒并重新设待办
@@ -5937,6 +5964,7 @@ class ToolExecutionEngine:
             self._iteration
             if shown
             and self._keeps_reasoning_in_context()
+            and self._history_has_thinking(history)
             and not self._compact_calls_after_last_hint(history, kind="clear_thinking")
             else None
         )
@@ -6071,8 +6099,11 @@ class ToolExecutionEngine:
                 f"②已完成，当前上下文约 {after // 1024}K tokens{pct}；③仍未完成：请调用 "
                 "compact(clear_thinking=true) 清空全部历史思考（②已完成，顺序门已解除），完成前会再次催促。"
             )
-        else:
+        elif self._history is not None and self._history_has_thinking(self._history):
             tail = f"本次上下文精简提醒的②③均已完成，当前上下文约 {after // 1024}K tokens{pct}。"
+        else:
+            # 事务#4025：历史无思考内容时提醒本就不含③
+            tail = f"本次上下文精简提醒的待办已全部完成（历史无思考内容，无需③），当前上下文约 {after // 1024}K tokens{pct}。"
         return f"{result}（{tail}）"
 
     async def run_stream(

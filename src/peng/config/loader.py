@@ -1616,7 +1616,9 @@ class LLMPromptsConfig(BaseModel):
     # 引擎只跟踪/催促②、③需模型全上下文扫描成本高。现强制顺序：①checklist → ②force 精简窗口外旧内容（候选表由引擎
     # 列出）→ ③clear_thinking（②待办未结束时引擎拒绝执行③，见 _compact_clear_thinking_blocked）；催促按②③各自待办
     # 拼接，两者都完成才停止。compact 工具 schema 的 force 说明同步放宽（tools/compact.py）。
-    # 变量：{timestamp} {task_id} {current_kb} {threshold_kb} {percent} {nag_iters} {candidates}
+    # 变量：{timestamp} {task_id} {current_kb} {threshold_kb} {percent} {nag_iters} {candidates} {step_clear} {tail}
+    # 🔧 事务#4025（风主#17621）：③ clear_thinking 段与结尾催促句按条件拼接——历史中无思考内容（或 provider
+    #    不回传思考）时 clear_thinking 为空操作，提醒不含③（{step_clear}=""），结尾只催促②（{tail}=tail_force_only）。
     # ⚠️ "【上下文精简提醒】"为去重标记（恢复的历史中已含该标记则不再重复注入），改文案须保留；
     #    tool_engine._COMPACT_FORCE_HINT_MARKS 须同步（另兼容识别改名前的旧标记"【上下文80%提醒】"）
     compact_force_hint: str = (
@@ -1627,9 +1629,23 @@ class LLMPromptsConfig(BaseModel):
         "——过时、已被推翻、确定无用或可大幅压缩者（对后续工作仍有用的代码/命令输出不要清理）。"
         "寻址：工具结果按 id；user/tool 消息按开头时间戳 ts+part=user/tool；assistant 输出用该轮之后最近一条带时间戳消息的 ts + part=output。"
         "以下是引擎列出的窗口外候选（按字符数降序，可直接挑选）：\n{candidates}\n"
+        "{step_clear}"
+        "{tail}"
+    )
+    # ③ clear_thinking 段（历史中有思考内容且 provider 回传时才拼入提醒）
+    # 变量：{nag_iters}
+    compact_hint_step_clear_thinking: str = (
         "③ ②完成后再调用 compact(clear_thinking=true)（可与②同一轮提交，但须排在②之后；②未完成时③会被拒绝）："
-        "一次性清空全部历史思考内容（替换为空字符串），该模式无需 id/ts/replace。"
+        "一次性清空全部历史思考内容（替换为空字符串），该模式无需 id/ts/replace。\n"
+    )
+    # 提醒结尾催促句：含③时 / 仅②时
+    # 变量：{nag_iters}
+    compact_hint_tail_both: str = (
         "提醒后 {nag_iters} 轮迭代内②③任一未完成都会再次提醒，直到两者都完成。"
+        "必须包含**重要决策依据**！"
+    )
+    compact_hint_tail_force_only: str = (
+        "提醒后 {nag_iters} 轮迭代内②未完成都会再次提醒，直到完成。"
         "必须包含**重要决策依据**！"
     )
 
@@ -1656,6 +1672,11 @@ class LLMPromptsConfig(BaseModel):
     # 🔧 事务#3679：当前 provider 序列化时已剥离思考内容（thinking_type≠thinking 且 preserve_thinking=false）
     # 时追加到提醒末尾的说明——此时清空思考不减少请求 token，可跳过 clear_thinking 步骤（引擎也不催促）
     compact_hint_no_thinking_note: str = "（注：当前 provider 请求序列化已剥离历史思考内容，clear_thinking 清空不会减少请求 token，可跳过第③步。）"
+    # 🔧 事务#4025（风主#17621）：provider 回传思考但历史中已无思考内容（如刚 clear_thinking 过、或 provider 近期未返回思考）
+    # 时追加到提醒末尾的说明——clear_thinking 为空操作，提醒不含③、引擎不催促
+    compact_hint_no_history_thinking_note: str = (
+        "（注：历史中当前没有思考内容，compact(clear_thinking=true) 为空操作，本次提醒无需第③步。）"
+    )
 
     # 即将达到迭代限制警告（{iteration} {max_iterations} 为变量）
     iteration_limit_warning: str = (
