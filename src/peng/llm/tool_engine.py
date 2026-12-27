@@ -1343,7 +1343,8 @@ class MessageHistory:
 
         Returns:
             (是否清空了内容, 说明文本)。成功文案以"已清空全部历史思考内容"开头，
-            并含"从N字符清空到0字符"（cli._task_impl._COMPACT_OK_CLEAR_RE 统计契约）
+            并含"从N字符清空到M字符"（M=保留的思考锚点字符数，无锚点时为 0；
+            cli._task_impl._COMPACT_OK_CLEAR_RE 统计契约，事务#4025）
         """
         keep_recent = max(int(keep_recent or 0), 0)
         # 从尾向头收集带思考的 assistant 索引，前 keep_recent 条受保护
@@ -1385,7 +1386,7 @@ class MessageHistory:
         return (
             True,
             f"已清空全部历史思考内容：{count} 条 assistant 消息的 reasoning_content，"
-            f"从{saved}字符清空{kept_note}。",
+            f"从{saved}字符清空到{kept_chars}字符{kept_note}。",
         )
 
     def to_api_format(

@@ -1079,7 +1079,12 @@ _COMPACT_OK_TS_RE = re.compile(
     r"已精简：\[([\d\- :]+)\] (\S+?)消息[^，]*，从(\d+)字符精简到(\d+)字符"
 )
 # 🔧 事务#3679：clear_thinking=true 清空全部历史思考的成功消息格式（MessageHistory.clear_all_thinking 返回）
-_COMPACT_OK_CLEAR_RE = re.compile(r"已清空全部历史思考内容：(\d+) 条.*?从(\d+)字符清空到(\d+)字符")
+# 🔧 事务#4025（风主#17568）："清空到M字符"中 M=保留的思考锚点字符数（事务#3938 起非 0）；
+#     "到M字符"可选——兼容事务#3938~#4024 期间落库的违约旧文案"从N字符清空（保留…）。"（当时缺失该段，
+#     导致详情页 compact 统计把成功的 clear_thinking 误判为失败），缺失时 M 取 0
+_COMPACT_OK_CLEAR_RE = re.compile(
+    r"已清空全部历史思考内容：(\d+) 条.*?从(\d+)字符清空(?:到(\d+)字符)?"
+)
 # 🔧 事务#3679（风主#17314）：clear_thinking 时历史已无思考内容的空操作消息（计为成功，0 字符）
 _COMPACT_NOOP_CLEAR_RE = re.compile(r"历史中无需清空的思考内容")
 # compact工具失败消息中的id格式（"id#xxxx"，#用于避免构成marker子串被误精简）
@@ -1179,7 +1184,8 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
                         "id": "clear_thinking",
                         "mode": "clear_thinking",
                         "orig": int(cm.group(2)),
-                        "new": int(cm.group(3)),
+                        # 剩余思考字符数（锚点）；旧文案无"到M字符"段 → 0
+                        "new": int(cm.group(3) or 0),
                     }
                 elif _COMPACT_NOOP_CLEAR_RE.search(content):
                     # 🔧 事务#3679（风主#17314）：clear_thinking 时历史已无思考 → 空操作，计为成功（0 字符）

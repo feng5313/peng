@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 # 在导入 peng 模块之前 mock psycopg2 及所有子模块，避免环境依赖
+import re
 import sys
 from unittest.mock import MagicMock
 
@@ -106,6 +107,37 @@ class TestCompactUsageStats:
         clr = {"mode": "clear_thinking", "force": False, "ok": True, "new": 0}
         assert stats[0] == {"id": "clear_thinking", "orig": 600, "message": "[2026-12-22 11:30:07] " + ok_msg, **clr}
         assert stats[1] == {"id": "clear_thinking", "orig": 0, "message": noop_msg, "noop": True, **clr}
+
+    def test_clear_thinking_call_with_anchor(self):
+        """事务#4025（风主#17568）：clear_thinking 保留思考锚点（事务#3938）后的两种成功文案均须计为成功——
+        ① 现行文案"从N字符清空到M字符（保留最近 K 条/M字符作为思考模式锚点）"：orig=N、new=M（剩余锚点字符）；
+        ② 事务#3938~#4024 期间落库的旧文案"从N字符清空（保留最近 K 条/M字符…）。"（缺"到M字符"段）：
+           orig=N、new=0。此前 ② 不匹配 _COMPACT_OK_CLEAR_RE → 详情页把成功的 clear_thinking 误判为失败。"""
+        new_msg = (
+            "已清空全部历史思考内容：134 条 assistant 消息的 reasoning_content，"
+            "从503301字符清空到583字符（保留最近 5 条/583字符作为思考模式锚点）。"
+            "精简后上下文约 83K tokens（压缩阈值 312K 的 26%），已低于压缩阈值的 60%，提醒标记已清除（再次紧张会再次提醒）。"
+        )
+        legacy_msg = (
+            "已清空全部历史思考内容：134 条 assistant 消息的 reasoning_content，"
+            "从503301字符清空（保留最近 5 条/583字符作为思考模式锚点）。"
+            "精简后上下文约 83K tokens（压缩阈值 312K 的 26%），已低于压缩阈值的 60%，提醒标记已清除（再次紧张会再次提醒）。"
+        )
+        msgs = [
+            _assistant_tool_calls(("call_1", "compact", '{"clear_thinking": true}')),
+            _tool_result("call_1", "compact", "[2026-12-27 14:14:57] " + new_msg),
+            _assistant_tool_calls(("call_2", "compact", '{"clear_thinking": true}')),
+            _tool_result("call_2", "compact", "[2026-12-27 14:14:57] " + legacy_msg),
+        ]
+        stats = _compact_usage_stats(msgs)
+        common = {"id": "clear_thinking", "mode": "clear_thinking", "force": False, "ok": True}
+        assert stats[0] == {**common, "orig": 503301, "new": 583, "message": "[2026-12-27 14:14:57] " + new_msg}
+        assert stats[1] == {**common, "orig": 503301, "new": 0, "message": "[2026-12-27 14:14:57] " + legacy_msg}
+        # 分类汇总：clear_thinking 2 次调用、2 次成功、0 次失败
+        from peng.cli._task_impl import _compact_stats_section_html
+
+        html = _compact_stats_section_html(stats)
+        assert re.search(r"clear_thinking 清空历史思考</th><td[^>]*>2</td><td[^>]*>2</td><td[^>]*>0</td>", html)
 
     def test_section_html_categorized_summary(self):
         """事务#3765（风主#17387）：统计 section 不逐条列出使用记录，按寻址方式分类汇总 + 失败原因汇总"""

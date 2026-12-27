@@ -497,9 +497,11 @@ def test_clear_all_thinking_keep_recent():
     assert asst[4]["reasoning_content"] == "思考T" * 50
     assert "reasoning_content" not in asst[5]
     saved = len("思考0" * 50) * 3
+    kept_chars = len("思考3" * 50) + len("思考T" * 50)
+    # 🔧 事务#4025：文案契约"从N字符清空到M字符"，M=保留的锚点思考字符数（无锚点时 0）
     assert msg == (
-        f"已清空全部历史思考内容：3 条 assistant 消息的 reasoning_content，从{saved}字符清空到0字符"
-        f"（保留最近 2 条/{len('思考3' * 50) + len('思考T' * 50)}字符作为思考模式锚点——Qwen 全部清空后将不再思考）。"
+        f"已清空全部历史思考内容：3 条 assistant 消息的 reasoning_content，从{saved}字符清空到{kept_chars}字符"
+        f"（保留最近 2 条/{kept_chars}字符作为思考模式锚点）。"
     )
     assert h._last_clear_thinking_est["before"] == before
     # keep_recent 大于带思考条数：全部受保护 → 无需清空
@@ -592,7 +594,7 @@ def test_compact_tool_clear_thinking_routing(monkeypatch):
     tool.set_context(history=h, task_id=3679)
     # 字符串 "true" 亦视为 true；id/replace/force 被忽略
     r = asyncio.run(tool.execute(clear_thinking="true", id="1234", replace="ignored", force=True))
-    assert r.startswith("已清空全部历史思考内容：1 条") and "从150字符清空到0字符" in r
+    assert r.startswith("已清空全部历史思考内容：1 条") and "从150字符清空到0字符" in r and "锚点" not in r
     assert h._messages[1]["reasoning_content"] == "" and h._messages[1]["content"] == "回答"
     # 再次清空：无需清空
     assert asyncio.run(tool.execute(clear_thinking=True)).startswith("历史中无需清空的思考内容")
