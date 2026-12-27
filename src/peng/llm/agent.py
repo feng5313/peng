@@ -553,6 +553,8 @@ class PengAgent:
         - 摘要注入 history 系统提示词（含不可用服务及原因），让大模型知道哪些 MCP 工具可用
         """
         mcp = self._mcp_manager
+        # 始终保存配置：即使无 @mcp=，`mcp` 工具（action=list/connect/call）也要能按需浏览/启用服务
+        mcp.config = self.config
         if mcp.active or mcp.summary:
             return
         content = (task.get("content") or "") if task else ""
@@ -666,6 +668,8 @@ class PengAgent:
             task_manager=self.task_manager,
             # 🔧 事务#1827：per-agent task级技能 overlay，供 skill 工具解析工作nest/工作目录技能（同名覆盖全局）
             skill_overlay=self._task_skills_overlay,
+            # 🔧 事务#4035：MCP 管理器，供 mcp 工具列举/连接/调用配置的 MCP 服务
+            mcp_manager=self._mcp_manager,
         )
 
         # === 钩子系统 v3.0: Before LLM 调用 (flow: prompt) ===

@@ -4565,10 +4565,13 @@ class MCPServerConfig(BaseModel):
 
     默认不启用：MCP 服务只在事务描述中用 @mcp=<name> 显式引用时才会连接；
     enable=false 的服务即使被 @mcp= 引用也会跳过（日志警告）。
+    大模型也可通过 `mcp` 工具（action=list）浏览全部服务的简介后按需 connect/call，
+    因此 description（简介）为必填——缺简介的服务大模型无法判断是否适用。
     """
 
     _TRANSPORTS = ("stdio", "http")
 
+    description: str = ""  # 服务简介（必填）：给大模型挑选服务用，一句话说明能做什么
     transport: str = ""  # stdio | http（空=按 command/url 推断）
     # stdio
     command: str = ""
@@ -4607,6 +4610,10 @@ class MCPServerConfig(BaseModel):
             raise ValueError(f"mcp 服务 transport=stdio 不支持 proxy（proxy 仅用于 http 传输）: '{self.proxy}'")
         if self.timeout <= 0 or self.tool_timeout <= 0:
             raise ValueError("mcp 服务 timeout/tool_timeout 必须为正数")
+        if not (self.description or "").strip():
+            raise ValueError(
+                "mcp 服务必须配置 description（一句话简介）：大模型通过 mcp 工具浏览服务简介来挑选合适的服务"
+            )
         return self
 
     @property

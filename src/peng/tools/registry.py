@@ -501,6 +501,7 @@ class ToolRegistry(metaclass=MetaSingleton):
         from peng.tools.glob import GlobTool
         from peng.tools.grep import GrepTool
         from peng.tools.lsp import LSPTool
+        from peng.tools.mcp import MCP_MANAGE_TOOL
         from peng.tools.message import MessageTool
         from peng.tools.nest import InputTool, NestTool, ShotTool, WindowTool
         from peng.tools.skill import SKILL_TOOL
@@ -546,6 +547,8 @@ class ToolRegistry(metaclass=MetaSingleton):
         self.register(NestTool())
         # 超长工具结果/思考内容清理精简工具（事务#2114，事务#2270扩展思考内容）
         self.register(COMPACT_TOOL)
+        # MCP 服务管理工具（事务#4035：列举配置的 MCP 服务简介、按需连接、直调远端工具）
+        self.register(MCP_MANAGE_TOOL)
 
     def load_from_directory(self, path: str) -> None:
         """

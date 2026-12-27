@@ -6274,6 +6274,10 @@ class ToolExecutionEngine:
 
             # 标记新迭代开始，防止跨迭代合并user消息破坏上下文前缀缓存
             history.mark_iteration_start()
+            # 🔧 事务#4035：运行期注册的工具（如 mcp 工具 action=connect 新挂载的 mcp_<server>_<tool>）
+            # 需在下一轮进入 LLM 工具定义，否则模型按 connect 返回的工具名调用会"工具不存在"。
+            # 仅当注册表定义的名称集合与本轮快照不一致时才刷新（其余路径零影响、零开销）。
+            tools = self._refresh_tools_if_changed(tools)
 
             # 🔧 事务#2289：断流保留响应熔断——连续多轮"#2235保留路径"（断流但
             # content非空，流在tool_calls传输前中断）时，每轮保留的半截content
@@ -9255,6 +9259,31 @@ class ToolExecutionEngine:
             return getter(name)
         except Exception:
             return None
+
+    def _refresh_tools_if_changed(self, tools: list[dict] | None) -> list[dict] | None:
+        """🔧 事务#4035：注册表工具名称集合与快照不一致时，用注册表最新定义替换快照
+
+        运行期动态注册（mcp 工具 connect 挂载 mcp_<server>_<tool>）后，下一轮 LLM 调用才能看到新工具。
+        无变化时原样返回同一对象（不触发任何下游差异）。
+        """
+        getter = getattr(self.tools, "get_definitions", None)
+        if getter is None:
+            return tools
+        try:
+            latest = getter()
+        except Exception:  # noqa: BLE001
+            return tools
+        if tools is None:
+            return latest
+
+        def _names(defs: list[dict]) -> set[str]:
+            return {str((d.get("function") or {}).get("name") or "") for d in defs}
+
+        if _names(latest) == _names(tools):
+            return tools
+        new_names = sorted(_names(latest) - _names(tools))
+        logger.info(f"[ToolEngine] 工具定义已变化，刷新快照（新增: {new_names or '无'}，共 {len(latest)} 个）")
+        return latest
 
     def _replace_tool_call_args(self, tool_call: Any, new_args: dict[str, Any]) -> None:
         """用 new_args 替换工具调用的参数（同时更新 ToolCall 对象与已写入历史的 assistant 消息）

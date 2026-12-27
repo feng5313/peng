@@ -159,10 +159,12 @@ class MCPManager:
 
     def __init__(self, registry: Any) -> None:
         self.registry = registry
+        self.config: Any = None  # attach 时保存，供 connect_server 运行期按名连接
         self.clients: dict[str, MCPClient] = {}
         self.registered_tools: list[str] = []  # 本 manager 注册的工具主名
         self.server_tools: dict[str, list[str]] = {}  # server → [注册名]
         self.summary: str = ""  # 面向大模型的 MCP 可用性摘要（注入 system 提示）
+        self.server_status: dict[str, str] = {}  # server → 状态摘要（可用/失败原因），供 list 展示
 
     @property
     def active(self) -> bool:
@@ -175,6 +177,7 @@ class MCPManager:
             config: PengConfig（使用 config.resolve_mcp_servers / resolve_mcp_proxy）
             content: 事务描述（含 @mcp=<name>）
         """
+        self.config = config
         enabled, missing = config.resolve_mcp_servers(content)
         if not enabled and not missing:
             return ""
@@ -184,12 +187,63 @@ class MCPManager:
             lines.append(f"- mcp '{name}'：未定义（已定义: {', '.join(defined) or '无'}）")
             logger.warning(f"[MCPManager] @mcp={name} 未在配置中定义")
         for name, srv in enabled:
-            line = await self._attach_server(config, name, srv)
+            line = await self.connect_server(name, srv)
             lines.append(line)
         self.summary = "\n".join(lines)
         return self.summary
 
-    async def _attach_server(self, config: Any, name: str, srv: Any) -> str:
+    def list_servers(self) -> list[dict[str, Any]]:
+        """列出配置中的全部 MCP 服务（名称/简介/传输/连接状态/工具数），不建立连接
+
+        Returns:
+            [{name, description, transport, display, enable, connected, tools:[注册名], status}]
+        """
+        if self.config is None:
+            return []
+        out: list[dict[str, Any]] = []
+        for name, srv in self.config.mcp.servers.items():
+            client = self.clients.get(name)
+            out.append(
+                {
+                    "name": name,
+                    "description": srv.description,
+                    "transport": srv.transport,
+                    "display": srv.display,
+                    "enable": srv.enable,
+                    "connected": client is not None and not client.closed,
+                    "tools": list(self.server_tools.get(name) or []),
+                    "status": self.server_status.get(name, ""),
+                }
+            )
+        return out
+
+    async def connect_server(self, name: str, srv: Any | None = None) -> str:
+        """连接单个已配置的 MCP 服务并注册其工具（幂等：已连接直接返回）
+
+        供 @mcp= 预启用（attach）与 `mcp` 工具 action=connect/call（运行期按需）共用。
+
+        Args:
+            name: 服务名
+            srv: 服务配置（None 时按 name 从 self.config 查找）
+
+        Returns:
+            面向大模型的一行状态摘要
+        """
+        if name in self.clients:
+            tools = self.server_tools.get(name) or []
+            return f"- mcp '{name}'：已连接，工具 {len(tools)} 个{': ' + ', '.join(tools) if tools else ''}"
+        if srv is None:
+            if self.config is None:
+                return f"- mcp '{name}'：MCP 配置不可用"
+            srv = self.config.mcp.get_server(name)
+            if srv is None:
+                return f"- mcp '{name}'：未定义"
+        line = await self._connect_server(self.config, name, srv)
+        self.server_status[name] = line
+        return line
+
+    async def _connect_server(self, config: Any, name: str, srv: Any) -> str:
+        transport: Any = None
         try:
             if srv.transport == "stdio":
                 transport = StdioTransport(srv.command, srv.args, srv.env, srv.cwd or None)
@@ -205,8 +259,8 @@ class MCPManager:
             return f"- mcp '{name}'：连接超时，不可用"
         except Exception as e:  # noqa: BLE001
             detail = str(e)
-            if srv.transport == "stdio":
-                tail = getattr(transport, "last_stderr_tail", "") if "transport" in locals() else ""
+            if srv.transport == "stdio" and transport is not None:
+                tail = getattr(transport, "last_stderr_tail", "")
                 if tail:
                     detail += f"\nstderr: {tail[-800:]}"
             logger.warning(f"[MCPManager] mcp '{name}' ({srv.display}) 连接失败: {detail}")
@@ -236,6 +290,40 @@ class MCPManager:
         sname = client.server_info.get("name", "?")
         return f"- mcp '{name}'（{sname}{via}）：可用，工具 {len(names)} 个{': ' + ', '.join(names) if names else ''}"
 
+    async def call_remote(self, server: str, tool: str, arguments: dict[str, Any] | None) -> Any:
+        """一步直调远端工具（未连接先连接）；返回 MCPTool 的原始结果（str 或带附件的 DualOutput）
+
+        供 `mcp` 工具 action=call 使用：省去"connect → 再调 mcp_<server>_<tool>"一轮往返。
+        连接失败时返回一行状态摘要文本。
+        """
+        if server not in self.clients:
+            line = await self.connect_server(server)
+            if server not in self.clients:
+                return line  # 连接失败摘要
+        client = self.clients[server]
+        srv = self.config.mcp.get_server(server) if self.config else None
+        remote_tool = MCPTool(server, tool, client, {}, float(getattr(srv, "tool_timeout", 300.0) or 300.0))
+        return await remote_tool.execute(**(arguments or {}))
+
+    async def disconnect_server(self, name: str) -> str:
+        """关闭单个服务会话并注销其工具（幂等）"""
+        client = self.clients.pop(name, None)
+        for tname in self.server_tools.pop(name, []):
+            if tname in self.registered_tools:
+                self.registered_tools.remove(tname)
+            try:
+                self.registry.unregister(tname)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[MCPManager] 注销 {tname} 失败（忽略）: {e}")
+        if client is None:
+            return f"- mcp '{name}'：未连接"
+        try:
+            await client.close()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[MCPManager] 关闭 mcp '{name}' 失败: {e}")
+        self.server_status.pop(name, None)
+        return f"- mcp '{name}'：已断开，工具已注销"
+
     def tool_definitions(self) -> list[dict]:
         """已注册 MCP 工具的 OpenAI 格式定义（供 agent 合并进 tools）"""
         out: list[dict] = []
@@ -260,3 +348,4 @@ class MCPManager:
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[MCPManager] 关闭 mcp '{name}' 失败: {e}")
         self.clients.clear()
+        self.server_status.clear()

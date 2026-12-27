@@ -51,7 +51,7 @@ PY = sys.executable
 
 
 def _stdio_srv(**kw) -> MCPServerConfig:
-    base = {"command": PY, "args": [STDIO_SERVER], "timeout": 20.0}
+    base = {"description": "测试 stdio 服务", "command": PY, "args": [STDIO_SERVER], "timeout": 20.0}
     base.update(kw)
     return MCPServerConfig(**base)
 
@@ -68,21 +68,21 @@ def _new_registry() -> ToolRegistry:
 
 class TestMCPServerConfig:
     def test_transport_inferred_from_command(self):
-        srv = MCPServerConfig(command="npx", args=["-y", "x"])
+        srv = MCPServerConfig(description="测试", command="npx", args=["-y", "x"])
         assert srv.transport == "stdio"
         assert srv.enable is True
         assert srv.timeout == 60.0 and srv.tool_timeout == 300.0
 
     def test_transport_inferred_from_url(self):
-        srv = MCPServerConfig(url="https://e.com/mcp?x=1")
+        srv = MCPServerConfig(description="测试", url="https://e.com/mcp?x=1")
         assert srv.transport == "http"
         assert srv.display == "http:https://e.com/mcp"  # 隐藏查询参数
 
     def test_explicit_transport_requires_field(self):
         with pytest.raises(ValueError, match="stdio 必须配置 command"):
-            MCPServerConfig(transport="stdio")
+            MCPServerConfig(description="测试", transport="stdio")
         with pytest.raises(ValueError, match="http 必须配置 url"):
-            MCPServerConfig(transport="http")
+            MCPServerConfig(description="测试", transport="http")
 
     def test_empty_rejected(self):
         with pytest.raises(ValueError, match="必须配置 command"):
@@ -90,21 +90,28 @@ class TestMCPServerConfig:
 
     def test_invalid_transport(self):
         with pytest.raises(ValueError, match="transport 不支持"):
-            MCPServerConfig(transport="grpc", url="http://x")
+            MCPServerConfig(description="测试", transport="grpc", url="http://x")
 
     def test_invalid_url_scheme(self):
         with pytest.raises(ValueError, match="必须以 http://"):
-            MCPServerConfig(url="ftp://x/mcp")
+            MCPServerConfig(description="测试", url="ftp://x/mcp")
 
     def test_stdio_rejects_proxy(self):
         with pytest.raises(ValueError, match="stdio 不支持 proxy"):
-            MCPServerConfig(command="x", proxy="v2ray")
+            MCPServerConfig(description="测试", command="x", proxy="v2ray")
+
+    def test_description_required(self):
+        """简介必填（大模型通过 mcp 工具浏览简介挑选服务）"""
+        with pytest.raises(ValueError, match="必须配置 description"):
+            MCPServerConfig(command="x", description="")
+        with pytest.raises(ValueError, match="必须配置 description"):
+            MCPServerConfig(url="http://x", description="   ")
 
     def test_invalid_timeout(self):
         with pytest.raises(ValueError, match="timeout/tool_timeout"):
-            MCPServerConfig(command="x", timeout=0)
+            MCPServerConfig(description="测试", command="x", timeout=0)
         with pytest.raises(ValueError, match="timeout/tool_timeout"):
-            MCPServerConfig(url="http://x", tool_timeout=-1)
+            MCPServerConfig(description="测试", url="http://x", tool_timeout=-1)
 
 
 class TestParseMcpRefs:
@@ -132,16 +139,16 @@ class TestMCPConfigResolve:
         assert cfg.resolve_mcp_servers("no refs") == ([], [])
 
     def test_resolve_proxy_named(self):
-        cfg = PengConfig(mcp=MCPConfig(servers={"r": {"url": "http://x", "proxy": "v2ray"}}))
+        cfg = PengConfig(mcp=MCPConfig(servers={"r": {"description": "测试", "url": "http://x", "proxy": "v2ray"}}))
         assert cfg.resolve_mcp_proxy(cfg.mcp.servers["r"]) == ("socks5://localhost:10808", "v2ray")
 
     def test_resolve_proxy_direct_url(self):
-        cfg = PengConfig(mcp=MCPConfig(servers={"r": {"url": "http://x", "proxy": "127.0.0.1:7890"}}))
+        cfg = PengConfig(mcp=MCPConfig(servers={"r": {"description": "测试", "url": "http://x", "proxy": "127.0.0.1:7890"}}))
         assert cfg.resolve_mcp_proxy(cfg.mcp.servers["r"]) == ("http://127.0.0.1:7890", "127.0.0.1:7890")
 
     def test_resolve_proxy_disabled_and_undefined(self):
         cfg = PengConfig(
-            mcp=MCPConfig(servers={"a": {"url": "http://x", "proxy": "v2ray"}, "b": {"url": "http://x", "proxy": "nope"}}),
+            mcp=MCPConfig(servers={"a": {"description": "测试", "url": "http://x", "proxy": "v2ray"}, "b": {"description": "测试", "url": "http://x", "proxy": "nope"}}),
             llm=LLMConfig(proxies={"v2ray": ProxyConfig(url="socks5://localhost:10808", enable=False)}),
         )
         assert cfg.resolve_mcp_proxy(cfg.mcp.servers["a"]) == ("", "v2ray")
@@ -149,7 +156,7 @@ class TestMCPConfigResolve:
 
     def test_resolve_servers_enable_flags(self):
         cfg = PengConfig(
-            mcp=MCPConfig(servers={"on": {"command": "x"}, "off": {"command": "x", "enable": False}})
+            mcp=MCPConfig(servers={"on": {"description": "测试", "command": "x"}, "off": {"description": "测试", "command": "x", "enable": False}})
         )
         enabled, missing = cfg.resolve_mcp_servers("@mcp=off @mcp=on @mcp=ghost")
         assert [n for n, _ in enabled] == ["on"]
@@ -166,11 +173,11 @@ class TestLoadConfigEndToEnd:
         cfg_dir.mkdir()
         data_dir.mkdir()
         (cfg_dir / "peng.json").write_text(
-            json.dumps({"mcp": {"servers": {"fs": {"command": "npx", "args": ["fs"]}, "old": {"url": "http://o"}}}}),
+            json.dumps({"mcp": {"servers": {"fs": {"description": "测试", "command": "npx", "args": ["fs"]}, "old": {"description": "测试", "url": "http://o"}}}}),
             encoding="utf-8",
         )
         (data_dir / "peng.json").write_text(
-            json.dumps({"mcp": {"servers": {"remote": {"url": "https://r/mcp", "proxy": "v2ray"}}}}),
+            json.dumps({"mcp": {"servers": {"remote": {"description": "测试", "url": "https://r/mcp", "proxy": "v2ray"}}}}),
             encoding="utf-8",
         )
         merged = _load_config_with_overlay(cfg_dir / "peng.json", data_dir / "peng.json")
@@ -183,7 +190,7 @@ class TestLoadConfigEndToEnd:
         assert PengConfig.from_dict({}).mcp.servers == {}
         # 配置非法（stdio 带 proxy）→ fail-fast
         with pytest.raises(Exception, match="stdio 不支持 proxy"):
-            PengConfig.from_dict({"mcp": {"servers": {"bad": {"command": "x", "proxy": "p"}}}})
+            PengConfig.from_dict({"mcp": {"servers": {"bad": {"description": "测试", "command": "x", "proxy": "p"}}}})
 
 
 class TestProviderTagExclusion:
@@ -212,6 +219,172 @@ class TestProviderTagExclusion:
         assert cfg.fetch_providers("@glm5X") == ([], False, ["glm5"])
         # 锁定语法仍有效
         assert cfg.fetch_providers("@glm5!") == (["glm5"], True, [])
+
+
+# ==================== 阶段二：`mcp` 管理工具（大模型自主挑选/调用） ====================
+
+
+def _mcp_tool_ctx(mgr: MCPManager):
+    from peng.tools.mcp import MCPManageTool
+
+    t = MCPManageTool()
+    t.set_context(mcp_manager=mgr)
+    return t
+
+
+class TestMCPManageTool:
+    def _cfg(self, **extra):
+        servers = {"fs": _stdio_srv().model_dump(), "off": _stdio_srv(enable=False).model_dump(), "ghost": {"description": "坏服务", "command": "/nonexistent/bin", "timeout": 3}}
+        servers.update(extra)
+        return PengConfig(mcp=MCPConfig(servers=servers))
+
+    async def test_list_without_connect(self):
+        reg = _new_registry()
+        mgr = MCPManager(reg)
+        mgr.config = self._cfg()
+        tool = _mcp_tool_ctx(mgr)
+        out = await tool.execute(action="list")
+        assert "3 个 MCP 服务" in out
+        assert "fs：测试 stdio 服务（stdio, 未连接）" in out
+        assert "off：" in out and "已禁用" in out
+        assert mgr.active is False  # list 不建立任何连接
+        await mgr.close()
+
+    async def test_list_empty_config(self):
+        mgr = MCPManager(_new_registry())
+        mgr.config = PengConfig()
+        out = await _mcp_tool_ctx(mgr).execute(action="list")
+        assert "没有 MCP 服务" in out
+
+    async def test_list_loads_config_when_absent(self):
+        """事务无 @mcp= 且 manager.config 为空时，工具自行加载配置"""
+        reg = _new_registry()
+        mgr = MCPManager(reg)
+        assert mgr.config is None
+        tool = _mcp_tool_ctx(mgr)
+        out = await tool.execute(action="list")
+        assert mgr.config is not None and mgr.config.mcp is not None
+        assert isinstance(out, str)
+
+    async def test_connect_registers_tools_idempotent(self):
+        reg = _new_registry()
+        mgr = MCPManager(reg)
+        mgr.config = self._cfg()
+        tool = _mcp_tool_ctx(mgr)
+        out = await tool.execute(action="connect", server="fs")
+        assert "可用" in out and "mcp_fs_echo" in out and "已注册工具" in out
+        assert reg.get("mcp_fs_echo") is not None
+        # 幂等：再次 connect 直接返回工具列表，不重复注册
+        out2 = await tool.execute(action="connect", server="fs")
+        assert "已连接" in out2 and "mcp_fs_echo" in out2
+        assert mgr.registered_tools.count("mcp_fs_echo") == 1
+        # 注册后 LLM 可直接调用
+        assert await reg.execute("mcp_fs_echo", {"text": "direct"}) == "echo: direct"
+        await mgr.close()
+
+    async def test_connect_errors(self):
+        mgr = MCPManager(_new_registry())
+        mgr.config = self._cfg()
+        tool = _mcp_tool_ctx(mgr)
+        assert "需要 server" in await tool.execute(action="connect")
+        assert "未定义" in await tool.execute(action="connect", server="nope")
+        assert "已禁用" in await tool.execute(action="connect", server="off")
+        out = await tool.execute(action="connect", server="ghost")
+        assert "连接失败" in out and mgr.active is False
+
+    async def test_call_one_step(self):
+        reg = _new_registry()
+        mgr = MCPManager(reg)
+        mgr.config = self._cfg()
+        tool = _mcp_tool_ctx(mgr)
+        # 未连接 → 自动连接 → 直调
+        assert await tool.execute(action="call", server="fs", tool="echo", arguments={"text": "one"}) == "echo: one"
+        assert "fs" in mgr.clients
+        # arguments 为 JSON 字符串也接受
+        assert await tool.execute(action="call", server="fs", tool="add", arguments='{"a": 2, "b": 3}') == "5"
+        # 参数校验
+        assert "需要 tool" in await tool.execute(action="call", server="fs")
+        assert "不是合法 JSON" in await tool.execute(action="call", server="fs", tool="echo", arguments="{bad")
+        assert "必须是 JSON 对象" in await tool.execute(action="call", server="fs", tool="echo", arguments=[1])
+        # 远端错误 → ❌ 文本
+        r = await tool.execute(action="call", server="fs", tool="fail")
+        assert r.startswith("❌") and "boom" in r
+        # 连接失败的服务：返回失败摘要
+        assert "连接失败" in await tool.execute(action="call", server="ghost", tool="x")
+        await mgr.close()
+
+    async def test_call_image_keeps_attachments(self):
+        mgr = MCPManager(_new_registry())
+        mgr.config = self._cfg()
+        r = await _mcp_tool_ctx(mgr).execute(action="call", server="fs", tool="image")
+        assert isinstance(r, DualOutput) and r.attachments
+        await mgr.close()
+
+    async def test_disconnect(self):
+        reg = _new_registry()
+        mgr = MCPManager(reg)
+        mgr.config = self._cfg()
+        tool = _mcp_tool_ctx(mgr)
+        await tool.execute(action="connect", server="fs")
+        out = await tool.execute(action="disconnect", server="fs")
+        assert "已断开" in out
+        assert "fs" not in mgr.clients and reg.get("mcp_fs_echo") is None
+        assert "未连接" in await tool.execute(action="disconnect", server="fs")
+        assert "需要 server" in await tool.execute(action="disconnect")
+
+    async def test_unknown_action(self):
+        mgr = MCPManager(_new_registry())
+        mgr.config = self._cfg()
+        assert "未知 action" in await _mcp_tool_ctx(mgr).execute(action="bogus")
+
+    async def test_registered_in_builtin_tools(self):
+        """mcp 工具已进入内置工具表（LLM 可见）"""
+        reg = ToolRegistry.__new__(ToolRegistry)
+        reg.__init__()
+        reg._tools.clear()
+        reg.load_builtin_tools()
+        assert reg.get("mcp") is not None
+        assert any(d["function"]["name"] == "mcp" for d in reg.get_definitions())
+        assert reg.get("mcp").parameters["required"] == ["action"]
+
+    async def test_no_context_raises(self):
+        from peng.tools.mcp import MCPManageTool
+
+        with pytest.raises(RuntimeError, match="mcp_manager"):
+            MCPManageTool()._manager()
+
+
+class TestEngineToolRefresh:
+    """引擎每轮迭代按名称集合差异刷新工具定义快照（运行期注册的 MCP 工具进入下一轮）"""
+
+    def _engine(self, reg):
+        from peng.llm.tool_engine import ToolExecutionEngine
+
+        e = ToolExecutionEngine.__new__(ToolExecutionEngine)
+        e.tools = reg
+        return e
+
+    def test_unchanged_returns_same_object(self):
+        reg = _new_registry()
+        e = self._engine(reg)
+        snap = reg.get_definitions()
+        assert e._refresh_tools_if_changed(snap) is snap
+
+    def test_new_tool_refreshes(self):
+        reg = _new_registry()
+        e = self._engine(reg)
+        snap = reg.get_definitions()
+        from peng.tools.mcp import MCPManageTool
+
+        reg.register(MCPManageTool())
+        new = e._refresh_tools_if_changed(snap)
+        assert new is not snap
+        assert {d["function"]["name"] for d in new} - {d["function"]["name"] for d in snap} == {"mcp"}
+
+    def test_none_snapshot(self):
+        reg = _new_registry()
+        e = self._engine(reg)
+        assert e._refresh_tools_if_changed(None) == reg.get_definitions()
 
 
 # ==================== 工具名与结果渲染 ====================
@@ -420,7 +593,7 @@ class TestMCPManager:
     async def test_no_refs_no_connection(self):
         reg = _new_registry()
         mgr = MCPManager(reg)
-        cfg = PengConfig(mcp=MCPConfig(servers={"fs": {"command": PY, "args": [STDIO_SERVER]}}))
+        cfg = PengConfig(mcp=MCPConfig(servers={"fs": {"description": "测试", "command": PY, "args": [STDIO_SERVER]}}))
         assert await mgr.attach(cfg, "nothing here") == ""
         assert mgr.active is False and mgr.registered_tools == []
         await mgr.close()
@@ -465,7 +638,7 @@ class TestMCPManager:
                 servers={
                     "a": _stdio_srv().model_dump(),
                     "b": _stdio_srv().model_dump(),
-                    "off": {"command": PY, "args": [STDIO_SERVER], "enable": False},
+                    "off": {"description": "测试", "command": PY, "args": [STDIO_SERVER], "enable": False},
                 }
             )
         )
@@ -483,7 +656,7 @@ class TestMCPManager:
     async def test_attach_failure_not_registered(self):
         reg = _new_registry()
         mgr = MCPManager(reg)
-        cfg = PengConfig(mcp=MCPConfig(servers={"bad": {"command": "/nonexistent/bin", "timeout": 3}}))
+        cfg = PengConfig(mcp=MCPConfig(servers={"bad": {"description": "测试", "command": "/nonexistent/bin", "timeout": 3}}))
         summary = await mgr.attach(cfg, "@mcp=bad")
         assert "连接失败" in summary
         assert mgr.active is False and mgr.registered_tools == []
@@ -497,7 +670,7 @@ class TestMCPManager:
             reg = _new_registry()
             mgr = MCPManager(reg)
             cfg = PengConfig(
-                mcp=MCPConfig(servers={"r": {"url": url, "proxy": "testp"}}),
+                mcp=MCPConfig(servers={"r": {"description": "测试 http 服务（经代理）", "url": url, "proxy": "testp"}}),
                 llm=LLMConfig(proxies={"testp": ProxyConfig(url=proxy_url)}),
             )
             summary = await mgr.attach(cfg, "@mcp=r")
