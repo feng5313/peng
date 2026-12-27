@@ -2931,8 +2931,11 @@ class LLMConfig(BaseModel):
             emoji_pat = r"[\U0001F1E0-\U0001F1FF\U0001F300-\U0001F9FF\U00002700-\U000027BF\U0001F600-\U0001F64F\U0001F680-\U0001F6FF\U00002600-\U000026FF\U0000FE00-\U0000FE0F\U0001FA00-\U0001FAFF]"
             # 匹配 @<provider>! 或 @<provider>！（! 支持半角!和全角！）
             # 同时支持 @<provider>X 或 @<provider> X 的禁止语法（只匹配大写X，小写x无效）
+            # 🔧 事务#4035：排除 key=value 形式的功能标签（@mcp=xxx/@nest=xxx/@timer=300/@think=low/
+            # @workdir=/x/@max=128K 等），其 key 不是 provider 引用——否则若某 provider 名/图标/模型
+            # 含 "mcp"/"timer" 等子串，@mcp=fs 会被模糊匹配误命中为该 provider
             results = re.findall(
-                r"@([a-zA-Z0-9\.\-_]+[!\uff01]*|" + emoji_pat + r"+[!\uff01]*)",
+                r"@((?![a-zA-Z0-9\.\-_]+=)[a-zA-Z0-9\.\-_]+[!\uff01]*|" + emoji_pat + r"+[!\uff01]*)",
                 content,
                 re.IGNORECASE,
             )
@@ -2953,7 +2956,7 @@ class LLMConfig(BaseModel):
             # 检测禁止语法：@<provider>X 或 @<provider> X（只匹配大写X，小写x无效）
             # 同时支持 @<emoji>X 的禁止语法
             forbidden_results = re.findall(
-                r"@([a-zA-Z0-9\.\-_]+\s*X|" + emoji_pat + r"+\s*X)", content
+                r"@((?![a-zA-Z0-9\.\-_]+=)[a-zA-Z0-9\.\-_]+\s*X|" + emoji_pat + r"+\s*X)", content
             )
             for r in forbidden_results:
                 c = r.rstrip(" X")
@@ -4546,6 +4549,112 @@ class ToolsConfig(BaseModel):
     disabled: list[str] = Field(default_factory=list)  # 需禁用的工具名列表（主名或别名）
 
 
+class MCPServerConfig(BaseModel):
+    """🔧 事务#4035：单个命名 MCP 服务配置（mcp.servers 表中按名称定义）
+
+    两种传输（transport 字段，缺省按 url/command 自动推断）：
+    - "stdio"：本地子进程，stdin/stdout 交换 JSON-RPC
+        {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+         "env": {"KEY": "value"}, "cwd": "/path"}
+    - "http"：Streamable HTTP（MCP 规范 2025-06-18）
+        {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer xxx"}}
+
+    代理（proxy）：引用 llm.proxies 中的命名代理（如 "v2ray"）或直接 URL
+    （含":"的写法视为 URL，与 provider.proxy 规则一致）。仅 http 传输可用；
+    stdio 传输配置 proxy 视为配置错误（fail-fast）。
+
+    默认不启用：MCP 服务只在事务描述中用 @mcp=<name> 显式引用时才会连接；
+    enable=false 的服务即使被 @mcp= 引用也会跳过（日志警告）。
+    """
+
+    _TRANSPORTS = ("stdio", "http")
+
+    transport: str = ""  # stdio | http（空=按 command/url 推断）
+    # stdio
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    cwd: str = ""
+    # http
+    url: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
+    # 通用
+    proxy: str = ""  # 命名代理引用或直接 URL（仅 http）
+    enable: bool = True  # false=禁用（@mcp= 引用时跳过）
+    timeout: float = 60.0  # 握手/tools/list 等请求超时（秒）
+    tool_timeout: float = 300.0  # tools/call 超时（秒）
+
+    @model_validator(mode="after")
+    def _validate(self) -> "MCPServerConfig":
+        t = (self.transport or "").strip().lower()
+        if t and t not in self._TRANSPORTS:
+            raise ValueError(f"mcp transport 不支持: '{self.transport}'（合法值: {', '.join(self._TRANSPORTS)}）")
+        if not t:
+            if self.command:
+                t = "stdio"
+            elif self.url:
+                t = "http"
+            else:
+                raise ValueError("mcp 服务必须配置 command（stdio）或 url（http）")
+        elif t == "stdio" and not self.command:
+            raise ValueError("mcp 服务 transport=stdio 必须配置 command")
+        elif t == "http" and not self.url:
+            raise ValueError("mcp 服务 transport=http 必须配置 url")
+        if t == "http" and not (self.url.startswith("http://") or self.url.startswith("https://")):
+            raise ValueError(f"mcp 服务 url 必须以 http:// 或 https:// 开头: '{self.url}'")
+        self.transport = t
+        if t == "stdio" and self.proxy.strip():
+            raise ValueError(f"mcp 服务 transport=stdio 不支持 proxy（proxy 仅用于 http 传输）: '{self.proxy}'")
+        if self.timeout <= 0 or self.tool_timeout <= 0:
+            raise ValueError("mcp 服务 timeout/tool_timeout 必须为正数")
+        return self
+
+    @property
+    def display(self) -> str:
+        """用于日志的简短描述（隐藏 url 中的敏感查询参数）"""
+        if self.transport == "stdio":
+            return f"stdio:{self.command} {' '.join(self.args)}".strip()
+        return f"http:{self.url.split('?', 1)[0]}"
+
+
+class MCPConfig(BaseModel):
+    """🔧 事务#4035：MCP 服务配置（mcp.servers 命名服务表）
+
+    config/peng.json 示例：
+        "mcp": {
+          "servers": {
+            "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]},
+            "remote": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ${MCP_TOKEN}"}, "proxy": "v2ray"}
+          }
+        }
+    默认为空表（默认不启用任何 MCP）。data/peng.json 可覆盖/新增（deep merge）。
+    """
+
+    servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+
+    def get_server(self, name: str) -> MCPServerConfig | None:
+        return self.servers.get(name)
+
+
+# @mcp=<name> 标签：服务名允许字母/数字/下划线/连字符/点，可多个
+_MCP_TAG_RE = re.compile(r"@mcp=([A-Za-z0-9_.\-]+)")
+
+
+def parse_mcp_refs(content: str | None) -> list[str]:
+    """🔧 事务#4035：从事务描述中解析所有 @mcp=<name> 引用（去重，保持出现顺序）
+
+    支持一次启用多个：`@mcp=filesystem @mcp=remote`。
+    注意：`@mcp=name1,name2` 的逗号写法不支持（服务名不含逗号），需分别写多个标签。
+    """
+    if not content:
+        return []
+    out: list[str] = []
+    for name in _MCP_TAG_RE.findall(content):
+        if name not in out:
+            out.append(name)
+    return out
+
+
 class PengConfig(BaseModel):
     """{AGENT_NAME}的主配置"""
 
@@ -4566,12 +4675,55 @@ class PengConfig(BaseModel):
     webui_themes: WebUIThemesConfig = Field(default_factory=WebUIThemesConfig)
     nest: NestConfig = Field(default_factory=NestConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    mcp: MCPConfig = Field(default_factory=MCPConfig)
     # 消息通道配置（微信/飞书等，dict 透传，已合并 data/peng.json 覆盖层）
     channels: dict = Field(default_factory=dict)
     db: dict = Field(default_factory=dict)
     max_iterations: int = 100
     agent_name: str = "鹏🐣"
     master_name: str = "master"
+
+    def resolve_mcp_proxy(self, server: MCPServerConfig) -> tuple[str, str]:
+        """🔧 事务#4035：解析 MCP 服务的代理为最终代理 URL
+
+        规则与 resolve_provider_proxy 一致：含":"视为直接 URL（校验 scheme），
+        否则按名称查 llm.proxies；未定义/已禁用返回 ("", 名称)。
+
+        Returns:
+            (代理URL, 代理名)：无代理时 ("", "")
+        """
+        ref = (server.proxy or "").strip()
+        if not ref:
+            return "", ""
+        if ":" in ref:
+            return normalize_proxy_url(ref), ref
+        pc = self.llm.proxies.get(ref)
+        if pc is None:
+            logger.warning(f"[MCPConfig] mcp 服务引用的代理 '{ref}' 未在 llm.proxies 中定义，直连")
+            return "", ref
+        if not pc.enable:
+            logger.info(f"[MCPConfig] 代理 '{ref}' 已禁用(enable=false)，mcp 服务直连")
+            return "", ref
+        return pc.effective_url(), ref
+
+    def resolve_mcp_servers(self, content: str | None) -> tuple[list[tuple[str, MCPServerConfig]], list[str]]:
+        """🔧 事务#4035：根据事务描述中的 @mcp=<name> 解析要启用的 MCP 服务
+
+        Returns:
+            (启用的 (名称, 配置) 列表, 未定义的服务名列表)
+        """
+        out: list[tuple[str, MCPServerConfig]] = []
+        missing: list[str] = []
+        for name in parse_mcp_refs(content):
+            srv = self.mcp.get_server(name)
+            if srv is None:
+                missing.append(name)
+                continue
+            if not srv.enable:
+                logger.info(f"[MCPConfig] mcp 服务 '{name}' 已禁用(enable=false)，跳过")
+                continue
+            out.append((name, srv))
+        return out, missing
 
     @staticmethod
     def _parse_llm_config(llm_data: dict[str, Any]) -> dict[str, Any]:
@@ -4755,6 +4907,7 @@ class PengConfig(BaseModel):
             webui_themes=webui_themes_config,
             nest=NestConfig(**data.get("nest", {})),
             tools=ToolsConfig(**data.get("tools", {})),
+            mcp=MCPConfig(**data.get("mcp", {})),
             channels=data.get("channels", {}),
             db=data.get("db", {}),
             max_iterations=data.get("max_iterations", 100),

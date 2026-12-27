@@ -230,6 +230,11 @@ class PengAgent:
         # Skills 加载器
         self._skill_loader: SkillLoader | None = None
         self._skills: dict[str, Any] = {}
+        # 🔧 事务#4035：MCP 服务管理器——按事务描述 @mcp=<name> 启用命名 MCP 服务，
+        # 把远端工具注册进 self.tools；默认不启用（无 @mcp= 时零连接零注册）
+        from peng.mcp.manager import MCPManager
+
+        self._mcp_manager = MCPManager(self.tools)
         # 🔧 事务#1827：per-agent task级技能 overlay（工作nest/工作目录技能，不修改共享单例）
         self._task_skills_overlay: dict = {}
         if hasattr(self.config, "skills"):
@@ -436,6 +441,10 @@ class PengAgent:
         """重置Agent状态"""
         self.history.clear()
         self._state = AgentState.IDLE
+        # 🔧 事务#4035：历史清空后 MCP 摘要标记随之消失，重置 attach 状态使下次可重新启用
+        mcp = getattr(self, "_mcp_manager", None)
+        if mcp is not None:
+            mcp.summary = ""
 
     def get_token_status(self) -> TokenStatus | None:
         """获取当前 token 状态"""
@@ -534,7 +543,60 @@ class PengAgent:
                 f"[Agent] 已追加工作目录AGENTS.md到系统提示词尾部 ({len(task_agents_md)}字符)"
             )
 
+    async def _attach_mcp_for_task(self, task) -> None:
+        """🔧 事务#4035：按事务描述 @mcp=<name> 启用 MCP 服务并把状态摘要注入系统提示词
+
+        - 默认不启用：content 无 @mcp= 时 attach 返回空串，不建任何连接
+        - 调用时机：history 恢复/构建之后（摘要写入系统提示词，须避免被 from_str 覆盖）、
+          engine 读取工具定义之前
+        - 幂等：已 attach（或恢复上下文时系统提示词已含摘要标记）则跳过
+        - 摘要注入 history 系统提示词（含不可用服务及原因），让大模型知道哪些 MCP 工具可用
+        """
+        mcp = self._mcp_manager
+        if mcp.active or mcp.summary:
+            return
+        content = (task.get("content") or "") if task else ""
+        if "@mcp=" not in content:
+            return
+        try:
+            summary = await mcp.attach(self.config, content)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Agent] MCP attach 失败（忽略，继续执行）: {e}")
+            summary = f"- MCP 初始化异常：{e}"
+        if not summary:
+            return
+        marker = "[MCP 服务已启用]"
+        if marker in self.history.get_system():
+            return  # 恢复路径：系统提示词已含摘要，避免重复注入
+        self.history.add_system(f"{marker}\n{summary}")
+
+    async def close_mcp(self) -> None:
+        """关闭 MCP 会话并注销工具（幂等；事务进程结束/agent 重置时调用）"""
+        mcp = getattr(self, "_mcp_manager", None)
+        if mcp is not None:
+            try:
+                await mcp.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[Agent] MCP 关闭异常（忽略）: {e}")
+
     async def run_stream(
+        self,
+        message_id: int | None = None,
+        task_id: int | None = None,
+        user_prompt: str = "",
+        on_action: Callable[[AgentAction], None] | None = None,
+    ) -> AsyncGenerator[str | Chunk]:
+        """流式执行用户指令（🔧 事务#4035：外层包装负责 MCP 会话的生命周期清理，主体见 _run_stream_body）"""
+        try:
+            async for chunk in self._run_stream_body(
+                message_id=message_id, task_id=task_id, user_prompt=user_prompt, on_action=on_action
+            ):
+                yield chunk
+        finally:
+            # 生成器结束（CompleteEvent/异常/外部 aclose）时释放 MCP 会话（stdio 子进程/HTTP 会话）
+            await self.close_mcp()
+
+    async def _run_stream_body(
         self,
         message_id: int | None = None,
         task_id: int | None = None,
@@ -578,6 +640,10 @@ class PengAgent:
             # 但如果from_str已恢复累计统计（费用、token），需保留这些统计
             logger.debug(f"[Agent.run_stream] task.context不存在或消息为空，执行_prepare_prompt")
             await self._prepare_prompt(task=task)
+        # 🔧 事务#4035：history 恢复/构建完成后、工具上下文设置前启用 MCP——
+        # 必须在 history 恢复之后（from_str 会整体替换系统提示词，提前注入会被覆盖），
+        # 且在 engine 读取 get_definitions() 之前（MCP 工具需出现在发给 LLM 的工具定义中）
+        await self._attach_mcp_for_task(task)
         # 设置工具上下文
         workdir = task.get("workdir")
         if workdir:

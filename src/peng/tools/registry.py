@@ -41,6 +41,9 @@ class ToolRegistry(metaclass=MetaSingleton):
         self._llm_client = None
         self._message_manager = None
         self._context: dict[str, Any] = {}  # 工具上下文（message_id, task_id等）
+        # 🔧 事务#4035：execute() 的错误日志分支读取此标志，未调用 set_show_tool_output
+        # 的注册表（测试/独立实例）不应因此抛 AttributeError 掩盖原始错误
+        self._show_tool_output = False
 
     def set_llm_client(self, client) -> None:
         """
