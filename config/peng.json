@@ -133,7 +133,7 @@
         "model": "qwen",
         "small_model": "qwen",
         "thinking_type": "chat_template_kwargs",
-        "thinking_mode": "high",
+        "thinking_mode": "low",
         "empty_response_max_retries": 0,
         "preserve_thinking": true,
         "vision": "yes",
@@ -349,8 +349,33 @@
   },
   "mcp": {
     "_comment": "MCP 服务（事务#4035）：命名服务表。每个服务必须含 description（一句话简介，大模型据此挑选）。默认不启用——仅在事务描述中用 @mcp=<name> 引用时才连接（可多个：@mcp=fs @mcp=remote）；大模型也可用 mcp 工具（action=list 浏览简介 → connect/call）运行期按需启用。stdio：command/args/env/cwd；http：url/headers（Streamable HTTP）。proxy 引用 llm.proxies 命名代理或直接URL（仅 http）。enable=false 的服务被引用时跳过。",
-    "_example_stdio": {"filesystem": {"description": "读写指定目录下的文件", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], "cwd": "", "env": {}, "timeout": 60, "tool_timeout": 300}},
-    "_example_http": {"remote": {"description": "查询远程业务数据", "url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ${MCP_TOKEN}"}, "proxy": "v2ray", "timeout": 60, "tool_timeout": 300}},
+    "_example_stdio": {
+      "filesystem": {
+        "description": "读写指定目录下的文件",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@modelcontextprotocol/server-filesystem",
+          "/tmp"
+        ],
+        "cwd": "",
+        "env": {},
+        "timeout": 60,
+        "tool_timeout": 300
+      }
+    },
+    "_example_http": {
+      "remote": {
+        "description": "查询远程业务数据",
+        "url": "https://mcp.example.com/mcp",
+        "headers": {
+          "Authorization": "Bearer ${MCP_TOKEN}"
+        },
+        "proxy": "v2ray",
+        "timeout": 60,
+        "tool_timeout": 300
+      }
+    },
     "servers": {}
   },
   "channels": {
