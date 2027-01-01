@@ -1483,8 +1483,12 @@ class ToolBackupManager:
     # 系统目录路径段（备份跳过：Windows 系统文件无备份价值且污染备份仓库；
     # 大小写不敏感，匹配路径中段。不含 /tmp/ /temp/——Linux /tmp 是常用
     # 工作路径，误伤面大）
+    # 🔧 事务#4374：新增 Linux 虚拟文件系统 /proc/ /sys/ /dev/——内核接口/
+    # 设备节点无备份价值，且 task#3540 曾把近整个根文件系统（含 /proc /sys
+    # /dev）误备份进 file_backups（231G）
     _SKIP_PATH_SEGMENTS = (
         "/windows/", "/program files/", "/program files (x86)/", "/appdata/local/temp/",
+        "/proc/", "/sys/", "/dev/",
     )
 
     @staticmethod
