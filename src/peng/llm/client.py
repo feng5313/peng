@@ -240,6 +240,73 @@ def strip_cache_control(
     return out
 
 
+# 🔧 事务#4481 §5.8-2：缓存命中率可观测——每事务最近一轮 {prompt, cached} 用量，
+# 连续 2 轮比率骤降（<0.3 且 prompt_tokens 环比未增 30% 以上）→ logger.warning 一行
+# [CacheMiss] 诊断（仅日志，不注入上下文；refine1 §5.8-2）
+_cache_usage_last: dict[int | None, tuple[int, int]] = {}
+_CACHE_MISS_RATIO = 0.3
+_CACHE_MISS_PROMPT_GROWTH = 1.3
+
+
+def extract_cached_tokens(usage: dict[str, Any] | None) -> tuple[int, int]:
+    """从 API usage 字典提取 (prompt_tokens, cached_tokens)（纯函数）。
+
+    缓存字段口径与 tool_engine._update_token_usage 一致：
+    DeepSeek prompt_cache_hit_tokens / OpenAI prompt_tokens_details.cached_tokens /
+    通用 cached_tokens、cache_hit_tokens。
+    """
+    if not usage or not isinstance(usage, dict):
+        return 0, 0
+    prompt = int(usage.get("prompt_tokens") or 0)
+    cached = 0
+    hit = usage.get("prompt_cache_hit_tokens")
+    if hit is not None:
+        cached = int(hit)
+    else:
+        ptd = usage.get("prompt_tokens_details")
+        if isinstance(ptd, dict):
+            cached = int(ptd.get("cached_tokens", 0) or 0)
+        if cached == 0:
+            cached = int(usage.get("cached_tokens", 0) or 0)
+        if cached == 0:
+            cached = int(usage.get("cache_hit_tokens", 0) or 0)
+    return prompt, cached
+
+
+def check_cache_miss(
+    task_id: int | None,
+    usage: dict[str, Any] | None,
+    state: dict[int | None, tuple[int, int]] | None = None,
+    ratio_threshold: float = _CACHE_MISS_RATIO,
+    growth_threshold: float = _CACHE_MISS_PROMPT_GROWTH,
+) -> float | None:
+    """事务#4481 §5.8-2：记录本轮 cached/prompt 比率并检测缓存骤降（纯函数，可单测）。
+
+    每轮更新 state[task_id]=(prompt, cached) 并返回本轮比率（无 usage 返回 None）。
+    同一事务连续 2 轮比率 < ratio_threshold 且本轮 prompt_tokens 环比未增
+    growth_threshold 倍以上 → logger.warning 一行 [CacheMiss] 诊断。
+    """
+    prompt, cached = extract_cached_tokens(usage)
+    if prompt <= 0:
+        return None
+    ratio = cached / prompt
+    store = _cache_usage_last if state is None else state
+    prev = store.get(task_id)
+    store[task_id] = (prompt, cached)
+    if prev is not None:
+        prev_prompt, prev_cached = prev
+        prev_ratio = prev_cached / prev_prompt if prev_prompt > 0 else 0.0
+        grown = prompt >= prev_prompt * growth_threshold
+        if ratio < ratio_threshold and prev_ratio < ratio_threshold and not grown:
+            logger.warning(
+                f"[CacheMiss] task#{task_id} ratio={ratio:.2f} prompt={prompt} "
+                f"(prev ratio={prev_ratio:.2f} prompt={prev_prompt}) "
+                f"provider缓存连续2轮未命中且上下文未显著增长——检查前缀稳定性"
+                f"（工具列表变化/system重渲染/历史重写）"
+            )
+    return ratio
+
+
 def _pending_tag_prefix_len(text: str) -> int:
     """返回 text 末尾与任一思考标签前缀重合的最长长度（0=无重合）
 
@@ -2206,6 +2273,12 @@ class GLMClient:
                     if finish_reason:
                         # 提取API返回的真实token用量
                         current_usage = chunk_data.get("usage")
+                        # 🔧 事务#4481 §5.8-2：缓存命中率可观测——每轮记录 cached/prompt，
+                        # 连续骤降时 logger.warning [CacheMiss]（仅日志，不注入上下文）
+                        try:
+                            check_cache_miss(task_id, current_usage)
+                        except Exception as _cm_err:
+                            logger.debug(f"[CacheMiss] 缓存命中率检测失败(忽略): {_cm_err}")
 
                         # 记录响应统计信息
                         content_length = len(current_content)
