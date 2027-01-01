@@ -108,6 +108,8 @@
     "timeout_pool": 60.0,
     "max_concurrent": 5,
     "small_model_max_concurrent": 200,
+    "small_model_thinking": "auto",
+    "cache_control": {"enabled": false, "providers": [], "marker": {"type": "ephemeral"}},
     "pua_threshold": 16,
     "default_cooldown": 60,
     "max_cooldown": 3600,

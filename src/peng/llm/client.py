@@ -10,6 +10,7 @@ LLM 客户端
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import queue
 import re
@@ -87,6 +88,223 @@ _XML_TOOL_CALL_JSON_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", r
 _TOOL_NAME_SAFE_RE = re.compile(r"^[A-Za-z_][\w.\-]*$")
 
 _ALL_THINK_TAGS = _THINK_START_TAGS + _THINK_END_TAGS
+# 🔧 事务#4481 §2.3：小模型调用思考档位合法集合（与 tool_engine._parse_think_override
+# 的 @think 档位同一套：auto/enabled/disabled/low/medium/high/xhigh/max）
+_SMALL_MODEL_THINKING_LEVELS = frozenset(
+    {"auto", "enabled", "disabled", "low", "medium", "high", "xhigh", "max"}
+)
+
+
+def resolve_small_model_thinking(
+    task: dict[str, Any] | None, config: LLMConfig | None
+) -> str | None:
+    """事务#4481 §2.3：解析小模型调用的思考档位（纯函数，可单测）。
+
+    仅对带 prompt 模板的事务（小模型调用路径，如 assistant_prompt/
+    task_manager_prompt）生效；无模板/无配置返回 None（行为与现状完全一致）。
+
+    规则：
+    - llm.small_model_thinking != "auto"：直接用该值（须为合法档位，非法忽略）；
+    - == "auto"：用 prompt 模板的 thinking 字段（prompts.jsonp，同一套档位）；
+    - 模板无 thinking 字段 → None（默认不改）。
+    """
+    if not task:
+        return None
+    prompt_name = task.get("prompt")
+    if not prompt_name:
+        return None
+    cfg_val = "auto"
+    if config is not None:
+        cfg_val = str(getattr(config, "small_model_thinking", "auto") or "auto").lower()
+    if cfg_val != "auto":
+        if cfg_val in _SMALL_MODEL_THINKING_LEVELS:
+            return cfg_val
+        logger.warning(
+            f"[LLM Client] llm.small_model_thinking 值非法: '{cfg_val}'，忽略"
+            f"（合法值: {', '.join(sorted(_SMALL_MODEL_THINKING_LEVELS))}）"
+        )
+        return None
+    # auto：读取 prompt 模板的 thinking 字段
+    try:
+        from peng.config import get_path
+
+        prompts_path = get_path("prompts_json")
+        with open(prompts_path, encoding="utf-8") as f:
+            prompts_config = json.load(f)
+        prompts_dict = prompts_config.get("prompts", prompts_config)
+        entry = prompts_dict.get(prompt_name)
+        if not isinstance(entry, dict):
+            return None
+        val = str(entry.get("thinking") or "").lower()
+        if not val:
+            return None
+        if val in _SMALL_MODEL_THINKING_LEVELS:
+            return val
+        logger.warning(
+            f"[LLM Client] 模板 {prompt_name} 的 thinking 值非法: '{val}'，忽略"
+        )
+        return None
+    except Exception as e:  # noqa: BLE001 - 读取失败不阻断请求
+        logger.debug(f"[LLM Client] 读取模板 thinking 失败(忽略): {e}")
+        return None
+
+
+# 🔧 事务#4481 §5.8-1：显式缓存标记——provider 类型 → 标记字段名
+# （refine1 §5.1：anthropic/openrouter→cacheControl、bedrock→cachePoint、
+#  openaiCompatible→cache_control；anthropic/bedrock 消息级，其余 content 级）
+_CACHE_MARKER_FIELDS = {
+    "anthropic_like": "cache_control",
+    "bedrock": "cachePoint",
+    "openai_compatible": "cache_control",
+}
+# 进程内记忆：拒绝缓存标记的 provider 类型（4xx 且响应体点名标记字段）
+_cache_control_blocked: set[str] = set()
+
+
+def apply_cache_control(
+    messages: list[dict[str, Any]],
+    provider_type: str,
+    cache_cfg: dict[str, Any] | None,
+    system_prompt_as_user: bool = False,
+) -> list[dict[str, Any]]:
+    """事务#4481 §5.8-1：按 provider 类型注入显式缓存标记（纯函数，可单测）。
+
+    - 默认 disabled（cache_cfg 为空或 enabled=false）或 provider 类型不在
+      providers 列表 → 原样返回 messages（对现有行为零影响，返回同一对象）；
+    - 标记位置：system 消息（system_prompt_as_user=on 且无 system 时取首条
+      user）+ 最后 2 条消息；
+    - anthropic_like/bedrock：消息级标记字段；openai_compatible：content 级
+      （字符串 content 转 parts 列表并在 part 上挂标记）。
+    返回新列表（被标记消息深拷贝，不改动原消息）。
+    """
+    cfg = cache_cfg or {}
+    if not cfg.get("enabled", False):
+        return messages
+    providers = cfg.get("providers") or []
+    if provider_type not in providers:
+        return messages
+    marker_field = _CACHE_MARKER_FIELDS.get(provider_type)
+    if not marker_field:
+        return messages
+    marker = dict(cfg.get("marker") or {"type": "ephemeral"})
+    out = list(messages)
+    # 标记位置 1：system（或 system_prompt_as_user=on 时的首条 user）
+    target_idx: int | None = None
+    for i, m in enumerate(out):
+        if m.get("role") == "system":
+            target_idx = i
+            break
+    if target_idx is None and system_prompt_as_user:
+        for i, m in enumerate(out):
+            if m.get("role") == "user":
+                target_idx = i
+                break
+    # 标记位置 2：最后 2 条消息
+    indices = set(range(max(0, len(out) - 2), len(out)))
+    if target_idx is not None:
+        indices.add(target_idx)
+    for i in sorted(indices):
+        nm = copy.deepcopy(out[i])
+        if provider_type in ("anthropic_like", "bedrock"):
+            nm[marker_field] = dict(marker)
+        else:
+            content = nm.get("content")
+            if isinstance(content, str):
+                nm["content"] = [
+                    {"type": "text", "text": content, marker_field: dict(marker)}
+                ]
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        part[marker_field] = dict(marker)
+        out[i] = nm
+    return out
+
+
+def strip_cache_control(
+    messages: list[dict[str, Any]], provider_type: str
+) -> list[dict[str, Any]]:
+    """事务#4481 §5.8-1：去除消息中的缓存标记（4xx 回退路径用，纯函数）。"""
+    marker_field = _CACHE_MARKER_FIELDS.get(provider_type, "cache_control")
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        nm = copy.deepcopy(m)
+        nm.pop(marker_field, None)
+        nm.pop("cacheControl", None)
+        content = nm.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    part.pop(marker_field, None)
+        out.append(nm)
+    return out
+
+
+# 🔧 事务#4481 §5.8-2：缓存命中率可观测——每事务最近一轮 {prompt, cached} 用量，
+# 连续 2 轮比率骤降（<0.3 且 prompt_tokens 环比未增 30% 以上）→ logger.warning 一行
+# [CacheMiss] 诊断（仅日志，不注入上下文；refine1 §5.8-2）
+_cache_usage_last: dict[int | None, tuple[int, int]] = {}
+_CACHE_MISS_RATIO = 0.3
+_CACHE_MISS_PROMPT_GROWTH = 1.3
+
+
+def extract_cached_tokens(usage: dict[str, Any] | None) -> tuple[int, int]:
+    """从 API usage 字典提取 (prompt_tokens, cached_tokens)（纯函数）。
+
+    缓存字段口径与 tool_engine._update_token_usage 一致：
+    DeepSeek prompt_cache_hit_tokens / OpenAI prompt_tokens_details.cached_tokens /
+    通用 cached_tokens、cache_hit_tokens。
+    """
+    if not usage or not isinstance(usage, dict):
+        return 0, 0
+    prompt = int(usage.get("prompt_tokens") or 0)
+    cached = 0
+    hit = usage.get("prompt_cache_hit_tokens")
+    if hit is not None:
+        cached = int(hit)
+    else:
+        ptd = usage.get("prompt_tokens_details")
+        if isinstance(ptd, dict):
+            cached = int(ptd.get("cached_tokens", 0) or 0)
+        if cached == 0:
+            cached = int(usage.get("cached_tokens", 0) or 0)
+        if cached == 0:
+            cached = int(usage.get("cache_hit_tokens", 0) or 0)
+    return prompt, cached
+
+
+def check_cache_miss(
+    task_id: int | None,
+    usage: dict[str, Any] | None,
+    state: dict[int | None, tuple[int, int]] | None = None,
+    ratio_threshold: float = _CACHE_MISS_RATIO,
+    growth_threshold: float = _CACHE_MISS_PROMPT_GROWTH,
+) -> float | None:
+    """事务#4481 §5.8-2：记录本轮 cached/prompt 比率并检测缓存骤降（纯函数，可单测）。
+
+    每轮更新 state[task_id]=(prompt, cached) 并返回本轮比率（无 usage 返回 None）。
+    同一事务连续 2 轮比率 < ratio_threshold 且本轮 prompt_tokens 环比未增
+    growth_threshold 倍以上 → logger.warning 一行 [CacheMiss] 诊断。
+    """
+    prompt, cached = extract_cached_tokens(usage)
+    if prompt <= 0:
+        return None
+    ratio = cached / prompt
+    store = _cache_usage_last if state is None else state
+    prev = store.get(task_id)
+    store[task_id] = (prompt, cached)
+    if prev is not None:
+        prev_prompt, prev_cached = prev
+        prev_ratio = prev_cached / prev_prompt if prev_prompt > 0 else 0.0
+        grown = prompt >= prev_prompt * growth_threshold
+        if ratio < ratio_threshold and prev_ratio < ratio_threshold and not grown:
+            logger.warning(
+                f"[CacheMiss] task#{task_id} ratio={ratio:.2f} prompt={prompt} "
+                f"(prev ratio={prev_ratio:.2f} prompt={prev_prompt}) "
+                f"provider缓存连续2轮未命中且上下文未显著增长——检查前缀稳定性"
+                f"（工具列表变化/system重渲染/历史重写）"
+            )
+    return ratio
 
 
 def _pending_tag_prefix_len(text: str) -> int:
@@ -1000,6 +1218,7 @@ class GLMClient:
         # 每次调用都获取最新配置（不缓存）
         # 不传provider参数时，get_provider会自动选择优先级最高的可用provider
 
+        task: dict[str, Any] | None = None
         if self.config:
             task = self.task_manager.get_task(task_id=task_id)
             content = task.get("content")
@@ -1306,6 +1525,15 @@ class GLMClient:
 
             # 使用传入的 thinking_mode 或配置的值
             effective_thinking = thinking_mode or current_thinking_mode
+            # 🔧 事务#4481 §2.3：小模型调用思考控制——无显式 @think 覆盖时按
+            # llm.small_model_thinking 解析（auto=用 prompt 模板的 thinking 字段，
+            # assistant_prompt/task_manager_prompt 已配 disabled）；无配置返回
+            # None，行为与现状完全一致。档位经下方既有 effective_thinking 分支
+            # 映射到 provider 参数（与 @think 同一套档位解析）。
+            if thinking_mode is None:
+                _sm_thinking = resolve_small_model_thinking(task, self.config)
+                if _sm_thinking is not None:
+                    effective_thinking = _sm_thinking
 
             # 获取 thinking_type 配置（强制指定 thinking 的处理方式）
             # 从 provider_data 获取最新配置（不缓存）
@@ -1363,6 +1591,34 @@ class GLMClient:
                         )
             except Exception as e:
                 logger.debug(f"[LLM Client] 空附件净化检查失败(忽略): {e}")
+
+            # 🔧 事务#4481 §5.8-1：显式缓存标记（llm.cache_control 默认 enabled=false，
+            # 对现有行为零影响；provider 需配 cache_type 且类型在 providers 列表内）
+            _cache_cfg = getattr(self.config, "cache_control", None) if self.config else None
+            _cache_applied = False
+            _cache_provider_type = ""
+            _cache_marker_field = "cache_control"
+            if _cache_cfg and _cache_cfg.get("enabled") and provider_data:
+                _cache_provider_type = str(provider_data.get("cache_type") or "")
+                if _cache_provider_type and _cache_provider_type not in _cache_control_blocked:
+                    _marked = apply_cache_control(
+                        messages or [],
+                        _cache_provider_type,
+                        _cache_cfg,
+                        system_prompt_as_user=bool(
+                            getattr(self.config, "system_prompt_as_user", False)
+                        ),
+                    )
+                    if _marked is not messages:
+                        messages = _marked
+                        _cache_applied = True
+                        _cache_marker_field = _CACHE_MARKER_FIELDS.get(
+                            _cache_provider_type, "cache_control"
+                        )
+                        logger.debug(
+                            f"[LLM Client] Applied cache markers for "
+                            f"{_cache_provider_type} provider (last 2 + system/first-user marked)"
+                        )
 
             payload: dict[str, Any] = {
                 "model": effective_model,
@@ -1617,19 +1873,59 @@ class GLMClient:
                         except Exception:
                             pass
                         error_text = body.decode("utf-8", errors="ignore")[:1000] if body else ""
-                        logger.warning(
-                            f"[LLM Client] API返回HTTP {resp.status_code}, "
-                            f"provider={self.provider}, model={effective_model}, "
-                            f"响应体: {error_text[:500] if error_text else '(空)'}"
-                        )
-                        _line_q.put(
-                            httpx.HTTPStatusError(
-                                error_text or f"HTTP {resp.status_code} (响应体为空)",
-                                request=resp.request,
-                                response=resp,
+                        # 🔧 事务#4481 §5.8-1：4xx 且响应体点名缓存标记字段 →
+                        # 去标记重发一次，并按 provider 类型记忆（进程内，
+                        # 参照 alma cacheControlFallback）
+                        if (
+                            _cache_applied
+                            and 400 <= resp.status_code < 500
+                            and (
+                                _cache_marker_field in error_text
+                                or "cache_control" in error_text
+                                or "cachePoint" in error_text
                             )
-                        )
-                        return
+                        ):
+                            _cache_control_blocked.add(_cache_provider_type)
+                            logger.warning(
+                                f"[LLM Client] provider={self.provider} 拒绝缓存标记"
+                                f"(HTTP {resp.status_code})，去标记重发一次并记忆该类型"
+                            )
+                            try:
+                                _sse_state["cm"].__exit__(None, None, None)
+                            except Exception:
+                                pass
+                            payload["messages"] = strip_cache_control(
+                                payload["messages"], _cache_provider_type
+                            )
+                            resp_cm = _call_client.stream("POST", url, json=payload)
+                            resp = resp_cm.__enter__()
+                            _sse_state["cm"] = resp_cm
+                            if resp.status_code < 300:
+                                body = b""
+                                error_text = ""
+                            else:
+                                try:
+                                    body = resp.read()
+                                except Exception:
+                                    pass
+                                error_text = (
+                                    body.decode("utf-8", errors="ignore")[:1000] if body else ""
+                                )
+                        if resp.status_code >= 300:
+                            logger.warning(
+                                f"[LLM Client] API返回HTTP {resp.status_code}, "
+                                f"provider={self.provider}, model={effective_model}, "
+                                f"响应体: {error_text[:500] if error_text else '(空)'}"
+                            )
+                            _line_q.put(
+                                httpx.HTTPStatusError(
+                                    error_text
+                                    or f"HTTP {resp.status_code} (响应体为空)",
+                                    request=resp.request,
+                                    response=resp,
+                                )
+                            )
+                            return
                     # 🔧 事务#2689：响应头已到达且状态<300 ⇒ 服务端接受了本次请求
                     # （429在响应头阶段抛出），据此清零限流退避状态恢复全速。
                     # 只在真正被接受时清零，避免"重试也被拒"时误恢复全速抢流量。
@@ -1977,6 +2273,12 @@ class GLMClient:
                     if finish_reason:
                         # 提取API返回的真实token用量
                         current_usage = chunk_data.get("usage")
+                        # 🔧 事务#4481 §5.8-2：缓存命中率可观测——每轮记录 cached/prompt，
+                        # 连续骤降时 logger.warning [CacheMiss]（仅日志，不注入上下文）
+                        try:
+                            check_cache_miss(task_id, current_usage)
+                        except Exception as _cm_err:
+                            logger.debug(f"[CacheMiss] 缓存命中率检测失败(忽略): {_cm_err}")
 
                         # 记录响应统计信息
                         content_length = len(current_content)
