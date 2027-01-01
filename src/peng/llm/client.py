@@ -87,6 +87,65 @@ _XML_TOOL_CALL_JSON_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", r
 _TOOL_NAME_SAFE_RE = re.compile(r"^[A-Za-z_][\w.\-]*$")
 
 _ALL_THINK_TAGS = _THINK_START_TAGS + _THINK_END_TAGS
+# 🔧 事务#4481 §2.3：小模型调用思考档位合法集合（与 tool_engine._parse_think_override
+# 的 @think 档位同一套：auto/enabled/disabled/low/medium/high/xhigh/max）
+_SMALL_MODEL_THINKING_LEVELS = frozenset(
+    {"auto", "enabled", "disabled", "low", "medium", "high", "xhigh", "max"}
+)
+
+
+def resolve_small_model_thinking(
+    task: dict[str, Any] | None, config: LLMConfig | None
+) -> str | None:
+    """事务#4481 §2.3：解析小模型调用的思考档位（纯函数，可单测）。
+
+    仅对带 prompt 模板的事务（小模型调用路径，如 assistant_prompt/
+    task_manager_prompt）生效；无模板/无配置返回 None（行为与现状完全一致）。
+
+    规则：
+    - llm.small_model_thinking != "auto"：直接用该值（须为合法档位，非法忽略）；
+    - == "auto"：用 prompt 模板的 thinking 字段（prompts.jsonp，同一套档位）；
+    - 模板无 thinking 字段 → None（默认不改）。
+    """
+    if not task:
+        return None
+    prompt_name = task.get("prompt")
+    if not prompt_name:
+        return None
+    cfg_val = "auto"
+    if config is not None:
+        cfg_val = str(getattr(config, "small_model_thinking", "auto") or "auto").lower()
+    if cfg_val != "auto":
+        if cfg_val in _SMALL_MODEL_THINKING_LEVELS:
+            return cfg_val
+        logger.warning(
+            f"[LLM Client] llm.small_model_thinking 值非法: '{cfg_val}'，忽略"
+            f"（合法值: {', '.join(sorted(_SMALL_MODEL_THINKING_LEVELS))}）"
+        )
+        return None
+    # auto：读取 prompt 模板的 thinking 字段
+    try:
+        from peng.config import get_path
+
+        prompts_path = get_path("prompts_json")
+        with open(prompts_path, encoding="utf-8") as f:
+            prompts_config = json.load(f)
+        prompts_dict = prompts_config.get("prompts", prompts_config)
+        entry = prompts_dict.get(prompt_name)
+        if not isinstance(entry, dict):
+            return None
+        val = str(entry.get("thinking") or "").lower()
+        if not val:
+            return None
+        if val in _SMALL_MODEL_THINKING_LEVELS:
+            return val
+        logger.warning(
+            f"[LLM Client] 模板 {prompt_name} 的 thinking 值非法: '{val}'，忽略"
+        )
+        return None
+    except Exception as e:  # noqa: BLE001 - 读取失败不阻断请求
+        logger.debug(f"[LLM Client] 读取模板 thinking 失败(忽略): {e}")
+        return None
 
 
 def _pending_tag_prefix_len(text: str) -> int:
@@ -1000,6 +1059,7 @@ class GLMClient:
         # 每次调用都获取最新配置（不缓存）
         # 不传provider参数时，get_provider会自动选择优先级最高的可用provider
 
+        task: dict[str, Any] | None = None
         if self.config:
             task = self.task_manager.get_task(task_id=task_id)
             content = task.get("content")
@@ -1306,6 +1366,15 @@ class GLMClient:
 
             # 使用传入的 thinking_mode 或配置的值
             effective_thinking = thinking_mode or current_thinking_mode
+            # 🔧 事务#4481 §2.3：小模型调用思考控制——无显式 @think 覆盖时按
+            # llm.small_model_thinking 解析（auto=用 prompt 模板的 thinking 字段，
+            # assistant_prompt/task_manager_prompt 已配 disabled）；无配置返回
+            # None，行为与现状完全一致。档位经下方既有 effective_thinking 分支
+            # 映射到 provider 参数（与 @think 同一套档位解析）。
+            if thinking_mode is None:
+                _sm_thinking = resolve_small_model_thinking(task, self.config)
+                if _sm_thinking is not None:
+                    effective_thinking = _sm_thinking
 
             # 获取 thinking_type 配置（强制指定 thinking 的处理方式）
             # 从 provider_data 获取最新配置（不缓存）

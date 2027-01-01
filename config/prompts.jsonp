@@ -66,6 +66,7 @@
 """
 ,
       "use_small_model": true,
+      "thinking": "disabled",
       "variables": {},
       "tags": [],
       "created_at": "2026-03-21T19:32:59.892508Z",
@@ -125,6 +126,7 @@
 """
 ,
       "use_small_model": true,
+      "thinking": "disabled",
       "variables": {},
       "tags": [],
       "created_at": "2026-03-21T19:32:59.892508Z",

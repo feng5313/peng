@@ -1807,6 +1807,12 @@ class LLMConfig(BaseModel):
     # 并发控制
     max_concurrent: int = 5  # 大模型并发数
     small_model_max_concurrent: int = 200  # 小模型并发数
+    # 🔧 事务#4481 §2.3：小模型调用思考控制（auto=用 prompt 模板的 thinking 字段；
+    # disabled/enabled/low/medium/high/xhigh/max 直接覆盖模板值）
+    small_model_thinking: str = "auto"
+    # 🔧 事务#4481 §5.8-1：显式缓存标记配置（默认空 dict=enabled 关闭，对现有行为零影响）。
+    # 形如 {"enabled": true, "providers": ["anthropic_like"], "marker": {"type": "ephemeral"}}
+    cache_control: dict[str, Any] = Field(default_factory=dict)
     # 🔧 事务#2114：工具结果compact清理提示阈值（字节，全局默认，provider级可覆盖）。
     # 超过此字节数的工具返回结果末尾追加compact清理提示（见llm.prompts.compact_hint）；
     # 0=禁用
