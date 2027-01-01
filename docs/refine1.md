@@ -63,6 +63,8 @@
 
 ### 2.3 分析型/小模型调用关闭思考 + 推理等级分层（减少"雷霆思考"延迟）
 
+> ❌ **风主否定（#17937），已回滚（444f0c7）**：peng 并无"小模型自动调用模式"——`use_small_model` 仅用于 assistant_prompt（消息快速回复）与 task_manager_prompt（事务总管定时）两个独立提示模板，不存在 alma 的 tool-model（标题/分类/工具选择）分析调用层，本节把 alma 场景误搬到 peng。原 §2.3 实施（模板 thinking 字段/resolve_small_model_thinking/llm.small_model_thinking 配置/测试）已全部撤销。peng 的"雷霆思考"治理仍依赖既有 thinking_dead_loop/overthinking 检测 + 异步流内容退化检测，以及 §2.4/§3.2 的结构性约束。
+
 **alma 做法**：
 - `aux-reasoning.ts` / `aux-thinking-off.ts`：tool-model 调用（工具选择、技能匹配、标题、记忆查询改写）和发送周边短调用不需要推理，却付延迟与配额——推理模型留 provider 默认（OpenAI/Codex medium）会耗尽 2s head start 与 1.5s 改写预算，每次发送的选择被丢弃却烧了配额（X: @Xezn_w）。统一映射到 provider 可请求的最少思考（`thinking:{type:'disabled'}` 等按 provider）。
 - `reasoning-levels.ts`：按模型推断推理等级（Codex/Cursor 目录、DeepSeek 折叠 low/high/max、gpt-5.6/6 支持 max；Ultra 故意不推断——Codex 客户端预设非 wire 值）。
@@ -156,6 +158,8 @@
 5. 风险：自动压缩会使前缀缓存失效（compact 工具 force 已注明）——仅在模型不作为时兜底，保留现有"模型自觉优先"路径；所有新注入必须仅模型可见。
 
 ### 3.2 循环与退化防护：从"事后检测"前移到"结构性预防"
+
+> ⚠️ **风主#17937 修正（444f0c7）**：① "每 10 轮 budget_note / 0.8× 后每 3 轮 critical 催促收尾"**已撤销**——打乱大模型工作节奏，且与 compact 机制冲突（0.88 阈值的"checklist→compact→clear_thinking"提示与 0.8×max 的"checklist→report 收尾"提示交替注入，指令互相矛盾）。② 达上限处理改为**与上下文紧张同一套自愈路径**：注入"记录 checklist → `task restart {task_id}`（禁 --force）"引导 + 一个宽限迭代；宽限轮仍未 restart 则 pause 兜底（可恢复，绝不 kill），**不再催促结束**。保留下列已验证有效的项：max_iterations=300 硬上限（`@max=N` 可按事务覆盖）、同批去重、finish_reason=length 续跑、announced_next_step。
 
 **alma 做法**：
 - 结构性预防：`MAX_AUTONOMOUS_TOOL_STEPS=100`（server.ts:1178）硬上限 + 子代理步数预算自知（budgetNote 每步告知）；`stream-idle-timeout.ts` 看门狗空闲上限 4× 基础（cron 5×），**不按模型 id 猜测是否思考**（曾 1×/3×/4×猜测致网关排队/静默思考被 60s 切断）；`tool-call-dedupe.ts` 模型边界去重重复 call_id（代理重发已完成 function call 致上游拒绝）；`hermes-split-tool-calls.ts` 思考模型在 reasoning 中开 `<tool_call>` 在 answer 中闭合的跨段修复；`loop.ts`（线程级定时重跑，与 goal 配合，7 天+迭代上限必过期——常驻应用中静默烧 token 的循环必须可过期）。
@@ -376,11 +380,11 @@ peng 现状：无显式 cache_control 标记（依赖 DeepSeek/GLM 自动前缀�
 | --- | --- | --- | --- | --- |
 | **P0-1** | 2.6 系统提示词行为规范（6 条）+ golden 回归 | 0.5 天 | 无 | 交互简洁、禁止空承诺、按原文验收——风主感知的"智能"最直接来源 |
 | **P0-2** | 2.5 中途指示显性化（感叹号约定提示 + 工具批次内检查） | 0.5 天 | 无 | 补齐 alma 感知缺陷，peng 反超 |
-| **P0-3** | 3.2 max_iterations 改 300 + budget_note 注入 | 0.5 天 | 无 | 死循环硬上限（当前 65536 形同虚设） |
+| **P0-3** | 3.2 max_iterations 改 300（硬上限 + 达上限 checklist→restart 自愈，~~budget_note 注入~~已撤销） | 0.5 天 | 无 | 死循环硬上限（当前 65536 形同虚设） |
 | **P0-4** | 5.8-3 前缀稳定性审计（零代码，核对注入路径） | 0.5 天 | 无 | 确认缓存命中率不被隐性破坏 |
 | **P0-5** | 2.4 announced_next_step 检测 + finish_reason=length 续跑 | 1 天 | 无 | 消除"说好的然后没下文" |
 | **P1-1** | 2.2 tool_repair（heal_tool_input + resolve_tool_name） | 1 天 | 无 | 弱模型省一个往返/次，死循环减少 |
-| **P1-2** | 2.3 小模型调用 thinking disabled（模板级配置） | 0.5 天 | 无 | 标题/分类/manager 延迟下降 |
+| ~~P1-2~~ | ~~2.3 小模型调用 thinking disabled（模板级配置）~~ ❌ 风主否定已回滚：peng 无小模型分析调用层 | — | — | — |
 | **P1-3** | 4.1 fileLock（同文件 edit/write 串行化） | 0.5 天 | 无 | 消除并行批次静默丢编辑 |
 | **P1-4** | 5.8-1/2 显式缓存标记 + 命中率告警 | 1.5 天 | P0-4 | Anthropic 形态端点成本/延迟下降；miss 可诊断 |
 | **P1-5** | 3.3-1/2 Report evidence 结构化 + 子事务预算 | 1.5 天 | 无 | 验收可信、预算熔断 |
@@ -415,6 +419,8 @@ alma 与 peng 解决同一类问题的哲学差异可归纳为三句话：
 ---
 
 ## 九、实施记录（子事务A）
+
+> ⚠️ 本记录中 §2.3（小模型 thinking disabled）已被风主#17937 否定并回滚（444f0c7），见 §2.3 顶部说明。其余项（行为规范/感叹号/cache_control/cache_miss/审计）保留。
 
 事务#4481（worktree `peng_refine1_a`，分支基于 main 0d05c01）实施 §2.6 / §2.3 / §2.5 / §5.8-1 / §5.8-2，并完成 §5.8-3 前缀稳定性审计。域范围：提示词/配置/客户端。
 
@@ -467,6 +473,8 @@ alma 与 peng 解决同一类问题的哲学差异可归纳为三句话：
 ---
 
 ## 十、实施记录（子事务B）
+
+> ⚠️ 本记录中 §3.2-2（budget_note/critical 周期性催促）已被风主#17937 否定并回滚（444f0c7）；达上限处理改为 checklist→`task restart` 自愈 + 宽限 + pause 兜底，见 §3.2 顶部说明。其余项（max_iterations=300/@max 覆盖/同批去重/announced_next_step/finish_reason=length 续跑/迭代边界细化）保留。
 
 事务#4482（worktree `peng_refine1_b`，分支基于 main 0d05c01）实施 §3.2-1 / §3.2-2 / §3.2-3 / §2.4-1 / §2.4-2 / §2.5-2。域范围：工具引擎（tool_engine.py）+ 配置（loader.py / peng.json llm 节）。
 
