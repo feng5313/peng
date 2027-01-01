@@ -4420,6 +4420,7 @@ def main():
         "trees",
         "children",
         "new",
+        "subtask",
         "list",
         "show",
         "tree",
@@ -4429,12 +4430,11 @@ def main():
         "cancel",
         "up",
         "down",
-        "retry",
-        "recover",
         "restart",
         "resume",
         "start",
         "context",
+        "rules",
         "chain",
         "status",
         "delete",
@@ -4454,7 +4454,11 @@ def main():
         "branch",
         "result",
         "metadata",
+        "title",
         "info",
+        "compact",
+        "provider",
+        "nest",
         "output",
         "rollback",
         "checklist",
@@ -4466,13 +4470,6 @@ def main():
         if not arg.startswith("-") and arg in subcommands:
             no_subcommand = False
             break
-
-    # 事务#4375：无子命令且无 id 时的未识别参数，作为新事务需求描述，
-    # 按照 bin/msg 同等情况处理：改写为 new 子命令参数，发布新根消息，
-    # 创建对应根事务后打印事务id（显式 -a/--all 仍走扩展列表查询）
-    if no_subcommand and not has_all and len(sys.argv) > 1:
-        sys.argv = [sys.argv[0], "new"] + sys.argv[1:]
-        no_subcommand = False
 
     # 如果无参数或只有 --all/-a，显示事务列表
     if len(sys.argv) == 1 or (no_subcommand and has_all):
@@ -4534,7 +4531,6 @@ def build_parser():
     task children 123        显示事务 123 的子事务
     task subtask 123 -c "内容"  创建子事务
     task new "需求描述"      发布新根消息，创建对应根事务后打印事务id
-    task "需求描述"          等同 task new "需求描述"（未识别参数作为新事务需求描述）
     task show 123            显示事务详情
     task tree 123            显示事务树
     task pause 123           暂停事务（默认不联动子事务）
