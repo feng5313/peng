@@ -217,11 +217,24 @@ class ToolRegistry(metaclass=MetaSingleton):
         """
         # 解析别名
         primary = self._aliases.get(name, name)
+        if primary not in self._tools:
+            # 🔧 事务#4372（refine1 §2.2）：别名表未命中时走四级解析
+            # （精确→归一化键→别名表→命名空间剥离 "functions.Read"/"default_api:X"）
+            from peng.llm.tool_repair import resolve_tool_name  # 延迟导入：避免 peng.llm 包循环
+
+            resolved = resolve_tool_name(name, list(self._tools.keys()))
+            if resolved is not None:
+                logger.info(f"🔧 工具名自修复: {name} → {resolved}")
+                primary = resolved
         if name in self._disabled or primary in self._disabled:
             raise ToolNotFoundError(f"工具 '{name}' 已禁用")
         tool = self._tools.get(primary)
         if not tool:
             raise ToolNotFoundError(f"工具 '{name}' 不存在")
+
+        # 🔧 事务#4372（refine1 §2.2）：执行前按 schema 确定性修复参数
+        # （数字字符串→数字、错误参数名别名、必填字段安全默认值），凡需猜测一律不修
+        arguments = self._heal_arguments(primary, tool, arguments)
 
         # 注入 LLM 客户端（如果工具支持）
         if self._llm_client and hasattr(tool, "set_llm_client"):
@@ -256,6 +269,40 @@ class ToolRegistry(metaclass=MetaSingleton):
             # 返回错误消息给大模型，而不是抛出异常
             # 这样大模型可以知道工具执行失败并继续处理
             return f"工具执行失败: {e}"
+
+    def _heal_arguments(self, primary: str, tool: Tool, arguments: Any) -> dict[str, Any]:
+        """🔧 事务#4372（refine1 §2.2）：执行前按工具 schema 确定性修复参数
+
+        heal_tool_input 只修"可逆的确定性错误"：数字字符串→数字、错误参数名（错误键不是
+        schema 属性且候选是）、必填字段的安全默认值（config tools.heal_defaults，默认空=不补）。
+        changed 时 logger.info 一行（工具名+notes）便于诊断；任何异常都退回原参数，绝不因修复失败阻断执行。
+        """
+        if not isinstance(arguments, dict) or not arguments:
+            return arguments if isinstance(arguments, dict) else {}
+        try:
+            from peng.llm.tool_repair import heal_tool_input  # 延迟导入：避免 peng.llm 包循环
+
+            schema = tool.parameters if isinstance(tool.parameters, dict) else {}
+            if not schema:
+                return arguments
+            result = heal_tool_input(
+                schema, arguments, primary, heal_defaults=self._get_heal_defaults()
+            )
+            if result.changed:
+                logger.info(f"🔧 工具参数自修复 [{primary}]: {', '.join(result.notes)}")
+            return result.input
+        except Exception as e:  # noqa: BLE001 — 自修复绝不阻断工具执行
+            logger.debug(f"工具参数自修复跳过（{primary}）: {e}")
+            return arguments
+
+    def _get_heal_defaults(self) -> dict[str, dict[str, Any]]:
+        """读取 config tools.heal_defaults 安全默认值表（配置加载失败视为空表）"""
+        try:
+            from peng.config import load_config
+
+            return load_config().tools.heal_defaults
+        except Exception:  # noqa: BLE001 — 配置不可用时宁可不放行任何默认值
+            return {}
 
     def _get_tool_result_max_bytes(self) -> int:
         """获取工具结果最大字节数（使用当前 provider 的 compact_threshold）

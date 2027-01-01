@@ -79,6 +79,7 @@ class TestWithFileLockBasics:
 
     async def test_exception_releases_lock(self):
         """fn 抛异常：异常传播给调用方，且锁被释放——后续同文件调用不被卡死"""
+
         async def boom():
             raise RuntimeError("boom")
 
@@ -92,6 +93,7 @@ class TestWithFileLockBasics:
 
     async def test_exception_does_not_block_waiting_callers(self):
         """前一个 fn 失败后，排队中的同文件调用照常执行（alma: run = prev.then(fn, fn)）"""
+
         async def boom():
             raise ValueError("x")
 
@@ -242,7 +244,9 @@ class TestCrossToolSerialization:
         assert "d = 4" in content
         assert "a = 1\n" not in content
 
-    async def test_write_then_edit_concurrently_edit_wins_on_its_anchor(self, tmp_path: Path, tools):
+    async def test_write_then_edit_concurrently_edit_wins_on_its_anchor(
+        self, tmp_path: Path, tools
+    ):
         """Write 全文覆盖与 Edit 并发：按到达顺序串行，Edit 的锚点若仍在则生效"""
         edit, _, write = tools
         path = tmp_path / "we.txt"
