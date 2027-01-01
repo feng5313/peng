@@ -4779,7 +4779,9 @@ class PengConfig(BaseModel):
     # 消息通道配置（微信/飞书等，dict 透传，已合并 data/peng.json 覆盖层）
     channels: dict = Field(default_factory=dict)
     db: dict = Field(default_factory=dict)
-    max_iterations: int = 100
+    # 🔧 事务#4482（refine1 §3.2-1）：默认 100→300。原默认形同虚设（peng.json 曾显式 65536），
+    # 300 轮对绝大多数任务足够；超大型任务由 @max 类标签/task 属性/构造参数覆盖（覆盖路径不变）。
+    max_iterations: int = 300
     agent_name: str = "鹏🐣"
     master_name: str = "master"
 

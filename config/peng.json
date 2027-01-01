@@ -295,7 +295,7 @@
     ],
     "auto_load": true
   },
-  "max_iterations": 65536,
+  "max_iterations": 300,
   "token_monitor": {
     "enabled": true,
     "max_tokens": 120000,
