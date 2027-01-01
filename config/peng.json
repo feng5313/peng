@@ -125,7 +125,25 @@
       "iteration_limit_warning": "⚠️  将达到系统迭代限制（{iteration}/{max_iterations}），请尽快结束本轮对话，避免强制中断。",
       "iteration_exhausted": "⚠️  达到最大迭代次数 {max_iterations}，强制结束对话循环",
       "degenerate_loop_intervention": "⚠️ 你已检测到自身陷入退化循环！立即停止当前思考方向！换用完全不同的策略：直接调用工具获取新信息或执行具体操作。禁止继续在当前方向上推理！",
-      "symbol_output_intervention": "⚠️ 你的输出被检测为无效输出（连续输出大量纯符号字符，无任何字母或中文文字）！该输出已被系统丢弃。请停止输出符号串，立即用正常的中英文语言思考或回复，并调用工具执行实际操作！"
+      "symbol_output_intervention": "⚠️ 你的输出被检测为无效输出（连续输出大量纯符号字符，无任何字母或中文文字）！该输出已被系统丢弃。请停止输出符号串，立即用正常的中英文语言思考或回复，并调用工具执行实际操作！",
+      "workdir_conflict_warning_self": "⚠️ 冲突警告：检测到以下运行中的事务与本事务使用相同的 nest({nest}) 和 workdir({workdir})：事务{conflict_list}。请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！",
+      "workdir_conflict_warning_other": "⚠️ 冲突警告：检测到新启动的事务#{task_id} 与本事务使用相同的 nest({nest}) 和 workdir({workdir})。请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！",
+      "task_context_prefix": "[所有关联消息如下：]\n{text}\n\n",
+      "task_context_root_suffix": "\n{text}\n本事务默认工作目录：{workdir}\n=============\n本事务#{task_id} 需求描述：{detail}\n=============\n",
+      "pending_reply_format": "\n待处理消息#{message_id} [{timestamp}]   {sender}：{content}\n",
+      "nest_workdir_info": "\n本事务#{task_id}工作nest：{nest}，工作目录：{workdir}{platform}\n",
+      "nest_platform_info": "，平台：{platform}",
+      "info_injection_normal": "\n关于本事务#{task_id}的最新指示：{info_text}\n",
+      "info_injection_urgent": "\n⛔⛔⛔ 紧急指示（最高优先级）⛔⛔⛔\n{info_text}\n\n你正在执行的操作已被强制打断。上述指示以感叹号标记=最高优先级（来源见各条[来自]前缀），你之前的行为方向已被{urgent_sender}否定！立刻停止当前重复性/同类操作，认真理解上述指示，从根本上改变处理方向后再行动。继续原模式=无视指示。\n",
+      "stream_interrupted_resend_hint": "[系统提示：网络中断——你上一轮响应在工具调用发出前被网络中断，工具调用未送达（因此不会有任何工具执行结果返回）。你此前的思考和计划仍然有效，无需重新长篇思考，请直接重新发起所需的工具调用。]",
+      "tool_call_blocked_prefix": " 工具调用被阻止，原因: ",
+      "empty_tool_args_hint": "⚠️ 你上次的工具调用参数为空，无法执行：{tools_desc}。请重新生成包含上述必填字段有效值的完整工具调用。",
+      "tool_watchdog_signal": "⚠️ 检测到事务控制信号，工具执行已终止。请立刻处理。",
+      "tool_urgent_interrupt": "⛔ 紧急中断：{reason}\n（工具批次已强制终止。该指示以感叹号标记=最高优先级，立刻停止当前行为模式，按上述指示从根本上改变处理方向，禁止继续重复同类操作）",
+      "tool_loop_intervention": "ℹ️ 提示：已连续{loop_count}轮执行完全相同的工具调用组合（参数仅数字/版本号变化）。若你在等待外部结果（daemon/编译/测试）属正常可忽略；若你在反复尝试同类操作且始终无进展，请立刻停止——该方法已被证明无效，换一个根本不同的处理路径，或用report汇报当前状态与卡点。\n",
+      "prompt_hook_blocked": "[ToolEngine] 钩子在流调用后阻止了流程继续: prompt, 原因: {reason}",
+      "tool_hook_blocked": "🪝  {tool_name}钩子在工具调用后阻止了流程继续 , 原因: {reason}",
+      "confirmation_request": "🪝 我需要确认，{reason}"
     },
     "providers": {
       "qwen4-35b": {

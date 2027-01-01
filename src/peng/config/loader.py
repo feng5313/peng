@@ -1699,6 +1699,71 @@ class LLMPromptsConfig(BaseModel):
     # 🔧 事务#2521：{size} 为该结果的字符数，提示模型权衡精简收益
     compact_hint: str = "\n 返回结果较长（{size}字符），如果无用或可以用总结大幅精简，必须**立刻用compact工具清理或精简**，id {compact_id}，尽量节省上下文空间！"
 
+    # ===== 事务#4371：以下为 tool_engine.py 中注入大模型的长提示（原硬编码迁移）=====
+    # workdir冲突警告（本事务侧，{nest}{workdir}{conflict_list}）
+    workdir_conflict_warning_self: str = (
+        "⚠️ 冲突警告：检测到以下运行中的事务与本事务使用相同的 nest({nest}) 和 workdir({workdir})："
+        "事务{conflict_list}。"
+        "请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！"
+    )
+    # workdir冲突警告（注入冲突事务侧，{task_id}{nest}{workdir}）
+    workdir_conflict_warning_other: str = (
+        "⚠️ 冲突警告：检测到新启动的事务#{task_id} 与本事务使用相同的 nest({nest}) 和 workdir({workdir})。"
+        "请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！"
+    )
+    # 任务启动上下文包装（{text} 为关联消息/需求正文，{workdir}{task_id}{detail}）
+    task_context_prefix: str = "[所有关联消息如下：]\n{text}\n\n"
+    task_context_root_suffix: str = (
+        "\n{text}\n本事务默认工作目录：{workdir}\n=============\n"
+        "本事务#{task_id} 需求描述：{detail}\n=============\n"
+    )
+    # 运行期新回复/待处理消息格式（{message_id}{timestamp}{sender}{content}）
+    pending_reply_format: str = "\n待处理消息#{message_id} [{timestamp}]   {sender}：{content}\n"
+    # 每轮注入的 nest/workdir 提示（{task_id}{nest}{workdir}{platform}）
+    nest_workdir_info: str = "\n本事务#{task_id}工作nest：{nest}，工作目录：{workdir}{platform}\n"
+    nest_platform_info: str = "，平台：{platform}"
+    # info 注入格式（{task_id} 普通注入；{info_text} 为带[来自]前缀的合并内容）
+    info_injection_normal: str = "\n关于本事务#{task_id}的最新指示：{info_text}\n"
+    info_injection_urgent: str = (
+        "\n⛔⛔⛔ 紧急指示（最高优先级）⛔⛔⛔\n{info_text}\n\n"
+        "你正在执行的操作已被强制打断。上述指示以感叹号标记=最高优先级（来源见各条[来自]前缀），"
+        "你之前的行为方向已被{urgent_sender}否定！立刻停止当前重复性/同类操作，"
+        "认真理解上述指示，从根本上改变处理方向后再行动。继续原模式=无视指示。\n"
+    )
+    # 断流保留响应且无tool_calls时的补发提示
+    stream_interrupted_resend_hint: str = (
+        "[系统提示：网络中断——你上一轮响应在工具调用发出前被网络中断，"
+        "工具调用未送达（因此不会有任何工具执行结果返回）。"
+        "你此前的思考和计划仍然有效，无需重新长篇思考，"
+        "请直接重新发起所需的工具调用。]"
+    )
+    # 钩子阻止工具调用的前缀文案（{reason} 为钩子给出的原因）
+    tool_call_blocked_prefix: str = " 工具调用被阻止，原因: "
+    # 工具调用参数为空提示（{tools_desc} 为"工具名（必填字段：…）；…"拼接）
+    empty_tool_args_hint: str = (
+        "⚠️ 你上次的工具调用参数为空，无法执行：{tools_desc}。"
+        "请重新生成包含上述必填字段有效值的完整工具调用。"
+    )
+    # 工具执行期控制信号/紧急中断提示（{reason} 为中断原因）
+    tool_watchdog_signal: str = "⚠️ 检测到事务控制信号，工具执行已终止。请立刻处理。"
+    tool_urgent_interrupt: str = (
+        "⛔ 紧急中断：{reason}\n"
+        "（工具批次已强制终止。该指示以感叹号标记=最高优先级，立刻停止当前行为模式，"
+        "按上述指示从根本上改变处理方向，禁止继续重复同类操作）"
+    )
+    # 工具调用组合高度重复干预（{loop_count} 为连续轮数）
+    tool_loop_intervention: str = (
+        "ℹ️ 提示：已连续{loop_count}轮执行完全相同的工具调用组合（参数仅数字/版本号变化）。"
+        "若你在等待外部结果（daemon/编译/测试）属正常可忽略；若你在反复尝试同类操作且始终无进展，"
+        "请立刻停止——该方法已被证明无效，换一个根本不同的处理路径，或用report汇报当前状态与卡点。\n"
+    )
+    # 流式调用后被钩子阻止的提示（{reason}）
+    prompt_hook_blocked: str = "[ToolEngine] 钩子在流调用后阻止了流程继续: prompt, 原因: {reason}"
+    # 工具调用后被钩子阻止的提示（{tool_name}{reason}）
+    tool_hook_blocked: str = "🪝  {tool_name}钩子在工具调用后阻止了流程继续 , 原因: {reason}"
+    # 引导模型确认的注入文案（{reason}，以assistant身份注入）
+    confirmation_request: str = "🪝 我需要确认，{reason}"
+
 
 class LLMConfig(BaseModel):
     """LLM 配置（只通过 providers 配置）"""

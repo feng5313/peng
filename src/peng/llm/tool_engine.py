@@ -4515,19 +4515,16 @@ class ToolExecutionEngine:
             # 本事务的冲突警告：保存到列表，由迭代循环内 _get_task_info 的安全注入点
             # 以 history.add_user 注入（不通过info注入打断当前thinking/操作，由迭代自然处理；
             # 允许重复添加以便 resume 时再次提醒）
-            self_info = (
-                f"⚠️ 冲突警告：检测到以下运行中的事务与本事务使用相同的 nest({my_nest}) 和 workdir({my_workdir})："
-                f"事务{conflict_list}。"
-                f"请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！"
+            self_info = self._prompts.workdir_conflict_warning_self.format(
+                nest=my_nest, workdir=my_workdir, conflict_list=conflict_list
             )
             self._workdir_conflict_warnings.append(f"\n{self_info}\n")
 
             # 向每个冲突事务注入 info
             for t in conflict_tasks:
                 tid = t["id"]
-                other_info = (
-                    f"⚠️ 冲突警告：检测到新启动的事务#{my_task_id} 与本事务使用相同的 nest({my_nest}) 和 workdir({my_workdir})。"
-                    f"请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！"
+                other_info = self._prompts.workdir_conflict_warning_other.format(
+                    task_id=my_task_id, nest=my_nest, workdir=my_workdir
                 )
                 try:
                     # 事务#2089：记录发送者，接收方知道是哪个事务的冲突警告
@@ -4560,12 +4557,16 @@ class ToolExecutionEngine:
                 text = self.message_manager.db.build_context_history(chain_head_id, False)
                 if text:
                     # 添加消息树到历史
-                    text = f"[所有关联消息如下：]\n{text}\n\n"
+                    text = self._prompts.task_context_prefix.format(text=text)
             tree = self.task_manager.db.get_tree_text(self._task_id, content_max_len=8192)
-            text = f"\n{text}\n本事务默认工作目录：{workdir}\n=============\n本事务#{self._task_id} 需求描述：{tree}\n=============\n"
+            text = self._prompts.task_context_root_suffix.format(
+                text=text, workdir=workdir, task_id=self._task_id, detail=tree
+            )
         else:
             content = task.get("content") or ""
-            text = f"\n{text}\n本事务默认工作目录：{workdir}\n=============\n本事务#{self._task_id} 需求描述：{content}\n=============\n"
+            text = self._prompts.task_context_root_suffix.format(
+                text=text, workdir=workdir, task_id=self._task_id, detail=content
+            )
         history.add_user(text)
 
     def _get_unread_reply(self, history):
@@ -4583,7 +4584,12 @@ class ToolExecutionEngine:
                     sender = reply.sender
                     content = reply.content
                     history.add_user(
-                        f"\n待处理消息#{reply.id} [{reply.timestamp}]   {sender}：{content}\n"
+                        self._prompts.pending_reply_format.format(
+                            message_id=reply.id,
+                            timestamp=reply.timestamp,
+                            sender=sender,
+                            content=content,
+                        )
                     )
                     get_output_manager().write_output(
                         task_id=task_id,
@@ -4616,9 +4622,18 @@ class ToolExecutionEngine:
             if task_nest != self._last_injected_nest or task_workdir != self._last_injected_workdir:
                 # 获取 nest 平台信息（Windows/Linux 等）
                 nest_platform = self._get_nest_platform(task_nest)
-                platform_str = f"，平台：{nest_platform}" if nest_platform else ""
+                platform_str = (
+                    self._prompts.nest_platform_info.format(platform=nest_platform)
+                    if nest_platform
+                    else ""
+                )
                 history.add_user(
-                    f"\n本事务#{self._task_id}工作nest：{task_nest}，工作目录：{task_workdir}{platform_str}\n"
+                    self._prompts.nest_workdir_info.format(
+                        task_id=self._task_id,
+                        nest=task_nest,
+                        workdir=task_workdir,
+                        platform=platform_str,
+                    )
                 )
                 self._last_injected_nest = task_nest
                 self._last_injected_workdir = task_workdir
@@ -4705,16 +4720,16 @@ class ToolExecutionEngine:
                     get_master_name(),
                 )
                 history.add_user(
-                    f"\n⛔⛔⛔ 紧急指示（最高优先级）⛔⛔⛔\n"
-                    f"{info_text}\n\n"
-                    f"你正在执行的操作已被强制打断。上述指示以感叹号标记=最高优先级"
-                    f"（来源见各条[来自]前缀），"
-                    f"你之前的行为方向已被{urgent_sender}否定！"
-                    f"立刻停止当前重复性/同类操作，认真理解上述指示，"
-                    f"从根本上改变处理方向后再行动。继续原模式=无视指示。\n"
+                    self._prompts.info_injection_urgent.format(
+                        info_text=info_text, urgent_sender=urgent_sender
+                    )
                 )
             else:
-                history.add_user(f"\n关于本事务#{self._task_id}的最新指示：{info_text}\n")
+                history.add_user(
+                    self._prompts.info_injection_normal.format(
+                        task_id=self._task_id, info_text=info_text
+                    )
+                )
         logger.debug(
             f"[ToolEngine] Info字段处理: {len(items_to_mark)}个未读info（去重后{len(deduped_items)}个）已标记为已读"
         )
@@ -6515,9 +6530,7 @@ class ToolExecutionEngine:
                 history = metadata["history"]
                 for action, reason in results:
                     if action == "block":
-                        msg_content = (
-                            f"[ToolEngine] 钩子在流调用后阻止了流程继续: prompt, 原因: {reason}"
-                        )
+                        msg_content = self._prompts.prompt_hook_blocked.format(reason=reason)
                         logger.debug(msg_content)
                         history.add_user(msg_content)
                         should_complete = True
@@ -8204,12 +8217,7 @@ class ToolExecutionEngine:
             # （content末尾常见"……更新："式前导文本），下一轮模型见不到工具结果
             # 会重新长篇思考再输出前导文本。明确告知直接补发，减少token浪费
             if stream_interrupted_kept and not tool_calls:
-                _resend_hint = (
-                    "[系统提示：网络中断——你上一轮响应在工具调用发出前被网络中断，"
-                    "工具调用未送达（因此不会有任何工具执行结果返回）。"
-                    "你此前的思考和计划仍然有效，无需重新长篇思考，"
-                    "请直接重新发起所需的工具调用。]"
-                )
+                _resend_hint = self._prompts.stream_interrupted_resend_hint
                 history.add_user(_resend_hint)
                 self._save_history(history)
                 logger.info(
@@ -8270,7 +8278,7 @@ class ToolExecutionEngine:
                         if action == "block":
                             # 阻止工具调用，reason 不为空则加入 history
                             if reason:
-                                history.add_user(" 工具调用被阻止，原因: " + reason)
+                                history.add_user(self._prompts.tool_call_blocked_prefix + reason)
                             logger.debug(
                                 f"[ToolEngine] 钩子阻止工具调用: {tool_name}, 原因: {reason}"
                             )
@@ -8361,9 +8369,8 @@ class ToolExecutionEngine:
                     _empty_tools_desc = "；".join(
                         f"{_n}（必填字段：{'、'.join(_f)}）" for _n, _f in _empty_required.items()
                     )
-                    _empty_args_hint = (
-                        f"⚠️ 你上次的工具调用参数为空，无法执行：{_empty_tools_desc}。"
-                        f"请重新生成包含上述必填字段有效值的完整工具调用。"
+                    _empty_args_hint = self._prompts.empty_tool_args_hint.format(
+                        tools_desc=_empty_tools_desc
                     )
                     history.add_user(_empty_args_hint)
                     self._save_history(history)
@@ -8598,17 +8605,14 @@ class ToolExecutionEngine:
                         f"⚡ [ToolEngine] 事务#{task_id}工具批次期间检测到控制信号，"
                         f"终止快照/工具执行跳迭代处理"
                     )
-                    _wd_msg = "⚠️ 检测到事务控制信号，工具执行已终止。请立刻处理。"
+                    _wd_msg = self._prompts.tool_watchdog_signal
                 else:
                     logger.info(
                         f"⚡ [ToolEngine] 事务#{task_id}工具批次期间检测到紧急中断，"
                         f"终止快照/工具执行立刻处理：{_wd_reason}"
                     )
-                    _wd_msg = (
-                        f"⛔ 紧急中断：{_wd_reason}\n"
-                        f"（工具批次已强制终止。该指示以感叹号标记=最高优先级，"
-                        f"立刻停止当前行为模式，按上述指示从根本上改变处理方向，"
-                        f"禁止继续重复同类操作）"
+                    _wd_msg = self._prompts.tool_urgent_interrupt.format(
+                        reason=_wd_reason
                     )
                 get_output_manager().write_output(
                     task_id=task_id,
@@ -8667,12 +8671,8 @@ class ToolExecutionEngine:
                 self._tool_batch_sigs = self._tool_batch_sigs[-16:]
             if _loop_count >= 14:
                 self._tool_batch_sig_repeat = 0  # 提示后重置，避免每轮重复注入
-                _tl_intervention = (
-                    f"ℹ️ 提示：已连续{_loop_count + 1}轮执行完全相同的工具调用组合"
-                    f"（参数仅数字/版本号变化）。若你在等待外部结果（daemon/编译/测试）"
-                    f"属正常可忽略；若你在反复尝试同类操作且始终无进展，请立刻停止——"
-                    f"该方法已被证明无效，换一个根本不同的处理路径，或用report汇报"
-                    f"当前状态与卡点。\n"
+                _tl_intervention = self._prompts.tool_loop_intervention.format(
+                    loop_count=_loop_count + 1
                 )
                 logger.warning(
                     f"⚡ [ToolEngine] 事务#{task_id}工具调用高度重复"
@@ -8877,8 +8877,8 @@ class ToolExecutionEngine:
                     history = metadata["history"]
                     for action, reason in results:
                         if action == "block":
-                            msg_content = (
-                                f"🪝  {tool_name}钩子在工具调用后阻止了流程继续 , 原因: {reason}"
+                            msg_content = self._prompts.tool_hook_blocked.format(
+                                tool_name=tool_name, reason=reason
                             )
                             logger.debug(msg_content)
                             history.add_user(msg_content)
@@ -9102,7 +9102,7 @@ class ToolExecutionEngine:
                                 f"，回滚了 {rolled} 条history并注入引导指令"
                             )
                             # 注入引导指令
-                            history.add_assistant(f"🪝 我需要确认，{reason}")
+                            history.add_assistant(self._prompts.confirmation_request.format(reason=reason))
                         else:
                             # 检查history末尾最近的user消息是否已有相同hint，避免重复追加导致死循环膨胀
                             messages = getattr(history, "_messages", [])
@@ -9113,7 +9113,7 @@ class ToolExecutionEngine:
                                         already_has_hint = True
                                     break
                             if not already_has_hint:
-                                history.add_assistant(f"🪝 我需要确认，{reason}")
+                                history.add_assistant(self._prompts.confirmation_request.format(reason=reason))
                             info = f"⚠️ [ToolEngine] 事务#{task_id} 钩子阻止大模型结束({self._consecutive_blocks}/{self._max_consecutive_blocks}): {reason}"
                             logger.info(info)
                         should_complete = False
