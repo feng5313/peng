@@ -15,6 +15,8 @@
     task tree <ID>              显示事务树
     task msg <ID>               显示消息链
     task msg <ID> [内容...]      回复事务的根消息（未识别字符串参数=回复内容，支持 --file/--timeout/--sender）
+    task new [内容...]           发布新根消息，创建对应根事务后打印事务id（支持 --file/--timeout/--nest/--workdir/--from/--to）
+    task [内容...]               无子命令且无id时，未识别参数作为新事务需求描述（等同 task new）
     task rules <ID>             显示事务的系统提示词（context的system消息或user第一条）
     task subtask <ID> [CONTENT] 子事务操作（无参数=显示，有内容=创建）
     task pause <ID>             暂停事务（递归暂停子事务）

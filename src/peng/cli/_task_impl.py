@@ -2478,6 +2478,94 @@ def _cmd_msg_reply(args, root_message_id: int, content: str):
     return 0
 
 
+def cmd_new(args):
+    """发布新根消息，创建对应根事务后打印事务id（事务#4375，同 bin/msg send）
+
+    与 bin/msg 同等情况处理：未识别字符串参数作为新事务需求描述，
+    发布一条新根消息（sender=风主🍃→receiver=鹏🐣），由 inbox_monitor
+    异步创建对应根事务；本命令轮询等待根事务创建完成后打印事务id。
+    """
+    import time as _time
+
+    # 内容：positional content（未识别字符串）；--file 优先
+    content_parts = list(getattr(args, "content", None) or [])
+    file_path = getattr(args, "file", None)
+    if file_path:
+        file_content = _read_file_content(file_path)
+        if file_content:
+            content_parts.insert(0, file_content)
+    content = " ".join(content_parts).strip() if content_parts else ""
+    if not content:
+        print(f"{Colors.RED}❌ 请提供新事务的需求描述{Colors.RESET}")
+        print('用法：task new "需求描述" [选项]，或直接 task "需求描述"')
+        print('选项：--file FILE / --timeout 秒 / --nest NAME / --workdir DIR / --from / --to')
+        return 1
+    content = get_text_from_args(content)
+
+    timeout = args.timeout or 0
+    from_ = getattr(args, "from", None) or get_master_name()
+    to = getattr(args, "to", None) or AGENT_NAME
+    nest = getattr(args, "nest", None)
+    workdir = getattr(args, "workdir", None)
+
+    # 根消息（非回复）：未显式指定时，默认使用执行命令所在 nest 和 os.getcwd()
+    # （与 bin/msg cmd_send 的缺省逻辑一致）
+    if not workdir:
+        workdir = os.getcwd()
+    if not nest:
+        # 统一的 nest 身份检测：优先 self 字段，fallback 从 instances 推断，
+        # 与 bin/msg 入口脚本注入逻辑保持一致
+        from peng.cli.remote import get_self_nest_name
+
+        nest = get_self_nest_name()
+        if not nest:
+            from peng.cli.remote import is_local_service_running, get_default_nest_name, is_default_nest_local
+
+            if is_local_service_running():
+                nest = "local"
+            else:
+                default_nest = get_default_nest_name()
+                if default_nest and not is_default_nest_local():
+                    nest = default_nest
+                else:
+                    nest = "local"
+
+    # 统一使用 cli_service.send_message（底层调用 db.create_message，
+    # 由 inbox_monitor 异步创建根事务）
+    from peng.message import cli_service
+
+    msg = cli_service.send_message(content, None, timeout, from_, to, nest, workdir)
+    if msg.get("success") is False or not msg.get("id"):
+        print(f"{Colors.RED}❌ {msg.get('error', '发布新事务失败')}{Colors.RESET}")
+        return 1
+
+    msg_id = msg["id"]
+    print(
+        f"{Colors.GREEN}✅ 已发布新根消息 #{msg_id} [{msg.get('timestamp', '')}]"
+        f"{Colors.RESET}"
+    )
+
+    # 轮询等待 inbox_monitor 创建根事务（check_interval 默认1秒）
+    wait_deadline = _time.time() + 30
+    task_id = None
+    tm = get_task_manager()
+    while _time.time() < wait_deadline:
+        tasks = tm.list_tasks(message_id=msg_id, root_only=True, exclude_fields=["context"])
+        if tasks:
+            task_id = tasks[0].get("id")
+            break
+        _time.sleep(0.5)
+
+    if task_id:
+        print(f"{Colors.GREEN}事务id：{task_id}{Colors.RESET}")
+    else:
+        print(
+            f"{Colors.YELLOW}⚠️ 根事务尚未创建（服务可能未运行），消息 #{msg_id} 已入库，"
+            f"服务启动后将自动创建对应根事务{Colors.RESET}"
+        )
+    return 0
+
+
 def cmd_context(args):
     """事务上下文操作（--search REGEX 时按正则搜索上下文消息，仅显示匹配行）"""
     if getattr(args, "search", None):
@@ -4374,6 +4462,13 @@ def main():
             no_subcommand = False
             break
 
+    # 事务#4375：无子命令且无 id 时的未识别参数，作为新事务需求描述，
+    # 按照 bin/msg 同等情况处理：改写为 new 子命令参数，发布新根消息，
+    # 创建对应根事务后打印事务id（显式 -a/--all 仍走扩展列表查询）
+    if no_subcommand and not has_all and len(sys.argv) > 1:
+        sys.argv = [sys.argv[0], "new"] + sys.argv[1:]
+        no_subcommand = False
+
     # 如果无参数或只有 --all/-a，显示事务列表
     if len(sys.argv) == 1 or (no_subcommand and has_all):
         # 无参数时，显示未完成事务列表（和 bin/task list 一样）
@@ -4432,7 +4527,9 @@ def build_parser():
     task list                列出事务
     task list --status pending  列出待执行事务
     task children 123        显示事务 123 的子事务
-    task new 123 -c "内容"  创建子事务
+    task subtask 123 -c "内容"  创建子事务
+    task new "需求描述"      发布新根消息，创建对应根事务后打印事务id
+    task "需求描述"          等同 task new "需求描述"（未识别参数作为新事务需求描述）
     task show 123            显示事务详情
     task tree 123            显示事务树
     task pause 123           暂停事务（默认不联动子事务）
@@ -4487,6 +4584,19 @@ output/context 子命令的搜索参数:
     subtask_parser.add_argument("--creator", "-c", help="事务创建者")
     subtask_parser.add_argument("--file", type=str, help="从文件读取子事务内容")
     subtask_parser.set_defaults(func=cmd_subtask)
+
+    # new 命令（事务#4375：发布新根消息，创建对应根事务后打印事务id）
+    new_parser = subparsers.add_parser(
+        "new", help='发布新根消息，创建对应根事务后打印事务id（如 task new "需求描述"）'
+    )
+    new_parser.add_argument("content", nargs="*", help="新事务需求描述（多个参数会自动拼接）")
+    new_parser.add_argument("--file", type=str, help="从文件读取需求描述（可与 content 参数拼接）")
+    new_parser.add_argument("--timeout", type=int, help="设置超时时间（秒）")
+    new_parser.add_argument("--from", type=str, help="指定发送者（缺省=风主🍃）")
+    new_parser.add_argument("--to", type=str, help="指定接收者（缺省=鹏🐣）")
+    new_parser.add_argument("-n", "--nest", type=str, help="指定关联的nest名称（缺省=本机nest）")
+    new_parser.add_argument("-w", "--workdir", type=str, help="指定工作目录（缺省=当前目录）")
+    new_parser.set_defaults(func=cmd_new)
 
     # list 命令
     list_parser = subparsers.add_parser("list", help="列出事务（默认显示未完成）")
