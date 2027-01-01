@@ -411,3 +411,99 @@ alma 与 peng 解决同一类问题的哲学差异可归纳为三句话：
 风主感知的三点 alma 优点与一点缺点，对应根因分别是：**工具调用效率高** ← activeToolSet 分层 + toolCallRepair 自修复 + 分析型调用关思考（2.1/2.2/2.3）；**交互智能简洁** ← turn-prompt 行为规范（先一句确认、禁止空承诺、主动汇报、按原文验收、失败两次就换）+ 工具组摘要（2.6）；**几乎没有雷霆思考/死循环** ← 步数硬上限 100 + 子代理预算自知 + announced/goal 续跑判定 + 分析型调用关思考，是**结构约束**而非检测（2.3/2.4/3.2）；**难以插入中间指示** ← 恰是 peng 的强项（info 注入 + 感叹号紧急打断），只需显性化约定与细化迭代边界粒度即可反超（2.5）。缓存命中率方面，alma 以 8 项显式机制保障前缀稳定，peng 基础（持久化逐字节回放、工具列表固定、动态注入在尾部）良好但缺显式标记与可观测告警（第五章）。
 
 按第七章路线图，P0 五项（约 3 天）即可覆盖风主关注的大部分感知差异；P1 六项（约 8 天）补齐结构约束与证据验收；P2 五项（约 10 天）完成知识闭环与安全底线。全部建议均贴合 peng 现有架构（纯 Python、消息树/事务树、checklist 路线），不引入 alma 的技术栈依赖。
+
+---
+
+## 十一、实施记录（子事务C）
+
+> 事务#4483（父事务#4372），worktree `peng_refine1_c`（基于 main 0d05c01），分支未合并。
+> 本节记录 P1 中"新模块域"三项：§4.1 文件锁、§2.2 工具调用自修复、§4.2 密钥脱敏。
+> 规范：新模块纯函数优先、零 I/O 依赖（便于单测）；中文 docstring 含 🔧 事务#4372 标注；
+> ruff line-length 100、mypy strict（新模块零错误，改动文件不新增）。
+
+### 11.1 §4.1 同文件 read-modify-write 串行化锁
+
+**新增** `src/peng/common/file_lock.py`（77 行）：
+
+| 函数 | 说明 |
+| --- | --- |
+| `with_file_lock(resolved_path, fn) -> T` | 在文件级串行化锁保护下执行异步 `fn`；同文件按到达顺序串行、跨文件并行；`fn` 成功或抛异常都释放锁（`async with` 等价 finally），排队中的后续调用照常执行（对应 alma `run = previous.then(fn, fn)`） |
+| `lock_key(path) -> str` | 锁表键归一化：`os.path.realpath(abspath(expanduser(path)))`——`/a/./b`、`/a/x/../b`、相对路径、符号链接同键；不存在的路径也能归一化（Write 首次新建同样串行） |
+| `get_lock(path) -> asyncio.Lock` | 取/建锁；锁表为 `WeakValueDictionary[str, asyncio.Lock]`——无任何协程持有时条目自动回收，长会话不随编辑过的文件数泄漏 |
+| `clear_locks()` | 仅供测试隔离 |
+
+**接线** `src/peng/tools/file.py`：三个本地执行入口把"读 → 内存改 → 写回"整体拆成 `_*_under_lock` 协程并包进 `with_file_lock(str(path), ...)`：
+
+| 工具 | 入口（路径解析 + 存在性检查） | 锁内协程（读→改→写） |
+| --- | --- | --- |
+| `EditTool` | `_execute_local_edit` | `_edit_under_lock` |
+| `WriteTool` | `_execute_local_write` | `_write_under_lock` |
+| `LineEditTool` | `_execute_local` | `_line_edit_under_lock` |
+
+选择在 `_execute_local_*` 接线而非 `execute`：execute 中三条分支（`resolve_local_data_path` 命中 / nest 失败回退 / 无 client 的 local nest）都汇聚到它，一处覆盖全部本地路径。`ReadTool` 只读不加锁。**nest 远程路径**（`_execute_via_nest`）由 nest 服务端执行读写，本地锁无法也不应跨进程串行——未做（见 11.5）。
+
+**与第七章落地步骤的差异**：原文建议在 `_execute_tools_parallel` 按工具类型分组同组串行——该文件由子事务B 独占且"在引擎层分组"只保护单批次，锁放在工具层则对所有调用路径（引擎、WebUI、测试直调）都生效，且锁粒度更细（同文件串行、不同文件并行天然成立，无需分组）。语义与 alma 一致（alma 也在 edit.ts/write.ts 工具内接入）。
+
+**测试** `tests/unit/test_common/test_file_lock.py` 15 用例：同文件到达序严格串行、不同文件并行（慢 fn 不阻塞快 fn）、异常释放锁且不阻塞排队者、realpath/符号链接/相对路径归一化、不存在的路径稳定键、同路径同锁对象、锁表 GC；工具层：**并发 10 个 Edit 同一文件（不同锚点）全部生效零丢失**、5 文件并发互不阻塞、Edit 失败不毒化锁、Edit+LineEdit 混合并发两者都生效、Edit 后 Write 整体覆盖按序、8 个并发 Write 无交错碎片。
+
+### 11.2 §2.2 工具调用确定性自修复
+
+**新增** `src/peng/llm/tool_repair.py`（约 370 行，纯函数、零 I/O）：
+
+| 函数 | 说明 |
+| --- | --- |
+| `heal_tool_input(schema, raw_input, tool_name="", heal_defaults=None) -> HealResult{input, changed, notes}` | 不改入参，返回修复后的 dict 与逐条 notes。① **数字字符串→数字**：仅 schema `type` 为 integer/number 且可无损转换（`"50"`、`"+7"`、`"1e3"`→1000）；`"1.5"`（integer）、`" 50 "`、`"1_000"`、`"0x10"`、`nan`/`inf`/`"1e400"` 一律不修；type=string 的参数再像数字也不动；非 schema 属性的键不动。② **参数名别名**：仅当错误键**不是** schema 属性且候选**是**——先归一化键匹配（`file_path`/`filepath`→`filePath`），再查 `KEY_ALIASES`（`path/file/filename/targetfile/targetpath/target_file…`→`filePath`，规范名经归一化映射到 schema 实际声明的属性名）；候选已在入参中时不覆盖（正确名优先）；完全未知的键原样保留；语义不唯一的短词别名（old/new/all/to/from）故意不收录。规则①②串联：改名后的键再做数字修复。③ **必填字段安全默认值**：仅 `heal_defaults` 显式配置（`{"工具名|*": {参数: 默认值}}`，工具名覆盖 `*`）且字段在 `required` 中而入参缺失时补入；非 required 字段不补，已有值不覆盖。 |
+| `resolve_tool_name(requested, available) -> str \| None` | 四级：精确 → 归一化键（`READ`/`line-edit`/`websearch`）→ 别名表 `TOOL_NAME_ALIASES`（`read_file`→read、`run_command`→bash、`ripgrep`→grep…，目标必须已注册）→ 命名空间剥离（`: . / __` 取最后一段）后**递归**重走四级（≤4 层）。归一化后匹配到多个候选视为不可确定返回 None；裸 `search`（grep 还是 web_search？）故意不收录。 |
+| `repair_json_arguments(raw) -> dict \| None` | 保守修复坏 JSON：只做 markdown 围栏、尾逗号、字符串外 Python 字面量（True/False/None）三类确定性修复；截断/单引号不猜（自动闭合会静默丢参数），修不好返回 None。 |
+
+**配置** `config/peng.json` 新增 `tools.heal_defaults: {}`（默认空=不补任何默认值）；`src/peng/config/loader.py` `ToolsConfig` 增加 `heal_defaults: dict[str, dict[str, Any]]` 类型化字段——pydantic 默认 `extra=ignore`，不加字段则配置被**静默丢弃**。
+
+**接线** `src/peng/tools/registry.py`：
+- `execute(name, arguments)`：别名表（`_aliases`）未命中时调用 `resolve_tool_name(name, list(_tools))`，命中则 `logger.info("🔧 工具名自修复: X → Y")`；仍找不到抛原 `ToolNotFoundError`。
+- 取到 tool 后 `_heal_arguments(primary, tool, arguments)`：`heal_tool_input(tool.parameters, arguments, primary, heal_defaults=_get_heal_defaults())`，`changed` 时 `logger.info("🔧 工具参数自修复 [tool]: notes")`；heal 任何异常退回原参数，绝不阻断执行。heal 在执行前、无独立"参数校验"步骤可依赖，故直接置于 `tool.execute(**arguments)` 之前。
+- `tool_repair` 为**函数内延迟导入**：`peng/llm/__init__.py` 重导入 agent→client→tool_engine→registry，模块级反向导入会循环。
+
+**tool_engine 接线建议（子事务B/父事务完成，本事务未改该文件）**：
+- `_execute_tool`（tool_engine.py:9287）：L9305 `name, arguments = self._get_tool_call_name_and_args(tool_call)` 之后、L9309 `rejected = check_args_too_long(...)` 之前，调用 `resolve_tool_name(name, list(self.tools._tools.keys()))` 回写 `name`；引擎层回写后 registry 层的 resolve 变成空操作（两级冗余无害）。
+- 同位置用 `self._lookup_tool(name).parameters` 调 `heal_tool_input`，`changed` 时 `self._replace_tool_call_args(tool_call, result.input)`（L9404，已存在，会同步历史 assistant 消息中的 tool_call 参数，避免"历史里是坏参数、执行的是修好的"不一致）并 `logger.info`。
+- `_get_tool_call_name_and_args`（L9354）：L9363 `json.loads(raw)` 失败时目前返回 `{}`——可在 except 分支先试 `repair_json_arguments(raw)`。
+
+**测试** `tests/unit/test_llm/test_tool_repair.py` 68 用例：数字无损 5 例/不可无损 10 例、number 类型小数与整数、string 类型不动、非字符串值不动、未知键数字不动；别名归一化/别名表 5 变体/正确名优先/**Grep 真实 path 不误伤**/候选非 schema 不改/未知键保留/两规则串联；默认值 7 例（无表不补、工具表、`*` 表、覆盖优先、非 required 不补、已有值不覆盖、他工具表不生效）；纯函数性质；resolve 四级+递归+歧义+无分隔符不无限递归；JSON 修复 6 例+不可修 7 例；registry 接线 6 例（heal 先于 execute、无改动无日志、execute 内 resolve、既有别名 cmd 不变、未知工具仍抛、默认表为空）。
+
+### 11.3 §4.2 工具结果密钥脱敏
+
+**新增** `src/peng/common/secret_redaction.py`（约 150 行，纯函数、零 I/O）：
+
+| 函数 | 说明 |
+| --- | --- |
+| `redact_secrets(text) -> (text, count)` | 高置信形状命中替换为 `[REDACTED:<type>]`，返回替换次数。形状：`sk-[base62]{20,}`（兼容 `sk-proj-` 中段连字符）、`gh[pousr]_[A-Za-z0-9]{30,}`、`xox[baprs]-[A-Za-z0-9-]{10,}`、`AKIA[0-9A-Z]{16}`、`AIza[0-9A-Za-z_-]{30,}`、PEM 私钥块（`-----BEGIN (RSA\|EC\|OPENSSH\|DSA\|ENCRYPTED )?PRIVATE KEY-----`…`END` 整体算 1 次）、键值对 `(api_key\|apikey\|access_token\|auth_token\|token\|secret\|client_secret\|password)\s*[:=]\s*['"]?[A-Za-z0-9_\-.]{16,}`（只替换值，保留键名与分隔符）、`Bearer\s+[b64token]{20,}`（保留 `Bearer ` 字样）。幂等；None→空串；非 str 按 `str()`。 |
+| `redact_mapping / redact_sequence` | dict/list 字符串值递归脱敏（键名不动）。 |
+| `contains_secrets(text)` | 快速判定。 |
+
+**误伤控制**：`sk-xxxx`、`sk-proj-xxxx…`（太短）、`YOUR_API_KEY`、`<your-key>`、`${OPENAI_API_KEY}`、`ghp_`（空）、`xoxb-xxxx-xxxx`、`AIza`+短、`api_key: YOUR_API_KEY`、`password: hunter2`、`Bearer xxxxxx`、公钥证书块、含空格/尖括号/斜杠的值均不命中（长度/字符集不满足）；全 `x` 占位串在形状上与真实 key 不可区分，按设计脱敏（安全优先，占位被脱敏对阅读无损）。
+
+**接线** `src/peng/tools/registry.py` `_redact_result(result)`（`execute` 中 `tool.execute` 返回后、截断前）：
+- `DualOutput`：只脱敏 `summary`；**`display` 为 None 时先把原文 summary 存入 display**——保证"全文落盘保留原文（本地可查）"，且随后 `_check_and_truncate_dual_output` 的 `display or truncated_summary` 回退不会把脱敏文当原文。
+- `str`：直接脱敏；`dict/list`：递归脱敏（随后 `_check_and_truncate_result` 转 JSON）；其他类型不动。
+- 异常路径 `工具执行失败: {e}`：异常消息可能回显含密钥的命令/参数，同样脱敏。
+- 命中时 `logger.info("🔧 工具结果脱敏 N 处密钥")`。
+
+**测试** `tests/unit/test_common/test_secret_redaction.py` 74 用例：各形状命中（OpenAI 含 `sk-proj-`、GitHub 5 前缀、Slack 5 前缀、AWS、Google、PEM 5 种前缀整体替换、键值对 10 种键名含大小写/连字符/等号/引号、Bearer 含小写）、多命中计数；占位不命中 18 例 + 边界（sk 恰 20 命中/19 不命中、ghp 29 不命中）、普通代码不改、含空格/尖括号/斜杠值不命中；幂等/None/非 str/unicode/嵌套 mapping+sequence；registry 接线 9 例：**summary 脱敏 + display 保留原文**、display=None 回填原文、str/dict/list/异常消息脱敏、干净结果无日志、None 透传。
+
+### 11.4 验收数据
+
+| 项 | 结果 |
+| --- | --- |
+| 全量 `tests/unit`（`PYTHONPATH=src`，`-n auto`） | **2521 passed / 29 failed / 10 errors / 4 skipped**；基线 main 0d05c01 同机同命令：2364 passed / 29 failed / 10 errors。**失败集合逐条 diff 完全一致（39 条）→ 零新增回归**；新增 157 用例 = 2521 − 2364。基线预存失败：`test_task3414_workdir_history_style` 13、`test_checklist_tool` 5、`test_task3836_memory_guard_restart` 5+10 errors、`test_empty_response_and_report` 3、`test_task2885_info_running_gate` 1、`test_task2289_stream_kept_breaker` 1、`test_multimodal` 1（依赖事务上下文/环境，与本事务无关） |
+| ruff | 三个新模块 + 三个新测试文件 **零错误**（已 `ruff format`）；`registry.py` 9 = 基线 9、`file.py` 10 → 9（修掉导入排序 I001，余为既有 camelCase 参数名 N803/N806，与工具公开 API 绑定） |
+| mypy strict | 三个新模块 **零错误**；`registry.py` 29 = 基线 29（既有未注解方法），`file.py` 无新增 |
+| 独占约束 | 未触碰 `tool_engine.py` / `client.py` / `prompts.jsonp` / `agent.py`；额外改动 `config/loader.py`（ToolsConfig 加类型化字段，否则 peng.json 配置被静默丢弃）与 `config/peng.json`（加 `tools.heal_defaults`） |
+
+### 11.5 未做事项 / 后续建议
+
+1. **nest 远程路径无本地锁**：`_execute_via_nest` 由 nest 服务端执行读写，本地 `asyncio.Lock` 无法跨进程串行。若需覆盖，应在 nest 服务端的 edit/write 实现同样语义的按路径锁（或由 nest 客户端对同一路径排队）。
+2. **tool_engine 接线**（见 11.2）：`_execute_tool` 内 resolve + heal + `_replace_tool_call_args` 回写历史，以及 `_get_tool_call_name_and_args` 的 `repair_json_arguments` 回退——由子事务B/父事务完成。
+3. **heal 规则未扩展到布尔**：`replaceAll: "true"` 这类字符串布尔同样确定性可修，但需求明确只列三类，未擅自扩展；如需可在 `heal_tool_input` 加 type=boolean 分支（"true"/"false" 小写无损）。
+4. **脱敏未覆盖工具入参日志**：`registry._format_arguments` 若 `_show_tool_output=True` 会把参数打到终端；参数本身（如 bash 命令里的 token）不属于"工具结果"，未动。
+5. **display 原文落盘路径**：本事务只保证 `DualOutput.display` 携带原文；是否真正写入磁盘由 tool_engine/历史层（子事务A/B）决定，建议验收时确认 `display` 非空时确实落盘。
+6. 默认值表 `tools.heal_defaults` 当前为空——按"凡需猜测一律不修"原则，是否为 Edit 的 `purpose`、Bash 的 `timeout` 等配置默认值由风主决定。
