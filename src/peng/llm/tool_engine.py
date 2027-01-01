@@ -2773,6 +2773,7 @@ class ToolExecutionEngine:
         self._iteration = 0  # 当前迭代次数
         self._consecutive_blocks = 0  # 连续被flow:complete钩子block的次数
         self._max_consecutive_blocks = 3  # 连续block上限，超过则强制完成
+        self._announced_continues = 0  # 🔧 事务#4482：宣布下一步续跑连续命中计数
 
         # 钩子系统 v3.0（延迟初始化）
         self._hook_manager = None
@@ -8902,6 +8903,8 @@ class ToolExecutionEngine:
             # LLM发出了工具调用，说明在正常工作，重置连续block计数器
             if tool_calls:
                 self._consecutive_blocks = 0
+                # 🔧 事务#4482（refine1 §2.4-1）：模型发起工具调用=在执行，重置宣布续跑计数
+                self._announced_continues = 0
                 # 每 N 轮有tool_call的迭代注入PUA（防止长对话中模型"忘记"自身能力定位）
                 self._tool_call_iter_count += 1
                 pua_threshold = max(3, load_config().llm.pua_threshold)
@@ -8975,6 +8978,41 @@ class ToolExecutionEngine:
             should_complete = (
                 exhausted or has_completion_signal or hook_block or not tool_calls or should_quit
             )
+
+            # 🔧 事务#4482（refine1 §2.4-1）：宣布下一步检测——finish 为无 tool_call 的最终文本时，
+            # 若模型"宣布要做某事却未发起工具调用"（我这就/let me/冒号结尾…），注入 nudge 续跑。
+            # 连续命中上限 MAX_ANNOUNCED_CONTINUES（可配置）防无限；用户发过新回复/控制信号时不续
+            # （避免与 steering 冲突）。
+            if (
+                should_complete
+                and not exhausted
+                and not has_completion_signal
+                and not hook_block
+                and not should_quit
+                and not tool_calls
+                and content.strip()
+            ):
+                from peng.llm.announced_next_step import (
+                    MAX_ANNOUNCED_CONTINUES,
+                    _announced_next_step,
+                )
+
+                _max_ann = getattr(load_config().llm, "max_announced_continues", None)
+                _max_ann = int(_max_ann) if _max_ann else MAX_ANNOUNCED_CONTINUES
+                # 控制信号待处理时不续（pause/cancel 等 steering 优先）
+                _no_steering = not self._has_pending_interrupts()
+                if (
+                    _no_steering
+                    and _announced_next_step(content)
+                    and getattr(self, "_announced_continues", 0) < _max_ann
+                ):
+                    history.add_user(self._prompts.announced_next_step_nudge)
+                    self._announced_continues = getattr(self, "_announced_continues", 0) + 1
+                    should_complete = False
+                    logger.info(
+                        f"[ToolEngine] 事务#{task_id} 宣布下一步未执行，注入nudge续跑"
+                        f"（{self._announced_continues}/{_max_ann}）"
+                    )
 
             # 空响应处理机制：当content为空且无tool_calls时，可能是上下文过长导致模型返回空响应
             # 🔧 事务#3105：真空响应=无content且无thinking且无tool_calls。若模型有thinking

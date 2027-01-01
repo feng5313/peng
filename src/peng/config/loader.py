@@ -1926,6 +1926,8 @@ class LLMConfig(BaseModel):
 
     # 每 N 轮迭代注入专家身份提醒（默认5轮，provider级别可覆盖）
     pua_threshold: int = 5
+    # 🔧 事务#4482（refine1 §2.4-1）：宣布下一步续跑连续命中上限（防无限续跑）
+    max_announced_continues: int = 4
 
     # 默认冷却时间（秒）
     default_cooldown: int = 30  # 默认 30 秒

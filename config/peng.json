@@ -109,6 +109,7 @@
     "max_concurrent": 5,
     "small_model_max_concurrent": 200,
     "pua_threshold": 16,
+    "max_announced_continues": 4,
     "default_cooldown": 60,
     "max_cooldown": 3600,
     "prompts": {
