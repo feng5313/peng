@@ -1260,6 +1260,18 @@ class MessageDatabase(metaclass=MetaSingleton):
         # 🔧 删除前先获取消息信息（用于通知前端）
         msg_info = self.get_message(msg_id)
 
+        # 🔧 事务#4374：删除前获取关联事务ID（删除后外键将 message_id 置 NULL，
+        # 无法再反查），用于即时清理其备份数据
+        linked_task_ids: list[int] = []
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT id FROM tasks WHERE message_id = %s", (msg_id,)
+                ).fetchall()
+            linked_task_ids = [r[0] for r in rows]
+        except Exception as e:
+            logger.debug(f"[delete_message] 查询消息#{msg_id}关联事务失败: {e}")
+
         with self._get_connection() as conn:
             cursor = conn.execute("DELETE FROM messages WHERE id = %s", (msg_id,))
             deleted = cursor.rowcount > 0
@@ -1271,6 +1283,16 @@ class MessageDatabase(metaclass=MetaSingleton):
                 details["reply_to"] = msg_info.get("reply_to")
                 details["chain_head_id"] = msg_info.get("chain_head_id")
             self._notify_webui("deleted", msg_id, details)
+            # 🔧 事务#4374：即时清理关联事务的备份数据
+            if linked_task_ids:
+                try:
+                    from peng.service.tool_backup import cleanup_task_backup_data
+
+                    cleanup_task_backup_data(linked_task_ids)
+                except Exception as e:
+                    logger.error(
+                        f"[delete_message] 清理事务{linked_task_ids}备份数据失败: {e}"
+                    )
 
         return deleted
 
@@ -1299,6 +1321,28 @@ class MessageDatabase(metaclass=MetaSingleton):
             logger.error(f"消息#1为鹏🐣-忠实助手，禁止删除 {'\n'.join(traceback.format_stack())}")
             return 0
 
+        # 🔧 事务#4374：删除前获取关联事务ID（删除后外键将 message_id 置 NULL，
+        # 无法再反查），用于即时清理其备份数据
+        linked_task_ids: list[int] = []
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    WITH RECURSIVE descendants AS (
+                        SELECT id FROM messages WHERE id = %s
+                        UNION ALL
+                        SELECT m.id FROM messages m
+                        INNER JOIN descendants d ON m.reply_to = d.id
+                    )
+                    SELECT DISTINCT t.id FROM tasks t
+                    WHERE t.message_id IN (SELECT id FROM descendants)
+                    """,
+                    (msg_id,),
+                ).fetchall()
+            linked_task_ids = [r[0] for r in rows]
+        except Exception as e:
+            logger.debug(f"[delete_message_recursive] 查询消息#{msg_id}关联事务失败: {e}")
+
         # 使用递归CTE一次性查出所有后代消息ID（含自身）
         with self._get_connection() as conn:
             cursor = conn.execute(
@@ -1322,6 +1366,16 @@ class MessageDatabase(metaclass=MetaSingleton):
         # 不逐条广播，避免通知风暴和前端并发 loadMessages 竞态
         if deleted_count > 0:
             self._notify_webui("deleted", msg_id, {})
+            # 🔧 事务#4374：即时清理关联事务的备份数据
+            if linked_task_ids:
+                try:
+                    from peng.service.tool_backup import cleanup_task_backup_data
+
+                    cleanup_task_backup_data(linked_task_ids)
+                except Exception as e:
+                    logger.error(
+                        f"[delete_message_recursive] 清理事务{linked_task_ids}备份数据失败: {e}"
+                    )
 
         return deleted_count
 

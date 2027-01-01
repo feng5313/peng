@@ -117,6 +117,45 @@ def _get_rollback_ids_base() -> str:
     return base
 
 
+def cleanup_task_backup_data(task_ids: list[int]) -> None:
+    """事务/消息删除后清理其备份数据（🔧 事务#4374）
+
+    删除 data/file_backups/task#id、data/history/task#id、
+    data/rollback_ids/task-id{,.json}、data/external_manifests/task-id.json。
+    由 task/database.py 与 message/database.py 的删除路径调用，保证
+    已删除事务/消息的备份即时回收（cron peng_data_cleanup.sh 为兜底）。
+    失败仅日志，绝不抛异常（不影响删除主流程）。
+    """
+    try:
+        from peng.config.loader import load_config
+
+        base = Path(load_config().paths.data_dir_path)
+    except Exception:
+        base = Path(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..", "data")
+        )
+    for tid in task_ids:
+        try:
+            tid = int(tid)
+        except (TypeError, ValueError):
+            continue
+        targets = [
+            base / "file_backups" / f"task#{tid}",
+            base / "history" / f"task#{tid}",
+            base / "rollback_ids" / f"task-{tid}",
+            base / "rollback_ids" / f"task-{tid}.json",
+            base / "external_manifests" / f"task-{tid}.json",
+        ]
+        for p in targets:
+            try:
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                elif p.exists():
+                    p.unlink(missing_ok=True)
+            except Exception as e:
+                logger.debug(f"清理事务#{tid}备份数据失败({p}): {e}")
+
+
 def allocate_rollback_id(task_id: int) -> str:
     """为事务分配下一个回滚ID（task内自增seq），文件持久化防重启重复
 

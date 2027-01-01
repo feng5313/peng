@@ -1547,6 +1547,14 @@ class TaskDatabase(metaclass=MetaSingleton):
         # 不逐条广播，避免通知风暴
         if deleted_count > 0:
             self._notify_webui("deleted", task_id, {})
+            # 🔧 事务#4374：即时清理被删事务的备份数据（file_backups/history/
+            # rollback_ids/external_manifests），失败仅日志不影响删除主流程
+            try:
+                from peng.service.tool_backup import cleanup_task_backup_data
+
+                cleanup_task_backup_data(all_ids)
+            except Exception as e:
+                logger.error(f"[delete_task_recursive] 清理事务#{task_id}备份数据失败: {e}")
 
         return deleted_count
 
@@ -1582,6 +1590,13 @@ class TaskDatabase(metaclass=MetaSingleton):
             # 以根事务ID广播（前端 deleted 处理是全量 loadTasks，不依赖ID），
             # details 携带被删子事务ID供需要精确清理缓存的消费者使用
             self._notify_webui("deleted", task_id, {"deleted_task_ids": ids})
+            # 🔧 事务#4374：即时清理被删子事务的备份数据
+            try:
+                from peng.service.tool_backup import cleanup_task_backup_data
+
+                cleanup_task_backup_data(ids)
+            except Exception as e:
+                logger.error(f"[delete_descendants] 清理事务#{task_id}后代备份数据失败: {e}")
 
         return deleted_count
 
