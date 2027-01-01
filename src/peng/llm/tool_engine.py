@@ -2774,6 +2774,7 @@ class ToolExecutionEngine:
         self._consecutive_blocks = 0  # 连续被flow:complete钩子block的次数
         self._max_consecutive_blocks = 3  # 连续block上限，超过则强制完成
         self._announced_continues = 0  # 🔧 事务#4482：宣布下一步续跑连续命中计数
+        self._turn_unfinished_continues = 0  # 🔧 事务#4482：finish_reason=length 续跑计数（上限3）
 
         # 钩子系统 v3.0（延迟初始化）
         self._hook_manager = None
@@ -6594,6 +6595,8 @@ class ToolExecutionEngine:
             thinking = ""
             content = ""
             tool_calls: list[Any] = []
+            # 🔧 事务#4482（refine1 §2.4-2）：捕获 provider 流式 finish_reason（length=截断）
+            finish_reason = ""
             chunk_count = 0
             llm_finish = False
             should_quit = False
@@ -6826,6 +6829,9 @@ class ToolExecutionEngine:
                         if chunk.tool_calls:
                             tool_calls = chunk.tool_calls
                             logger.debug(f"[ToolEngine] 收到tool_calls: {tool_calls}")
+                        # 🔧 事务#4482（refine1 §2.4-2）：捕获流式 finish_reason（length=截断）
+                        if chunk.finish_reason:
+                            finish_reason = chunk.finish_reason
                         # 4.1 收集API返回的真实token用量
                         if chunk.usage:
                             history.update_usage(chunk.usage)
@@ -9014,6 +9020,45 @@ class ToolExecutionEngine:
                         f"（{self._announced_continues}/{_max_ann}）"
                     )
 
+            # 🔧 事务#4482（refine1 §2.4-2）：未完成判定续跑——finish_reason=length（输出被
+            # max_tokens 截断）视为未完成，注入 continuation 提示后继续；同一回合最多续跑 3 次
+            # （防 provider 持续截断死循环），超限走 pause 并写明原因。
+            if (
+                should_complete
+                and not exhausted
+                and not has_completion_signal
+                and not hook_block
+                and not should_quit
+                and finish_reason == "length"
+            ):
+                if getattr(self, "_turn_unfinished_continues", 0) < 3:
+                    history.add_user(self._prompts.turn_unfinished_continue)
+                    self._turn_unfinished_continues = (
+                        getattr(self, "_turn_unfinished_continues", 0) + 1
+                    )
+                    should_complete = False
+                    logger.info(
+                        f"[ToolEngine] 事务#{task_id} finish_reason=length 未完成，"
+                        f"注入续跑（{self._turn_unfinished_continues}/3）"
+                    )
+                else:
+                    # 超限：pause 并写明原因（可恢复）
+                    _uf_msg = (
+                        f"⚠️ 事务#{task_id} 连续 3 次 finish_reason=length 截断，"
+                        f"provider 持续截断无法完成，已暂停（可 resume 后调大 max_tokens 或换 provider）。"
+                    )
+                    logger.warning(_uf_msg)
+                    if history:
+                        history.add_user(_uf_msg)
+                    try:
+                        self.task_manager.db.insert_task_control(task_id, "pause")
+                    except Exception as _ins_err:
+                        logger.error(f"[ToolEngine] 未完成超限插入pause控制失败: {_ins_err}")
+                    exit_control = "pause"
+                    should_complete = True
+            elif finish_reason and finish_reason != "length":
+                # 正常完成（stop/end_turn 等）：重置续跑计数
+                self._turn_unfinished_continues = 0
             # 空响应处理机制：当content为空且无tool_calls时，可能是上下文过长导致模型返回空响应
             # 🔧 事务#3105：真空响应=无content且无thinking且无tool_calls。若模型有thinking
             # 输出（thinking-only），说明它在工作，不算"连续空响应"（由下方 elif 分支重置计数）。
