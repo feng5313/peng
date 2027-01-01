@@ -26,9 +26,10 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-from peng.common.utils import generate_colored_diff
 from peng.common.colors import get_file_colors
+from peng.common.file_lock import with_file_lock
 from peng.common.media import is_raster_image_mime, is_raster_image_path
+from peng.common.utils import generate_colored_diff
 from peng.tools.base import DualOutput, Tool, ToolError, validate_purpose
 
 logger = logging.getLogger(__name__)
@@ -1708,8 +1709,17 @@ class WriteTool(Tool):
             )
 
     async def _execute_local_write(self, file_path: str, content: str) -> DualOutput:
-        """本地写入文件（local nest 不可用时的 fallback）"""
+        """本地写入文件（local nest 不可用时的 fallback）
+
+        🔧 事务#4372（refine1 §4.1）："读旧内容 → 写回"整体包进 with_file_lock，
+        与同一文件上并发的 Edit/LineEdit/Write 串行化，避免并行批次交错覆盖。
+        """
         path = Path(file_path).expanduser().resolve()
+        return await with_file_lock(str(path), lambda: self._write_under_lock(path, content))
+
+    async def _write_under_lock(self, path: Path, content: str) -> DualOutput:
+        """持锁执行：读旧内容 → 写回（由 _execute_local_write 在锁内调用）"""
+        file_path = str(path)
         is_new = not path.exists()
 
         try:
@@ -1926,7 +1936,12 @@ class EditTool(Tool):
     async def _execute_local_edit(
         self, file_path: str, oldString: str, newString: str, replace_all: bool
     ) -> DualOutput:
-        """本地编辑文件（local nest 不可用时的 fallback）"""
+        """本地编辑文件（local nest 不可用时的 fallback）
+
+        🔧 事务#4372（refine1 §4.1）："读文件 → 内存替换 → 写回"整体包进
+        with_file_lock，同文件并发 Edit 严格串行——否则每个协程都基于自己读到的
+        旧内容写回全文，后写者覆盖前写者，静默丢弃其他编辑而全部报成功。
+        """
         path = Path(file_path).expanduser().resolve()
 
         if not path.exists():
@@ -1935,13 +1950,22 @@ class EditTool(Tool):
                 display=f"❌ 文件未找到: {file_path}",
             )
 
+        return await with_file_lock(
+            str(path), lambda: self._edit_under_lock(path, oldString, newString, replace_all)
+        )
+
+    async def _edit_under_lock(
+        self, path: Path, old_string: str, new_string: str, replace_all: bool
+    ) -> DualOutput:
+        """持锁执行：读文件 → 内存替换 → 写回（由 _execute_local_edit 在锁内调用）"""
+        file_path = str(path)
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
         except Exception as e:
             return DualOutput(summary=str(e), display=f"❌ {file_path}\n{e}")
 
         try:
-            new_content = replace_content(content, oldString, newString, replace_all)
+            new_content = replace_content(content, old_string, new_string, replace_all)
         except ToolError as e:
             return DualOutput(summary=str(e), display=f"❌ {file_path}\n{e}")
 
@@ -1956,16 +1980,16 @@ class EditTool(Tool):
         display_parts = []
         diff = trim_diff(
             generate_colored_diff(
-                normalize_line_endings(oldString),
-                normalize_line_endings(newString),
+                normalize_line_endings(old_string),
+                normalize_line_endings(new_string),
                 file_path,
             )
         )
         if diff:
             display_parts.append(f"\n{diff}\n")
 
-        old_lines = oldString.split("\n")
-        new_lines = newString.split("\n")
+        old_lines = old_string.split("\n")
+        new_lines = new_string.split("\n")
         additions = max(0, len(new_lines) - len(old_lines))
         deletions = max(0, len(old_lines) - len(new_lines))
         display_parts.append(f"\n✅ [本地] {summary} (+{additions}/-{deletions} 行)\n")
@@ -2242,7 +2266,30 @@ class LineEditTool(Tool):
     async def _execute_local(
         self, file_path, operation, start_line, end_line, line, content, position
     ) -> DualOutput:
-        """本地按行编辑（local nest 不可用时的 fallback）"""
+        """本地按行编辑（local nest 不可用时的 fallback）
+
+        🔧 事务#4372（refine1 §4.1）："读文件 → 按行修改 → 写回"整体包进
+        with_file_lock，与同文件并发的 Edit/Write/LineEdit 串行化，避免交错覆盖。
+        """
+        path = Path(file_path).expanduser().resolve()
+
+        if not path.exists():
+            return DualOutput(
+                summary=f"文件未找到: {file_path}",
+                display=f"❌ 文件未找到: {file_path}",
+            )
+
+        return await with_file_lock(
+            str(path),
+            lambda: self._line_edit_under_lock(
+                str(path), operation, start_line, end_line, line, content, position
+            ),
+        )
+
+    async def _line_edit_under_lock(
+        self, file_path, operation, start_line, end_line, line, content, position
+    ) -> DualOutput:
+        """持锁执行：读文件 → 按行修改 → 写回（由 _execute_local 在锁内调用）"""
         path = Path(file_path).expanduser().resolve()
 
         if not path.exists():
