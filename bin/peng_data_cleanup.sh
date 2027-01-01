@@ -11,11 +11,12 @@
 #   data/rollback_ids/task-N.json      回滚序号文件
 #   data/external_manifests/task-N.json 外部文件 manifest
 #
-# 删除规则（RETENTION_DAYS 保留期）：
-# - running/pending/paused 事务：永不删除
-# - completed/cancelled/failed 事务：completed_at 早于保留期 → 删除；
-#   completed_at 为空（如 cancelled）→ 用目录 mtime 兜底
-# - DB 中不存在的事务（已彻底删除）：目录 mtime 早于保留期 → 删除
+# 删除规则（🔧 事务#4374 升级）：
+# - running 事务：永不删除
+# - 已归档事务（根消息 archived_at 非空）：立即删除
+# - DB 中不存在的事务（已彻底删除）：立即删除
+# - 其余（未归档的 completed/cancelled/failed）：completed_at 早于
+#   RETENTION_DAYS → 删除；completed_at 为空用目录 mtime 兜底
 # - psql 查询失败：直接退出，绝不删除（安全兜底）
 #
 # 由 cron 每日调用（与 peng_backup_cleanup.sh 同模式）。
@@ -26,9 +27,10 @@ LOG="/mnt/p/feng/work/peng/logs/data_cleanup.log"
 TASKS_TMP=$(mktemp /tmp/peng_data_cleanup_tasks.XXXXXX)
 trap 'rm -f "$TASKS_TMP"' EXIT
 
-# 拉取事务清单（id|status|completed_at）；失败则退出
+# 拉取事务清单（id|status|completed_at|archived）；失败则退出
+# archived：根消息 archived_at 非空（事务#4374：归档事务备份立即清理）
 PGPASSWORD=peng_password psql -h localhost -U peng -d peng_db \
-    -t -A -F'|' -c "select id,status,completed_at from tasks;" \
+    -t -A -F'|' -c "select t.id,t.status,t.completed_at,(m.archived_at is not null)::int from tasks t left join messages m on t.message_id=m.id;" \
     >"$TASKS_TMP" 2>/dev/null
 if [ $? -ne 0 ]; then
     echo "$(date '+%F %T') ERROR: psql 查询失败，跳过本次清理" >>"$LOG"
@@ -37,23 +39,25 @@ fi
 
 cutoff=$(date -d "$RETENTION_DAYS days ago" +%s)
 
-declare -A TSTATUS TCOMPLETED
-while IFS='|' read -r tid status cat; do
-    [ -n "$tid" ] && { TSTATUS[$tid]=$status; TCOMPLETED[$tid]=$cat; }
+declare -A TSTATUS TCOMPLETED TARCHIVED
+while IFS='|' read -r tid status cat arch; do
+    [ -n "$tid" ] && { TSTATUS[$tid]=$status; TCOMPLETED[$tid]=$cat; TARCHIVED[$tid]=$arch; }
 done <"$TASKS_TMP"
 
 # 判断事务 tid 的备份是否可删（参数2=用于 mtime 兜底的目录/文件）
+# 🔧 事务#4374：DB 不存在（事务已彻底删除）→ 立即删；已归档 → 立即删；
+# running → 永不删；其余按 RETENTION_DAYS 保留期
 should_delete() {
     local tid=$1 ref=$2
     if [ -z "${TSTATUS[$tid]+x}" ]; then
-        # DB 不存在：mtime 兜底
-        local mtime=$(stat -c %Y "$ref" 2>/dev/null)
-        [ -n "$mtime" ] && [ "$mtime" -lt "$cutoff" ] && return 0
-        return 1
+        return 0  # DB 不存在：事务已删除，备份无回滚价值
     fi
     case "${TSTATUS[$tid]}" in
-        running|pending|paused) return 1 ;;
+        running) return 1 ;;
     esac
+    if [ "${TARCHIVED[$tid]}" = "1" ]; then
+        return 0  # 已归档：立即清理
+    fi
     local ts=""
     if [ -n "${TCOMPLETED[$tid]}" ]; then
         ts=$(date -d "${TCOMPLETED[$tid]}" +%s 2>/dev/null)
