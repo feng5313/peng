@@ -111,6 +111,7 @@
     "small_model_thinking": "auto",
     "cache_control": {"enabled": false, "providers": [], "marker": {"type": "ephemeral"}},
     "pua_threshold": 16,
+    "max_announced_continues": 4,
     "default_cooldown": 60,
     "max_cooldown": 3600,
     "prompts": {
@@ -125,7 +126,11 @@
       "thinking_truncated": "[已截断前 {truncated_count} 行思考内容...]",
       "context_too_large": "⚠️  [{timestamp}] 事务#{task_id}当前上下文紧张({current_kb}K/{threshold_kb}K)。\n大模型降智严重，且进展缓慢(进度记录 {progress}%)，把已完成事项，需要继续处理的事项，当前上下文内所有对继续处理的事项有用的信息,重要决策的依据和结论，以及当前进展，相关代码详细位置和其他新发现的重要信息，记录到 checklist。然后用工具调用'task restart {task_id}'（禁止添加--force）重启本事务。",
       "iteration_limit_warning": "⚠️  将达到系统迭代限制（{iteration}/{max_iterations}），请尽快结束本轮对话，避免强制中断。",
-      "iteration_exhausted": "⚠️  达到最大迭代次数 {max_iterations}，强制结束对话循环",
+      "iteration_exhausted": "⚠️  达到最大迭代次数 {max_iterations}。请立即用 checklist 工具记录进展、用 report 工具汇报，随后事务将暂停（可 resume 恢复）。",
+      "iteration_budget_note": "📊 迭代预算：第 {iteration}/{max_iterations} 轮，剩余 {remaining} 轮可调工具。请合理安排工作节奏，避免后期预算不足。",
+      "iteration_budget_critical": "⚠️ 迭代预算紧张：第 {iteration}/{max_iterations} 轮，剩余 {remaining} 轮。请在剩余 {remaining} 轮内完成：先用 checklist 记录进展，再用 report 汇报。",
+      "announced_next_step_nudge": "你宣布了下一步却未发起工具调用，那一步没有执行；现在用工具执行它；若确无剩余工作，用一句话说明。",
+      "turn_unfinished_continue": "上一轮输出未完成（被截断或工具调用残缺），请继续完成未完成的工作。",
       "degenerate_loop_intervention": "⚠️ 你已检测到自身陷入退化循环！立即停止当前思考方向！换用完全不同的策略：直接调用工具获取新信息或执行具体操作。禁止继续在当前方向上推理！",
       "symbol_output_intervention": "⚠️ 你的输出被检测为无效输出（连续输出大量纯符号字符，无任何字母或中文文字）！该输出已被系统丢弃。请停止输出符号串，立即用正常的中英文语言思考或回复，并调用工具执行实际操作！",
       "workdir_conflict_warning_self": "⚠️ 冲突警告：检测到以下运行中的事务与本事务使用相同的 nest({nest}) 和 workdir({workdir})：事务{conflict_list}。请特别注意避免编辑同一文件，避免使用git reset/checkout/revert等危险操作，多用git diff核对变更，切勿覆盖对方有效代码！必要时用info工具沟通，禁止用message工具发消息给其他事务！",
@@ -297,7 +302,7 @@
     ],
     "auto_load": true
   },
-  "max_iterations": 65536,
+  "max_iterations": 300,
   "token_monitor": {
     "enabled": true,
     "max_tokens": 120000,

@@ -2773,6 +2773,8 @@ class ToolExecutionEngine:
         self._iteration = 0  # 当前迭代次数
         self._consecutive_blocks = 0  # 连续被flow:complete钩子block的次数
         self._max_consecutive_blocks = 3  # 连续block上限，超过则强制完成
+        self._announced_continues = 0  # 🔧 事务#4482：宣布下一步续跑连续命中计数
+        self._turn_unfinished_continues = 0  # 🔧 事务#4482：finish_reason=length 续跑计数（上限3）
 
         # 钩子系统 v3.0（延迟初始化）
         self._hook_manager = None
@@ -4262,7 +4264,8 @@ class ToolExecutionEngine:
         Returns:
             True 表示有控制信号中断，应该停止当前思考跳过本次迭代
         """
-        task_id = self._task_id
+        # 🔧 事务#4482：getattr 防御——测试用 object.__new__ 绕过 __init__ 构造引擎时无 _task_id
+        task_id = getattr(self, "_task_id", None)
         if not task_id:
             return False
 
@@ -6593,6 +6596,8 @@ class ToolExecutionEngine:
             thinking = ""
             content = ""
             tool_calls: list[Any] = []
+            # 🔧 事务#4482（refine1 §2.4-2）：捕获 provider 流式 finish_reason（length=截断）
+            finish_reason = ""
             chunk_count = 0
             llm_finish = False
             should_quit = False
@@ -6825,6 +6830,9 @@ class ToolExecutionEngine:
                         if chunk.tool_calls:
                             tool_calls = chunk.tool_calls
                             logger.debug(f"[ToolEngine] 收到tool_calls: {tool_calls}")
+                        # 🔧 事务#4482（refine1 §2.4-2）：捕获流式 finish_reason（length=截断）
+                        if chunk.finish_reason:
+                            finish_reason = chunk.finish_reason
                         # 4.1 收集API返回的真实token用量
                         if chunk.usage:
                             history.update_usage(chunk.usage)
@@ -8902,6 +8910,8 @@ class ToolExecutionEngine:
             # LLM发出了工具调用，说明在正常工作，重置连续block计数器
             if tool_calls:
                 self._consecutive_blocks = 0
+                # 🔧 事务#4482（refine1 §2.4-1）：模型发起工具调用=在执行，重置宣布续跑计数
+                self._announced_continues = 0
                 # 每 N 轮有tool_call的迭代注入PUA（防止长对话中模型"忘记"自身能力定位）
                 self._tool_call_iter_count += 1
                 pua_threshold = max(3, load_config().llm.pua_threshold)
@@ -8910,14 +8920,28 @@ class ToolExecutionEngine:
                     and self._tool_call_iter_count % pua_threshold == 0
                 ):
                     history.add_user(self._prompts.pua_text)
-            # 安全限制：最多 max_iterations 次迭代（防止无限循环，正常情况不会触发）
-            if self._iteration >= self.max_iterations * 0.8:  # 提前20%警告，给用户提示
-                logger.warning(f"[ToolEngine] 将达到安全限制 {self.max_iterations} 次迭代")
+            # 🔧 事务#4482（refine1 §3.2-2）：迭代预算自知——替代原 0.8× 一次性警告。
+            # 每 10 轮注入 budget_note（{iteration}/{max_iterations}/{remaining}）；
+            # 达 0.8×max 后升级为每 3 轮一次的收尾催促（iteration_budget_critical）。
+            # 原 iteration_limit_warning 键保留兼容（dataclass/peng.json 未删），但不再使用。
+            _remaining = max(0, self.max_iterations - self._iteration)
+            if self._iteration >= self.max_iterations * 0.8:
+                if self._iteration % 3 == 0:
+                    if history:
+                        history.add_user(
+                            self._prompts.iteration_budget_critical.format(
+                                iteration=self._iteration,
+                                max_iterations=self.max_iterations,
+                                remaining=_remaining,
+                            )
+                        )
+            elif self._iteration % 10 == 0:
                 if history:
                     history.add_user(
-                        self._prompts.iteration_limit_warning.format(
+                        self._prompts.iteration_budget_note.format(
                             iteration=self._iteration,
                             max_iterations=self.max_iterations,
+                            remaining=_remaining,
                         )
                     )
 
@@ -8929,17 +8953,113 @@ class ToolExecutionEngine:
                     has_completion_signal = True
                     break
 
+            # 🔧 事务#4482（refine1 §3.2-2）：达上限走 pause 而非 kill——给模型一个宽限迭代
+            # 落地 checklist/report（保证可恢复），第二次到达上限时插入 pause 控制并结束。
             exhausted = False
             if self._iteration >= self.max_iterations:
-                msg = self._prompts.iteration_exhausted.format(max_iterations=self.max_iterations)
-                logger.warning(msg)
-                history.add_user(msg)
-                exhausted = True
+                if not getattr(self, "_exhaustion_grace", False):
+                    # 第一次：注入收尾提示，给一个宽限迭代让模型落地 checklist/report
+                    msg = self._prompts.iteration_exhausted.format(
+                        max_iterations=self.max_iterations
+                    )
+                    logger.warning(msg)
+                    if history:
+                        history.add_user(msg)
+                    self._exhaustion_grace = True
+                    # 不设 exhausted，继续下一轮迭代（模型可执行 checklist/report）
+                else:
+                    # 第二次：插入 pause 控制（可恢复），结束循环
+                    msg = self._prompts.iteration_exhausted.format(
+                        max_iterations=self.max_iterations
+                    )
+                    logger.warning(msg)
+                    if history:
+                        history.add_user(msg)
+                    try:
+                        self.task_manager.db.insert_task_control(task_id, "pause")
+                    except Exception as _ins_err:
+                        logger.error(f"[ToolEngine] 迭代耗尽插入pause控制失败: {_ins_err}")
+                    exit_control = "pause"
+                    exhausted = True
 
             should_complete = (
                 exhausted or has_completion_signal or hook_block or not tool_calls or should_quit
             )
 
+            # 🔧 事务#4482（refine1 §2.4-1）：宣布下一步检测——finish 为无 tool_call 的最终文本时，
+            # 若模型"宣布要做某事却未发起工具调用"（我这就/let me/冒号结尾…），注入 nudge 续跑。
+            # 连续命中上限 MAX_ANNOUNCED_CONTINUES（可配置）防无限；用户发过新回复/控制信号时不续
+            # （避免与 steering 冲突）。
+            if (
+                should_complete
+                and not exhausted
+                and not has_completion_signal
+                and not hook_block
+                and not should_quit
+                and not tool_calls
+                and content.strip()
+            ):
+                from peng.llm.announced_next_step import (
+                    MAX_ANNOUNCED_CONTINUES,
+                    _announced_next_step,
+                )
+
+                _max_ann = getattr(load_config().llm, "max_announced_continues", None)
+                _max_ann = int(_max_ann) if _max_ann else MAX_ANNOUNCED_CONTINUES
+                # 控制信号待处理时不续（pause/cancel 等 steering 优先）
+                _no_steering = not self._has_pending_interrupts()
+                if (
+                    _no_steering
+                    and _announced_next_step(content)
+                    and getattr(self, "_announced_continues", 0) < _max_ann
+                ):
+                    history.add_user(self._prompts.announced_next_step_nudge)
+                    self._announced_continues = getattr(self, "_announced_continues", 0) + 1
+                    should_complete = False
+                    logger.info(
+                        f"[ToolEngine] 事务#{task_id} 宣布下一步未执行，注入nudge续跑"
+                        f"（{self._announced_continues}/{_max_ann}）"
+                    )
+
+            # 🔧 事务#4482（refine1 §2.4-2）：未完成判定续跑——finish_reason=length（输出被
+            # max_tokens 截断）视为未完成，注入 continuation 提示后继续；同一回合最多续跑 3 次
+            # （防 provider 持续截断死循环），超限走 pause 并写明原因。
+            if (
+                should_complete
+                and not exhausted
+                and not has_completion_signal
+                and not hook_block
+                and not should_quit
+                and finish_reason == "length"
+            ):
+                if getattr(self, "_turn_unfinished_continues", 0) < 3:
+                    history.add_user(self._prompts.turn_unfinished_continue)
+                    self._turn_unfinished_continues = (
+                        getattr(self, "_turn_unfinished_continues", 0) + 1
+                    )
+                    should_complete = False
+                    logger.info(
+                        f"[ToolEngine] 事务#{task_id} finish_reason=length 未完成，"
+                        f"注入续跑（{self._turn_unfinished_continues}/3）"
+                    )
+                else:
+                    # 超限：pause 并写明原因（可恢复）
+                    _uf_msg = (
+                        f"⚠️ 事务#{task_id} 连续 3 次 finish_reason=length 截断，"
+                        f"provider 持续截断无法完成，已暂停（可 resume 后调大 max_tokens 或换 provider）。"
+                    )
+                    logger.warning(_uf_msg)
+                    if history:
+                        history.add_user(_uf_msg)
+                    try:
+                        self.task_manager.db.insert_task_control(task_id, "pause")
+                    except Exception as _ins_err:
+                        logger.error(f"[ToolEngine] 未完成超限插入pause控制失败: {_ins_err}")
+                    exit_control = "pause"
+                    should_complete = True
+            elif finish_reason and finish_reason != "length":
+                # 正常完成（stop/end_turn 等）：重置续跑计数
+                self._turn_unfinished_continues = 0
             # 空响应处理机制：当content为空且无tool_calls时，可能是上下文过长导致模型返回空响应
             # 🔧 事务#3105：真空响应=无content且无thinking且无tool_calls。若模型有thinking
             # 输出（thinking-only），说明它在工作，不算"连续空响应"（由下方 elif 分支重置计数）。
@@ -9150,19 +9270,47 @@ class ToolExecutionEngine:
         if not tool_calls:
             return []
 
-        # wait 调用延后到本批其他工具全部完成之后（按原顺序串行），结果按下标回填
+        # 🔧 事务#4482（refine1 §3.2-3）：同批重复工具调用去重——(tool_name, 规范化 args_json)
+        # 完全相同的调用只执行一次，其余下标回填同一结果（DualOutput 拷贝避免共享可变状态），
+        # 回显标注"[去重:与第 i 个调用相同]"。wait 工具不参与去重（等待语义不可合并）。
+        groups: dict[str, list[int]] = {}
         deferred: list[int] = []
-        tasks: list[asyncio.Future[str | DualOutput]] = []
         for idx, tc in enumerate(tool_calls):
-            name, _ = self._get_tool_call_name_and_args(tc)
+            name, args = self._get_tool_call_name_and_args(tc)
             if name == WAIT_TOOL_NAME:
                 deferred.append(idx)
-            else:
-                tasks.append(self._execute_tool(tc))
-        results: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
+                continue
+            key = name + "\x00" + json.dumps(args, sort_keys=True, ensure_ascii=False)
+            groups.setdefault(key, []).append(idx)
 
+        # 🔧 事务#4482（refine1 §2.5-2）：迭代边界粒度细化——每个工具完成后（而非整批后）
+        # 调用一次 _has_pending_interrupts（仅控制信号路径，0.5s 节流复用缓存，不增加 DB
+        # 查询频率超过节流窗口；不打断思考流，只在工具执行间隙生效）。检测到中断时本批剩余
+        # 工具照常执行，结束后由迭代边界自然注入（下一轮迭代开始即处理）。
+        async def _execute_tool_checked(tc: Any) -> str | DualOutput:
+            result = await self._execute_tool(tc)
+            self._has_pending_interrupts()  # 节流副作用：更新缓存，供迭代边界消费
+            return result
+
+        results: list[Any] = [None] * len(tool_calls)
+        tasks: list[asyncio.Future[str | DualOutput]] = []
+        group_order: list[tuple[str, list[int]]] = []
+        for key, idxs in groups.items():
+            tasks.append(_execute_tool_checked(tool_calls[idxs[0]]))
+            group_order.append((key, idxs))
+        gathered: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
+
+        for i, (key, idxs) in enumerate(group_order):
+            result = gathered[i]
+            results[idxs[0]] = result
+            if len(idxs) > 1:
+                first_no = idxs[0] + 1  # 标注用 1-based 序号
+                for dup_idx in idxs[1:]:
+                    results[dup_idx] = self._dedup_copy_result(result, first_no)
+
+        # wait 调用延后到本批其他工具全部完成之后（按原顺序串行），结果按下标回填
         for idx in deferred:
-            results.insert(idx, await self._execute_tool(tool_calls[idx]))
+            results[idx] = await _execute_tool_checked(tool_calls[idx])
 
         # 处理异常结果
         final_results: list[str | DualOutput] = []
@@ -9183,6 +9331,29 @@ class ToolExecutionEngine:
                 self._save_history(self._history)
 
         return final_results
+
+    @staticmethod
+    def _dedup_copy_result(result: Any, first_no: int) -> Any:
+        """🔧 事务#4482（refine1 §3.2-3）：去重回填时拷贝结果并标注"[去重:与第 first_no 个调用相同]"。
+
+        DualOutput 是可变 dataclass（attachments 为 list），必须拷贝避免共享可变状态；
+        Exception 结果原样回填（由后续循环转为错误消息），不标注。
+        """
+        annotation = f"\n[去重:与第 {first_no} 个调用相同]"
+        if isinstance(result, DualOutput):
+            from dataclasses import replace
+
+            return replace(
+                result,
+                summary=result.summary + annotation,
+                display=(result.display + annotation) if result.display else None,
+                attachments=(
+                    list(result.attachments) if result.attachments is not None else None
+                ),
+            )
+        if isinstance(result, str):
+            return result + annotation
+        return result
 
     def _check_line_edit_read_required(self, tool_args: dict) -> str | None:
         """检查 line_edit 操作前是否已 read 了同一文件的相关行号区域
