@@ -371,7 +371,9 @@
     "_comment": "工具级禁用列表：被禁用的工具不会呈现给LLM，且调用时会被拦截",
     "disabled": [
       "shot"
-    ]
+    ],
+    "_heal_defaults_comment": "工具参数自修复安全默认值表（refine1 §2.2）：{工具名|*:{参数:默认值}}，仅在参数为必填且模型漏传时补入；留空=不补",
+    "heal_defaults": {}
   },
   "mcp": {
     "_comment": "MCP 服务（事务#4035）：命名服务表。每个服务必须含 description（一句话简介，大模型据此挑选）。默认不启用——仅在事务描述中用 @mcp=<name> 引用时才连接（可多个：@mcp=fs @mcp=remote）；大模型也可用 mcp 工具（action=list 浏览简介 → connect/call）运行期按需启用。stdio：command/args/env/cwd；http：url/headers（Streamable HTTP）。proxy 引用 llm.proxies 命名代理或直接URL（仅 http）。enable=false 的服务被引用时跳过。",

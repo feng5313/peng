@@ -4676,6 +4676,11 @@ class ToolsConfig(BaseModel):
 
     disabled: list[str] = Field(default_factory=list)  # 需禁用的工具名列表（主名或别名）
 
+    # 🔧 事务#4372（refine1 §2.2）：工具调用自修复的安全默认值表
+    # {"工具名|*": {"参数名": 默认值}}——仅当参数在该工具 schema 的 required 中且模型漏传时补入；
+    # 默认空表 = 不补任何默认值（凡需猜测一律不修，只有用户显式配置才补）
+    heal_defaults: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
 
 class MCPServerConfig(BaseModel):
     """🔧 事务#4035：单个命名 MCP 服务配置（mcp.servers 表中按名称定义）
