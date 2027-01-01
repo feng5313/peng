@@ -37,8 +37,13 @@ _EN_ACTIONS = (
 
 # 宣布行动正则：标记 + 动作词（中英文，标记与动作之间允许少量非动作字符）
 _ANNOUNCE_RE = re.compile(
-    _ZH_MARKERS + r"[^。！？\n]{0,12}?" + _ZH_ACTIONS + r"|"
-    + _EN_MARKERS + r"[^.\n]{0,20}?" + _EN_ACTIONS,
+    _ZH_MARKERS
+    + r"[^。！？\n]{0,12}?"
+    + _ZH_ACTIONS
+    + r"|"
+    + _EN_MARKERS
+    + r"[^.\n]{0,20}?"
+    + _EN_ACTIONS,
     re.IGNORECASE,
 )
 

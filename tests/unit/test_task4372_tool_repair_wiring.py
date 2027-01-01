@@ -265,3 +265,31 @@ class TestExecuteToolWiring:
 
 async def _noop_after_compact(*_args: Any, **_kwargs: Any) -> None:
     return None
+
+
+# ---------------------------------------------------------------------------
+# 🔧 事务#4488 审查修正：@max=<number> 按事务覆盖最大迭代轮数
+# ---------------------------------------------------------------------------
+
+
+class TestMaxIterationsOverride:
+    def test_parse_plain_number(self) -> None:
+        assert ToolExecutionEngine._parse_max_iterations_override("做重构 @max=1000") == 1000
+
+    def test_parse_last_match_wins(self) -> None:
+        assert ToolExecutionEngine._parse_max_iterations_override("@max=100 @max=2000") == 2000
+
+    def test_no_match_returns_none(self) -> None:
+        assert (
+            ToolExecutionEngine._parse_max_iterations_override("@compact=128K @think=low") is None
+        )
+
+    def test_zero_or_invalid_returns_none(self) -> None:
+        assert ToolExecutionEngine._parse_max_iterations_override("@max=0") is None
+
+    def test_spaces_around_equals(self) -> None:
+        assert ToolExecutionEngine._parse_max_iterations_override("@max = 500") == 500
+
+    def test_does_not_match_compact_like_suffix_as_value(self) -> None:
+        # @max=1K 不是数字（正则只接受 \d+），不误解析为 1
+        assert ToolExecutionEngine._parse_max_iterations_override("@max=1K") is None

@@ -5557,6 +5557,27 @@ class ToolExecutionEngine:
         return int(value)
 
     @staticmethod
+    def _parse_max_iterations_override(text: str) -> int | None:
+        """🔧 事务#4372：从文本中解析 @max=<number> 指令（按事务覆盖最大迭代轮数）
+
+        与 @compact= 同格式（纯数字，无 K/M 后缀语义——迭代轮数不以千计），
+        多个匹配取最后一个。用于超大型事务临时放宽/收紧 config 的 max_iterations
+        （默认 300），避免只能改全局配置。
+
+        Returns:
+            解析出的最大迭代轮数（≥1），无匹配或不合法则返回 None
+        """
+        import re
+
+        # 负向后行：值后不得紧跟字母（排除 @max=1K / @max=2M 等被截断解析为 1/2——
+        # 迭代轮数不支持 K/M 后缀，写后缀视为不合法指令整体忽略）
+        matches = re.findall(r"@max\s*=\s*(\d+)(?![A-Za-z])", text)
+        if not matches:
+            return None
+        value = int(matches[-1])
+        return value if value >= 1 else None
+
+    @staticmethod
     def _parse_think_override(text: str) -> str | None:
         """从文本中解析 @think=<value> 指令（临时改变当前事务思考模式/推理强度）
 
@@ -6308,7 +6329,17 @@ class ToolExecutionEngine:
         _init_max_retries, _ = self._get_empty_response_config()
         self._max_consecutive_empty = _init_max_retries  # 连续空响应上限（可配置，0=无限）
         self._history = history
-        # 🔧 事务#3653：恢复的历史中残留上一轮运行的 compact id 提示（引擎重启后 id 从
+        # 🔧 事务#4372：@max=<number> 标签按事务覆盖最大迭代轮数（与 @compact=/@think= 同族）。
+        # 需求原文（task.content）是最可靠来源：history 首条 user 可能是 system_prompt_as_user
+        # 的系统提示词副本，且 resume 恢复时 history 已序列化、不在本次重建。
+        # 每次运行重新解析：resume 后 task.content 不变，覆盖值稳定，budget_note 口径一致。
+        _max_override = self._parse_max_iterations_override(str((self._task or {}).get("content") or ""))
+        if _max_override is not None and _max_override != self.max_iterations:
+            logger.info(
+                f"[ToolEngine] 事务#{task_id} 检测到 @max 指令覆盖最大迭代: "
+                f"{self.max_iterations} → {_max_override}"
+            )
+            self.max_iterations = _max_override
         # 1000 重新分配，与旧提示冲突 → compact_by_id 命中旧结果误判窗口外），按历史播种
         self._seed_compact_ids_from_history(history)
         self.compact_since_last_progress = 0
@@ -8969,30 +9000,33 @@ class ToolExecutionEngine:
                     and self._tool_call_iter_count % pua_threshold == 0
                 ):
                     history.add_user(self._prompts.pua_text)
-            # 🔧 事务#4482（refine1 §3.2-2）：迭代预算自知——替代原 0.8× 一次性警告。
-            # 每 10 轮注入 budget_note（{iteration}/{max_iterations}/{remaining}）；
-            # 达 0.8×max 后升级为每 3 轮一次的收尾催促（iteration_budget_critical）。
-            # 原 iteration_limit_warning 键保留兼容（dataclass/peng.json 未删），但不再使用。
-            _remaining = max(0, self.max_iterations - self._iteration)
-            if self._iteration >= self.max_iterations * 0.8:
-                if self._iteration % 3 == 0:
+                # 🔧 事务#4482（refine1 §3.2-2）：迭代预算自知——替代原 0.8× 一次性警告。
+                # 每 10 轮注入 budget_note（{iteration}/{max_iterations}/{remaining}）；
+                # 达 0.8×max 后升级为每 3 轮一次的收尾催促（iteration_budget_critical）。
+                # 原 iteration_limit_warning 键保留兼容（dataclass/peng.json 未删），但不再使用。
+                # 🔧 事务#4488 审查修正：置于 `if tool_calls:` 守卫内——模型给出最终回答
+                # （无 tool_calls）的那一轮不再追加预算提示，避免最终回答后多余噪音持久化到
+                # task.context（与 PUA 注入同守卫）。
+                _remaining = max(0, self.max_iterations - self._iteration)
+                if self._iteration >= self.max_iterations * 0.8:
+                    if self._iteration % 3 == 0:
+                        if history:
+                            history.add_user(
+                                self._prompts.iteration_budget_critical.format(
+                                    iteration=self._iteration,
+                                    max_iterations=self.max_iterations,
+                                    remaining=_remaining,
+                                )
+                            )
+                elif self._iteration % 10 == 0:
                     if history:
                         history.add_user(
-                            self._prompts.iteration_budget_critical.format(
+                            self._prompts.iteration_budget_note.format(
                                 iteration=self._iteration,
                                 max_iterations=self.max_iterations,
                                 remaining=_remaining,
                             )
                         )
-            elif self._iteration % 10 == 0:
-                if history:
-                    history.add_user(
-                        self._prompts.iteration_budget_note.format(
-                            iteration=self._iteration,
-                            max_iterations=self.max_iterations,
-                            remaining=_remaining,
-                        )
-                    )
 
             has_completion_signal = False
             # 5. 检查完成信号（即使有工具调用也检查）
@@ -9017,13 +9051,12 @@ class ToolExecutionEngine:
                     self._exhaustion_grace = True
                     # 不设 exhausted，继续下一轮迭代（模型可执行 checklist/report）
                 else:
-                    # 第二次：插入 pause 控制（可恢复），结束循环
-                    msg = self._prompts.iteration_exhausted.format(
-                        max_iterations=self.max_iterations
+                    # 第二次：插入 pause 控制（可恢复），结束循环。
+                    # 🔧 事务#4488 审查修正：不再重复注入 iteration_exhausted——宽限轮已
+                    # 给过同一文案，连续两轮重复只会污染 history；pause 本身即明确信号。
+                    logger.warning(
+                        f"[ToolEngine] 事务#{task_id} 迭代耗尽宽限后仍未收尾，插入 pause 控制"
                     )
-                    logger.warning(msg)
-                    if history:
-                        history.add_user(msg)
                     try:
                         self.task_manager.db.insert_task_control(task_id, "pause")
                     except Exception as _ins_err:
@@ -9343,13 +9376,13 @@ class ToolExecutionEngine:
 
         results: list[Any] = [None] * len(tool_calls)
         tasks: list[asyncio.Future[str | DualOutput]] = []
-        group_order: list[tuple[str, list[int]]] = []
-        for key, idxs in groups.items():
+        group_order: list[list[int]] = []
+        for idxs in groups.values():
             tasks.append(_execute_tool_checked(tool_calls[idxs[0]]))
-            group_order.append((key, idxs))
+            group_order.append(idxs)
         gathered: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
 
-        for i, (key, idxs) in enumerate(group_order):
+        for i, idxs in enumerate(group_order):
             result = gathered[i]
             results[idxs[0]] = result
             if len(idxs) > 1:

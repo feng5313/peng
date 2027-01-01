@@ -7,9 +7,8 @@
 - turn_unfinished_continue 提示键存在且可格式化
 """
 
-import pytest
 
-from peng.config.loader import LLMPromptsConfig, load_config
+from peng.config.loader import LLMPromptsConfig
 
 
 def test_turn_unfinished_continue_prompt_key():
@@ -21,6 +20,7 @@ def test_turn_unfinished_continue_prompt_key():
 
 def test_unfinished_counter_logic_length():
     """三态决策逻辑：length 续跑、超限 pause、stop 重置（镜像引擎内联逻辑）"""
+
     # 模拟引擎计数器决策
     def decide(finish_reason: str, continues: int) -> str:
         if finish_reason == "length":
