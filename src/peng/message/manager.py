@@ -417,10 +417,11 @@ class MessageManager(metaclass=MetaSingleton):
         # 步骤2：递归删除消息及其子消息
         deleted_messages = db.delete_message_recursive(msg_id, force)
         return {
-            "success": False,
+            "success": deleted_messages > 0,
             "msg_id": msg_id,
             "deleted_messages": deleted_messages,
             "deleted_tasks": deleted_tasks,
+            **({} if deleted_messages > 0 else {"error": f"消息#{msg_id}删除失败。"}),
         }
 
     def set_pending_delete(self, msg_id: int) -> bool:
