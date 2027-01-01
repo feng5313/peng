@@ -1685,7 +1685,31 @@ class LLMPromptsConfig(BaseModel):
     )
 
     # 达到最大迭代强制结束（{max_iterations} 为变量）
-    iteration_exhausted: str = " @compact! 达到最大迭代次数 {max_iterations}，强制结束对话循环"
+    # 🔧 事务#4482：达上限走 pause 而非 kill——提示模型先落地 checklist/report 再暂停
+    iteration_exhausted: str = (
+        " @compact! 达到最大迭代次数 {max_iterations}。请立即用 checklist 工具记录进展、"
+        "用 report 工具汇报，随后事务将暂停（可 resume 恢复）。"
+    )
+
+    # 🔧 事务#4482（refine1 §3.2-2）：迭代预算自知——每10轮注入一次，让模型知道剩余预算
+    iteration_budget_note: str = (
+        "📊 迭代预算：第 {iteration}/{max_iterations} 轮，剩余 {remaining} 轮可调工具。"
+        "请合理安排工作节奏，避免后期预算不足。"
+    )
+    # 🔧 事务#4482（refine1 §3.2-2）：达到 0.8×max 后升级为每3轮一次的收尾催促
+    iteration_budget_critical: str = (
+        "⚠️ 迭代预算紧张：第 {iteration}/{max_iterations} 轮，剩余 {remaining} 轮。"
+        "请在剩余 {remaining} 轮内完成：先用 checklist 记录进展，再用 report 汇报。"
+    )
+    # 🔧 事务#4482（refine1 §2.4-1）：宣布下一步却未发起工具调用时的 nudge
+    announced_next_step_nudge: str = (
+        "你宣布了下一步却未发起工具调用，那一步没有执行；"
+        "现在用工具执行它；若确无剩余工作，用一句话说明。"
+    )
+    # 🔧 事务#4482（refine1 §2.4-2）：回合未完成（finish_reason=length 或 tool_calls 残缺）时续跑
+    turn_unfinished_continue: str = (
+        "上一轮输出未完成（被截断或工具调用残缺），请继续完成未完成的工作。"
+    )
 
     # 🔧 事务#2114：思考后无正式内容提醒——模型只输出思考内容（无content无tool_calls）
     # 时注入，提醒模型思考内容不会保留在后续上下文中（默认被剥离），必须输出正式内容

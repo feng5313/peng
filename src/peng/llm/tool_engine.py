@@ -8910,14 +8910,28 @@ class ToolExecutionEngine:
                     and self._tool_call_iter_count % pua_threshold == 0
                 ):
                     history.add_user(self._prompts.pua_text)
-            # 安全限制：最多 max_iterations 次迭代（防止无限循环，正常情况不会触发）
-            if self._iteration >= self.max_iterations * 0.8:  # 提前20%警告，给用户提示
-                logger.warning(f"[ToolEngine] 将达到安全限制 {self.max_iterations} 次迭代")
+            # 🔧 事务#4482（refine1 §3.2-2）：迭代预算自知——替代原 0.8× 一次性警告。
+            # 每 10 轮注入 budget_note（{iteration}/{max_iterations}/{remaining}）；
+            # 达 0.8×max 后升级为每 3 轮一次的收尾催促（iteration_budget_critical）。
+            # 原 iteration_limit_warning 键保留兼容（dataclass/peng.json 未删），但不再使用。
+            _remaining = max(0, self.max_iterations - self._iteration)
+            if self._iteration >= self.max_iterations * 0.8:
+                if self._iteration % 3 == 0:
+                    if history:
+                        history.add_user(
+                            self._prompts.iteration_budget_critical.format(
+                                iteration=self._iteration,
+                                max_iterations=self.max_iterations,
+                                remaining=_remaining,
+                            )
+                        )
+            elif self._iteration % 10 == 0:
                 if history:
                     history.add_user(
-                        self._prompts.iteration_limit_warning.format(
+                        self._prompts.iteration_budget_note.format(
                             iteration=self._iteration,
                             max_iterations=self.max_iterations,
+                            remaining=_remaining,
                         )
                     )
 
@@ -8929,12 +8943,34 @@ class ToolExecutionEngine:
                     has_completion_signal = True
                     break
 
+            # 🔧 事务#4482（refine1 §3.2-2）：达上限走 pause 而非 kill——给模型一个宽限迭代
+            # 落地 checklist/report（保证可恢复），第二次到达上限时插入 pause 控制并结束。
             exhausted = False
             if self._iteration >= self.max_iterations:
-                msg = self._prompts.iteration_exhausted.format(max_iterations=self.max_iterations)
-                logger.warning(msg)
-                history.add_user(msg)
-                exhausted = True
+                if not getattr(self, "_exhaustion_grace", False):
+                    # 第一次：注入收尾提示，给一个宽限迭代让模型落地 checklist/report
+                    msg = self._prompts.iteration_exhausted.format(
+                        max_iterations=self.max_iterations
+                    )
+                    logger.warning(msg)
+                    if history:
+                        history.add_user(msg)
+                    self._exhaustion_grace = True
+                    # 不设 exhausted，继续下一轮迭代（模型可执行 checklist/report）
+                else:
+                    # 第二次：插入 pause 控制（可恢复），结束循环
+                    msg = self._prompts.iteration_exhausted.format(
+                        max_iterations=self.max_iterations
+                    )
+                    logger.warning(msg)
+                    if history:
+                        history.add_user(msg)
+                    try:
+                        self.task_manager.db.insert_task_control(task_id, "pause")
+                    except Exception as _ins_err:
+                        logger.error(f"[ToolEngine] 迭代耗尽插入pause控制失败: {_ins_err}")
+                    exit_control = "pause"
+                    exhausted = True
 
             should_complete = (
                 exhausted or has_completion_signal or hook_block or not tool_calls or should_quit
