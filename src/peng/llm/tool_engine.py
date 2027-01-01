@@ -282,6 +282,55 @@ def _stream_kept_breaker_wait(rounds: int) -> int:
     return min(30 * (rounds - _STREAM_KEPT_BREAKER_THRESHOLD + 1), _STREAM_KEPT_WAIT_MAX_SECONDS)
 
 
+def _repair_json_arguments_safe(raw: str) -> dict[str, Any] | None:
+    """🔧 事务#4372：tool_repair.repair_json_arguments 的防御包装。
+
+    repair_json_arguments 只做三类确定性修复（代码围栏/尾逗号/Python 字面量），
+    截断或畸形内容返回 None 绝不猜测；本包装再把任何异常收敛为 None，保证
+    参数解析路径永不因修复模块自身问题阻断主流程。
+    """
+    try:
+        from peng.llm.tool_repair import repair_json_arguments
+
+        return repair_json_arguments(raw)
+    except Exception:
+        return None
+
+
+def _resolve_and_heal_tool_call(
+    registry: Any, name: str, arguments: dict[str, Any]
+) -> tuple[str, dict[str, Any], list[str]]:
+    """🔧 事务#4372：引擎层工具名解析 + 参数确定性自修复（registry 已内置同样逻辑，此处幂等）。
+
+    引擎在 _execute_tool 之前按工具名分支（line_edit 前置检查、compact 门控、
+    wait 延后等），名字解析必须在这些分支之前完成；heal 后的参数由调用方
+    _replace_tool_call_args 回写历史，让模型看到修复后的参数而非自己的畸形输入。
+
+    Returns:
+        (解析后的工具名, 修复后的参数, 修复说明列表；无修复时为空列表)
+    """
+    notes: list[str] = []
+    try:
+        from peng.llm.tool_repair import heal_tool_input, resolve_tool_name
+
+        available = list(getattr(registry, "_tools", {}).keys()) or []
+        resolved = resolve_tool_name(name, available) if available else None
+        if resolved and resolved != name:
+            notes.append(f"name {name!r}→{resolved!r}")
+            name = resolved
+        tool = registry.get(name) if hasattr(registry, "get") else None
+        if tool is not None:
+            defaults_getter = getattr(registry, "_get_heal_defaults", None)
+            heal_defaults = defaults_getter() if callable(defaults_getter) else None
+            healed = heal_tool_input(tool.parameters, arguments, name, heal_defaults=heal_defaults)
+            if healed.changed:
+                notes.extend(healed.notes)
+                arguments = healed.input
+    except Exception as e:  # 修复模块自身异常绝不阻断工具执行
+        logger.debug(f"[tool_repair] 引擎层解析/修复跳过: {e}")
+    return name, arguments, notes
+
+
 # 🔧 事务#2084：从错误消息中提取服务端声称的上下文窗口大小（tokens）。
 # 用于识别"伪上下文超标"：自研推理服务（如epyc的Strata server）在引擎
 # 未就绪/重载中时返回 "prompt (X tokens) + max tokens (Y) exceeds the
@@ -9475,6 +9524,15 @@ class ToolExecutionEngine:
             # 提取工具名称和参数
             name, arguments = self._get_tool_call_name_and_args(tool_call)
 
+            # 🔧 事务#4372：引擎层工具名解析 + 参数确定性自修复。必须在下方按工具名
+            # 分支（line_edit 前置检查 / compact 门控 / wait 延后）之前完成，否则弱模型
+            # 写错的名字（functions.Read / filePath 别名）会让分支判断失配；修复后的
+            # 参数回写历史，让模型看到的是修复后的输入而非自己的畸形输出。
+            name, arguments, repair_notes = _resolve_and_heal_tool_call(self.tools, name, arguments)
+            if repair_notes:
+                self._replace_tool_call_args(tool_call, arguments)
+                logger.info(f"🔧 工具参数自修复 [{name}]: {'; '.join(repair_notes)}")
+
             # 执行前统一拦截超长参数：拒绝执行，并把历史中的参数替换为
             # "参数超长被拒绝"/"目的超长被拒绝"（bash/daemon command ≤ 4096 字节，purpose ≤ 200 字符）
             rejected = check_args_too_long(self._lookup_tool(name), arguments)
@@ -9533,7 +9591,11 @@ class ToolExecutionEngine:
             try:
                 arguments = json.loads(raw) if isinstance(raw, str) else raw
             except ValueError:
-                arguments = {}
+                # 🔧 事务#4372：弱模型畸形 JSON（代码围栏/尾逗号/Python 字面量 True,None）
+                # 先走 tool_repair 的确定性修复，修不好再回退空 dict（绝不猜测截断内容）
+                arguments = _repair_json_arguments_safe(raw) if isinstance(raw, str) else None
+                if not isinstance(arguments, dict):
+                    arguments = {}
             return func.get("name", ""), arguments if isinstance(arguments, dict) else {}
         return "", {}
 
