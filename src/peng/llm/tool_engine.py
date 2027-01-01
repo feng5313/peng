@@ -4264,7 +4264,8 @@ class ToolExecutionEngine:
         Returns:
             True 表示有控制信号中断，应该停止当前思考跳过本次迭代
         """
-        task_id = self._task_id
+        # 🔧 事务#4482：getattr 防御——测试用 object.__new__ 绕过 __init__ 构造引擎时无 _task_id
+        task_id = getattr(self, "_task_id", None)
         if not task_id:
             return False
 
@@ -9282,11 +9283,20 @@ class ToolExecutionEngine:
             key = name + "\x00" + json.dumps(args, sort_keys=True, ensure_ascii=False)
             groups.setdefault(key, []).append(idx)
 
+        # 🔧 事务#4482（refine1 §2.5-2）：迭代边界粒度细化——每个工具完成后（而非整批后）
+        # 调用一次 _has_pending_interrupts（仅控制信号路径，0.5s 节流复用缓存，不增加 DB
+        # 查询频率超过节流窗口；不打断思考流，只在工具执行间隙生效）。检测到中断时本批剩余
+        # 工具照常执行，结束后由迭代边界自然注入（下一轮迭代开始即处理）。
+        async def _execute_tool_checked(tc: Any) -> str | DualOutput:
+            result = await self._execute_tool(tc)
+            self._has_pending_interrupts()  # 节流副作用：更新缓存，供迭代边界消费
+            return result
+
         results: list[Any] = [None] * len(tool_calls)
         tasks: list[asyncio.Future[str | DualOutput]] = []
         group_order: list[tuple[str, list[int]]] = []
         for key, idxs in groups.items():
-            tasks.append(self._execute_tool(tool_calls[idxs[0]]))
+            tasks.append(_execute_tool_checked(tool_calls[idxs[0]]))
             group_order.append((key, idxs))
         gathered: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
 
@@ -9300,7 +9310,7 @@ class ToolExecutionEngine:
 
         # wait 调用延后到本批其他工具全部完成之后（按原顺序串行），结果按下标回填
         for idx in deferred:
-            results[idx] = await self._execute_tool(tool_calls[idx])
+            results[idx] = await _execute_tool_checked(tool_calls[idx])
 
         # 处理异常结果
         final_results: list[str | DualOutput] = []
