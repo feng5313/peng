@@ -10,6 +10,7 @@
     task tree <ID>              显示事务分支树（从该事务开始）
     task full-tree <ID>         显示事务完整树（从根事务开始）
     task msg <ID>               显示根事务的根消息回复链
+    task msg <ID> [内容...]      回复根事务的根消息（未识别字符串参数=回复内容，支持 --file/--timeout/--sender）
     task context <ID> [内容]   事务上下文操作（无参数=显示，有内容=设置，-d=清空，--search REGEX 搜索消息）
     task pause <ID>             暂停事务（默认不联动子事务，-r 递归暂停）
     task cancel <ID>            取消事务（默认不联动子事务，-r 递归取消）
@@ -2392,7 +2393,12 @@ def cmd_full_tree(args):
 
 
 def cmd_msg(args):
-    """显示事务#<id>的根事务的根消息的完整恢复链上下文（同 bin/msg context）"""
+    """事务#<id>的消息链操作（同 bin/msg context / bin/msg reply）
+
+    - 无额外参数：显示根事务的根消息的完整恢复链上下文
+    - 有未识别字符串参数（回复内容）：作为回复发送给根事务的根消息
+      （nest/workdir 由数据库层从链首消息继承，事务#2502；发送者由 --sender 指定）
+    """
     tm = get_task_manager()
 
     task = tm.get_task(args.id)
@@ -2414,6 +2420,16 @@ def cmd_msg(args):
         print(f"根事务 #{root_id} 没有关联消息")
         return 0
 
+    # 回复内容：positional message（未识别字符串）；--file 优先
+    reply_parts = list(getattr(args, "message", None) or [])
+    file_path = getattr(args, "file", None)
+    if file_path:
+        file_content = _read_file_content(file_path)
+        if file_content:
+            reply_parts.insert(0, file_content)
+    if reply_parts:
+        return _cmd_msg_reply(args, message_id, " ".join(reply_parts))
+
     # 构建根消息的完整恢复链上下文（与 bin/msg context 逻辑一致）
     from peng.message.database import MessageDatabase
 
@@ -2424,6 +2440,37 @@ def cmd_msg(args):
         return 1
 
     print(context)
+    return 0
+
+
+def _cmd_msg_reply(args, root_message_id: int, content: str):
+    """把回复内容发送给根消息（同 bin/msg reply）"""
+    from peng.message import cli_service
+
+    content = get_text_from_args(content).strip()
+    if not content:
+        print(f"{Colors.RED}❌ 请提供消息内容{Colors.RESET}")
+        return 1
+
+    sender = getattr(args, "sender", None)
+    timeout = getattr(args, "timeout", 0) or 0
+    msg = cli_service.send_message(
+        content,
+        root_message_id,
+        timeout,
+        sender,
+        None,
+        getattr(args, "nest", None),
+        getattr(args, "workdir", None),
+    )
+    if msg.get("success") is False or not msg.get("id"):
+        print(f"{Colors.RED}❌ {msg.get('error', '发送失败')}{Colors.RESET}")
+        return 1
+
+    print(
+        f"{Colors.GREEN}✅ 成功回复{msg.get('receiver') or get_master_name()}  "
+        f"[{msg['timestamp']}] (#{msg['id']} -> #{root_message_id}){Colors.RESET}"
+    )
     return 0
 
 
@@ -4490,9 +4537,29 @@ output/context 子命令的搜索参数:
     full_tree_parser.add_argument("id", type=int, help="事务ID")
     full_tree_parser.set_defaults(func=cmd_full_tree)
 
-    # msg 命令
-    msg_parser = subparsers.add_parser("msg", help="显示根事务的消息回复链")
+    # msg 命令（事务#4367：未识别字符串参数作为回复内容，回复给根事务的根消息）
+    msg_parser = subparsers.add_parser("msg", help="显示根事务的消息回复链；带内容参数则回复根消息")
     msg_parser.add_argument("id", type=int, help="事务ID")
+    msg_parser.add_argument("message", nargs="*", help="回复内容（可选，发送给根事务的根消息）")
+    msg_parser.add_argument("--file", type=str, help="从文件读取回复内容（可与 message 参数拼接）")
+    msg_parser.add_argument("--timeout", type=int, help="设置超时时间（秒）")
+    msg_parser.add_argument(
+        "--sender",
+        type=str,
+        help="指定发送者（缺省=风主🍃；LLM工具调用时自动注入 事务#N）",
+    )
+    msg_parser.add_argument(
+        "-n",
+        "--nest",
+        type=str,
+        help="（回复消息将被链首消息的nest覆盖，事务#2502）",
+    )
+    msg_parser.add_argument(
+        "-w",
+        "--workdir",
+        type=str,
+        help="（回复消息将被链首消息的workdir覆盖，事务#2502）",
+    )
     msg_parser.set_defaults(func=cmd_msg)
 
     # pause 命令

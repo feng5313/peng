@@ -8,7 +8,7 @@
 
 大模型必用功能（直接提供说明）：
 - tree: 获取事务树
-- msg: 获取事务关联的消息链
+- msg: 获取事务关联的消息链；带内容参数则回复根消息
 - pause/cancel/resume/restart: 控制事务
 - new: 创建子事务
 
@@ -938,6 +938,9 @@ class TaskTool(Tool):
      示例：tree 1（获取事务#1的完整树状结构信息）
 2. 获取消息树/消息链：msg <id>
      示例：msg 1（获取事务#1关联的消息链）
+     回复根消息：msg <id> 回复内容 [--timeout 秒]
+     示例：msg 12 已完成。（回复事务#12根事务的根消息；发送者自动标识为 事务#当前事务ID，
+           回复消息的 nest/workdir 自动与根消息一致，无需也无法指定）
  3. 控制事务：pause|cancel|resume|restart|start <id> [-r]
      注意：暂停/取消/恢复/重启默认只作用于该事务自身，不联动子事务；加 -r（--recursive）才递归作用于整棵事务树。
       示例：pause 6（暂停事务#6，子事务不受影响）
@@ -1080,6 +1083,8 @@ class TaskTool(Tool):
             "context",
             "checklist",
             "report",
+            # 事务#4367：msg 带内容参数时为「回复根消息」，内容经 --file 传递
+            "msg",
         }
 
         # 内容型子命令的选项定义（事务#1998）：
@@ -1105,6 +1110,10 @@ class TaskTool(Tool):
         elif subcmd == "info":
             # 事务#2089：--sender 由工具自动注入（事务#N），需从内容中分离后剥离
             value_flags = ("--file", "--sender") + _range_value_flags
+        elif subcmd == "msg":
+            # 事务#4367：msg 回复根消息时 --sender 由工具自动注入（事务#N），
+            # --timeout 为回复的尾部选项；均需从内容中分离（nest/workdir 由链首继承，不传）
+            value_flags = ("--file", "--sender", "--timeout") + _range_value_flags
         elif subcmd == "context":
             # context 的 --search/-s 正则搜索（事务#3725）：须从内容中分离为选项，
             # 否则会被当作新上下文内容经 --file 写入（覆盖真实上下文）
@@ -1119,14 +1128,27 @@ class TaskTool(Tool):
                 logger.info(f"[task工具] 从内容中分离出尾部选项: {' '.join(option_tokens)}")
 
             # 事务#2089：info 注入时发送者由系统自动标识（剥离LLM传入的--sender）
+            # 事务#4367：msg 回复根消息时同样自动标识发送者；msg 只读查看（无正文、无--file）
+            # 不注入发送者——bin/task 的 msg 子命令仅在真正回复时解析 --sender 相关语义。
+            # 注意：此时正文首段可能还是事务ID（"5 已完成"），判定前先剥离
             info_sender_args: list[str] = []
-            if subcmd == "info":
+            if subcmd == "msg":
+                _body = content.split(maxsplit=1)
+                if _body and _body[0].isdigit():
+                    # 首段是事务ID，正文是其后的剩余部分（与下方 ID 分离逻辑一致）
+                    _body_rest = _body[1] if len(_body) > 1 else ""
+                else:
+                    _body_rest = content
+                msg_is_send = bool(_body_rest) or "--file" in option_tokens
+            else:
+                msg_is_send = False
+            if subcmd == "info" or msg_is_send:
                 from peng.tools.message import _pop_option_pairs
 
                 option_tokens, removed_sender = _pop_option_pairs(option_tokens, ("--sender",))
                 if removed_sender:
                     logger.warning(
-                        f"[task工具] info已剥离LLM传入的 --sender: {' '.join(removed_sender)}"
+                        f"[task工具] {subcmd}已剥离LLM传入的 --sender: {' '.join(removed_sender)}"
                     )
                 ctx_task_id = self.get_context("task_id")
                 if ctx_task_id:
