@@ -603,6 +603,12 @@ class MessageHistory:
         # 保留最近8条）。供compact工具定位"上一轮迭代"（最近一批工具结果所在迭代），
         # 禁止跨多个迭代清理，只修改上下文尾部区域以保护前缀缓存
         self._iteration_marks: list[int] = []
+        # 🔧 事务#4368（风主#17805）：history 累计迭代次数（每次 mark_iteration_start +1，
+        # 不截断；与只留最近8条的 _iteration_marks 不同）。总迭代数 < llm.
+        # compact_free_window_iterations（默认16）时 compact 工具不限制远迭代的 id
+        # （_compact_window_unlimited）。随 to_context/from_str 持久化，resume 后不丢；
+        # clear/reset_messages_keep_stats 清零。
+        self._total_iterations: int = 0
         # 🔧 事务#3328修复：标记history是否从task.context恢复（resume）。
         # engine.run_stream据此判断fresh start是否需注入任务上下文/消息链——
         # on模式_prepare_prompt已把系统提示词注入_messages[0]，原len(_messages)==0
@@ -673,6 +679,8 @@ class MessageHistory:
         self._iteration_marks.append(len(self._messages))
         if len(self._iteration_marks) > 8:
             self._iteration_marks = self._iteration_marks[-8:]
+        # 🔧 事务#4368：累计迭代次数（不截断），供 compact 窗口放宽判定
+        self._total_iterations += 1
 
     def add_user(self, content: Any, merge: bool = True, *, add_timestamp: bool = True) -> None:
         """添加用户消息
@@ -883,7 +891,41 @@ class MessageHistory:
             n = 3
         return max(1, n)
 
-    def get_compact_window(self, n: int | None = None) -> tuple[int, int] | None:
+    def _compact_free_window_iterations(self) -> int:
+        """compact 不限制远迭代的总迭代数阈值（llm.compact_free_window_iterations，默认16）
+
+        🔧 事务#4368（风主#17805）：history 总迭代次数小于该值时，compact 按id/ts精简
+        放开迭代窗口起点限制。peng.json llm 内可调；非法值回退16；<0钳制0（等价关闭）。
+
+        Returns:
+            阈值（迭代次数）
+        """
+        try:
+            n = int(
+                getattr(
+                    load_config().llm, "compact_free_window_iterations", 16
+                )
+            )
+        except Exception:
+            n = 16
+        return max(0, n)
+
+    def _compact_window_unlimited(self) -> bool:
+        """当前是否放开 compact 迭代窗口起点限制（事务#4368）
+
+        history 总迭代次数 < llm.compact_free_window_iterations 时为真：事务早期上下文短、
+        前缀缓存价值低，而模型刚读过的远迭代长结果往往正是要精简的对象，3批窗口在早期
+        会频繁误拦。放开后窗口起点覆盖全部历史迭代；当前迭代终点边界不变（当前迭代的
+        工具结果模型尚未见过，仍不可精简）。
+
+        Returns:
+            True=不限制远迭代（窗口起点钳制到历史开头）
+        """
+        return self._total_iterations < self._compact_free_window_iterations()
+
+    def get_compact_window(
+        self, n: int | None = None, *, unlimited: bool = False
+    ) -> tuple[int, int] | None:
         """获取compact可精简窗口的消息索引范围 [start, end)（事务#2114；事务#2521放宽为最近N批迭代）
 
         end = 最后一次mark（当前迭代的消息——含正在执行的工具批次——全部在其后，
@@ -901,6 +943,15 @@ class MessageHistory:
         （实测一批7条结果时N=3只剩最后一批），违背"最近N次迭代"语义。现按mark
         划分的迭代区间倒序扫描，数到第N个含 tool 消息的区间为止。
 
+        🔧 事务#4368（风主#17805）：unlimited=True 时不限制远迭代——start 钳制到 0，
+        覆盖全部历史迭代（调用方按 _compact_window_unlimited 决定：history 总迭代数
+        < llm.compact_free_window_iterations，默认16）。end 不变：当前迭代的结果模型
+        尚未见过，仍不可精简。无工具结果时仍返回 None。
+
+        Args:
+            n: 窗口包含的最近工具迭代批次数（None=读配置 llm.compact_window_iterations）
+            unlimited: True=放开起点限制，覆盖全部历史迭代（终点边界不变）
+
         Returns:
             (start, end)：可精简的消息索引范围（已按当前消息数钳制）；
             None：无迭代边界或历史中尚无工具结果
@@ -910,6 +961,11 @@ class MessageHistory:
         end = min(self._iteration_marks[-1], len(self._messages))
         if end <= 0:
             return None
+        # 🔧 事务#4368：不限制远迭代——起点钳制到历史开头，终点（当前迭代边界）不变
+        if unlimited:
+            if not any(m.get("role") == "tool" for m in self._messages[:end]):
+                return None  # 历史中尚无工具结果
+            return (0, end)
         if n is None:
             n = self._compact_window_iterations()
         # 当前迭代之前的各迭代起点（递增），倒序逐区间检查是否含 tool 消息
@@ -941,6 +997,7 @@ class MessageHistory:
         # 或被空转挤出——不放开远古历史（破坏前缀缓存保护），需模型加 force
         return (prev_marks[0], end)
 
+
     def compact_by_id(self, compact_id: str, replace: str, force: bool = False) -> tuple[bool, str]:
         """按id精简最近N批迭代内的工具返回结果（事务#2114；事务#2521窗口放宽为N批）
 
@@ -956,6 +1013,10 @@ class MessageHistory:
         结论、会误导当前判断的信息），确有风险时强制精简，代价是该位置之后的
         上下文前缀缓存失效。force 不放开的两条边界不变：当前迭代的工具结果
         （模型尚未见过，id只能是猜的）与 compact 自身结果（防假目标）。
+
+        🔧 事务#4368（风主#17805）：history 总迭代数 < llm.compact_free_window_iterations
+        （默认16）时不限制远迭代的 id——窗口起点放开到历史开头（_compact_window_unlimited），
+        远迭代结果无需 force 即可精简；终点边界（当前迭代）不变。
 
         Args:
             compact_id: 4位数字ID（来自工具结果末尾compact提示中的 "id xxxx"）
@@ -1003,7 +1064,9 @@ class MessageHistory:
         n_eff = self._compact_window_iterations()
         if target_len - len(replace) > self._COMPACT_BIG_SAVINGS_CHARS:
             n_eff = max(n_eff, self._COMPACT_BIG_SAVINGS_MAX_ITERATIONS)
-        window = self.get_compact_window(n_eff)
+        # 🔧 事务#4368：总迭代数不足阈值时不限制远迭代（起点放开到历史开头，终点不变）
+        unlimited = self._compact_window_unlimited()
+        window = self.get_compact_window(n_eff, unlimited=unlimited)
         # 终点边界：当前迭代（最后一次mark之后）的工具结果模型尚未见过，force 也不放开；
         # 无mark时（无当前迭代概念）终点取历史末尾
         end = (
@@ -1196,7 +1259,9 @@ class MessageHistory:
         n_eff = self._compact_window_iterations()
         if target_len - len(replace) > self._COMPACT_BIG_SAVINGS_CHARS:
             n_eff = max(n_eff, self._COMPACT_BIG_SAVINGS_MAX_ITERATIONS)
-        window = self.get_compact_window(n_eff)
+        # 🔧 事务#4368：总迭代数不足阈值时不限制远迭代（起点放开到历史开头，终点不变）
+        unlimited = self._compact_window_unlimited()
+        window = self.get_compact_window(n_eff, unlimited=unlimited)
         offset = sum(1 for m in self._iteration_marks if m > target_idx)
         in_window = window is not None and window[0] <= target_idx < window[1]
         # 🔧 事务#3653：force 无限制（模型已见过的任意消息，含恢复的历史尚无窗口边界的情形）；
@@ -1710,6 +1775,8 @@ class MessageHistory:
             ),
             "_prompt_tokens": self._prompt_tokens,
             "_total_tokens_consumed": self._total_tokens_consumed,
+            # 🔧 事务#4368：累计迭代次数随上下文持久化（resume 后 compact 窗口放宽判定不丢）
+            "_total_iterations": self._total_iterations,
             "_total_cost": self._total_cost,
             "_total_input_hit_tokens": self._total_input_hit_tokens,
             "_total_input_miss_tokens": self._total_input_miss_tokens,
@@ -1726,6 +1793,12 @@ class MessageHistory:
                 messages = data.get("messages", [])
                 self._prompt_tokens = data.get("_prompt_tokens", 0)
                 self._total_tokens_consumed = data.get("_total_tokens_consumed", 0)
+                # 🔧 事务#4368：累计迭代次数（旧context无此字段→0；恢复的历史本就无迭代边界，
+                # 窗口起点本已钳制，总迭代数0时同样不限制远迭代，语义一致）
+                try:
+                    self._total_iterations = int(data.get("_total_iterations", 0))
+                except Exception:
+                    self._total_iterations = 0
                 self._total_cost = data.get("_total_cost", 0.0)
                 self._total_input_hit_tokens = data.get("_total_input_hit_tokens", 0)
                 self._total_input_miss_tokens = data.get("_total_input_miss_tokens", 0)
@@ -2145,7 +2218,12 @@ class MessageHistory:
         return self._last_usage
 
     def clear(self) -> None:
-        """清空历史"""
+        """清空历史
+
+        注意：不清零 _total_iterations（事务#4368）——from_api_format 恢复历史时
+        先调本方法再逐条重建，若在此清零会抹掉 from_str 刚恢复的累计迭代数。
+        真正的重启清零在 reset_messages_keep_stats（keep_context=False）。
+        """
         self._messages.clear()
         self._system_message = None
         # 迭代边界随之失效（事务#2114）
@@ -2167,6 +2245,8 @@ class MessageHistory:
         self._last_clear_thinking_est = None
         # 迭代边界随之失效（事务#2114）
         self._iteration_marks = []
+        # 🔧 事务#4368：历史清空重新开始，累计迭代数随之归零（compact 窗口放宽从头计）
+        self._total_iterations = 0
         self._restored_from_context = False  # 🔧 事务#3328：重启清空后非恢复态
         return self.to_context()
 
@@ -5822,6 +5902,9 @@ class ToolExecutionEngine:
         id 解析与 compact_by_id 一致：倒序取最后一条含 "id NNNN" marker 的非 compact 工具结果，
         仅当该 id 解析到的消息本身在窗口外且仍不低于 compact_hint_threshold 才列为候选
         （已精简/短结果不列）。
+        🔧 事务#4368：总迭代数 < llm.compact_free_window_iterations 时不限制远迭代
+        （_compact_window_unlimited），窗口起点放开到历史开头 → 无"窗口外"候选，不再误导
+        模型对无需 force 即可精简的结果使用 force。
 
         Returns:
             (候选表文本, 是否存在窗口外可精简目标)——后者 = 有候选，或窗口外存在带正文/思考的 assistant 输出
@@ -5830,7 +5913,9 @@ class ToolExecutionEngine:
         end = (
             min(history._iteration_marks[-1], len(msgs)) if history._iteration_marks else len(msgs)
         )
-        window = history.get_compact_window()
+        window = history.get_compact_window(
+            unlimited=history._compact_window_unlimited()
+        )
         outside_end = window[0] if window is not None else end
         threshold = max(self._get_compact_hint_threshold(), 1)
         resolved: dict[str, int] = {}

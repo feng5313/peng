@@ -402,6 +402,8 @@ class TestCompactUsageStats:
         from peng.llm.tool_engine import MessageHistory
 
         monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+        # 🔧 事务#4368：关闭"总迭代数<16不限制远迭代"放宽（本用例复现窗口拒绝，需成熟历史语义）
+        monkeypatch.setattr(MessageHistory, "_compact_window_unlimited", lambda self: False)
         h = MessageHistory()
         h.add_user("任务")
         h.mark_iteration_start()  # 迭代1（目标所在，N=1时在窗口外）

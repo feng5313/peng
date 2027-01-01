@@ -1750,6 +1750,13 @@ class LLMConfig(BaseModel):
     # 1=仅上一轮迭代（原始行为）；窗口覆盖模型视角最近N批工具结果所在迭代，
     # 中间无工具的空转迭代不顶掉批次；更早批次禁止精简（保护上下文前缀缓存）
     compact_window_iterations: int = 3
+    # 🔧 事务#4368（风主#17805）：history 总迭代次数小于此值时，compact 工具不限制远迭代
+    # 的 id（按 id / ts+part 精简均放开迭代窗口起点限制，覆盖全部历史迭代；当前迭代终点
+    # 边界不变）。peng.json llm 内可调；非法值回退 16，<0 钳制 0（等价关闭）。
+    # 设计依据：事务早期上下文短、前缀缓存价值低，而模型刚读过的远迭代长结果往往正是
+    # 要精简的对象；3 批窗口在早期会频繁误拦，逼模型改用 force（文案引导"仅限垃圾上下文"）
+    # 或放弃精简。总迭代数由 MessageHistory 持久化累计（resume 后不丢）。
+    compact_free_window_iterations: int = 16
     # 🔧 风主#17298：上下文精简提醒的触发/清除比例（compact_threshold 的倍数，peng.json llm 内可调）。
     # 达到 high 比例：提醒大模型 ①checklist 记录重要决策依据与结论 ②compact(clear_thinking=true) 清空历史思考；
     # 🔧 事务#3695：上下文回落到 low 比例以下即清除"已提醒"标记（无论通过何种精简：clear_thinking /

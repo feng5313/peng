@@ -440,6 +440,9 @@ class PengAgent:
     def reset(self) -> None:
         """重置Agent状态"""
         self.history.clear()
+        # 🔧 事务#4368：Agent 重置=全新开始，累计迭代数归零（compact 窗口放宽从头计；
+        # history.clear 因 from_api_format 恢复路径依赖不清零，由真正的重启方负责）
+        self.history._total_iterations = 0
         self._state = AgentState.IDLE
         # 🔧 事务#4035：历史清空后 MCP 摘要标记随之消失，重置 attach 状态使下次可重新启用
         mcp = getattr(self, "_mcp_manager", None)

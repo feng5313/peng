@@ -107,6 +107,17 @@ def make_engine(
     return engine
 
 
+def _pin_window(monkeypatch, n: int):
+    """钉死 compact 迭代窗口=N 且关闭事务#4368的"早期不限制远迭代"放宽
+
+    窗口拒绝类用例构造的历史只有几轮迭代，总迭代数 < compact_free_window_iterations
+    （默认16）时引擎本就不限制远迭代（无需 force），无法复现"窗口拦截"。本辅助把
+    _compact_window_unlimited 钉为 False，等价于"总迭代数已达阈值的成熟历史"。
+    """
+    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: n)
+    monkeypatch.setattr(MessageHistory, "_compact_window_unlimited", lambda self: False)
+
+
 def test_append_compact_hint_str_content():
     """str结果：超阈值追加提示（含唯一4位id），未超阈值原样返回"""
     engine = make_engine()
@@ -310,7 +321,7 @@ def test_compact_by_id_empty_replace_fallback():
 
 def test_compact_by_id_cross_iteration_blocked(monkeypatch):
     """N=1窗口（原始语义回归）：id在更早迭代中存在但不在上一轮窗口内"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = _make_history_with_compact_hint()
     # 第3轮迭代开始后，id 1234所在的迭代1已不在"上一轮"窗口（上一轮=迭代2）
     h.add_tool_result("c2", "compact", "已精简", add_timestamp=False)  # idx 4
@@ -597,7 +608,7 @@ def test_compact_no_false_target_on_legacy_error_message(monkeypatch):
     修复上线时存量会话中的历史遗留消息（跳过compact自身消息的深度防御兜底）。
     钉N=1保持"仅上一轮"窗口语义以复现事务#2520场景（窗口放宽后见N=3专项组）。
     """
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = MessageHistory()
     h.add_user("任务")
     # 迭代1：真实目标（带id 1234提示）在更早迭代
@@ -698,7 +709,7 @@ def test_compact_error_messages_use_hash_format(monkeypatch):
 
     钉N=1：跨迭代分支需要id存在于更早迭代（N=3宽窗口下该场景直接命中成功）。
     """
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = _make_history_with_compact_hint()
     # 未找到分支
     _, msg_not_found = h.compact_by_id("5678", "无用信息")
@@ -781,11 +792,13 @@ def _add_tool_batch(h: MessageHistory, call_id: str, compact_id: str):
     )
 
 
-def test_compact_window_last_3_iterations():
+def test_compact_window_last_3_iterations(monkeypatch):
     """N=3（默认/真实配置）：最近3批工具结果所在迭代可精简，第4批之外拦截
 
     复刻事务#2521风主令前实测痛点：隔1轮/隔2轮的结果曾被"禁止跨迭代清理"拦截。
+    🔧 事务#4368：钉为成熟历史（关闭早期不限制远迭代的放宽）以复现窗口拦截。
     """
+    _pin_window(monkeypatch, 3)
     h = MessageHistory()
     h.add_user("任务")
     _add_tool_batch(h, "b0", "1000")  # 迭代0（4批前，应拦截）
@@ -811,7 +824,7 @@ def test_compact_window_last_3_iterations():
 
 def test_compact_window_n1_only_last_batch(monkeypatch):
     """N=1（原始语义对照）：仅最近1批可精简，隔1批即拦截"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = MessageHistory()
     h.add_user("任务")
     _add_tool_batch(h, "b1", "1001")
@@ -830,11 +843,13 @@ def test_compact_window_n1_only_last_batch(monkeypatch):
     assert "不在最近1次迭代精简窗口内" in msg1
 
 
-def test_compact_window_idle_iterations_not_shifting():
+def test_compact_window_idle_iterations_not_shifting(monkeypatch):
     """N=3：中间无工具的空转迭代（空响应重试/纯文本轮）不顶掉批次
 
     推广事务#2114哲学：窗口按"最近N批工具结果"计，而非机械倒数N个mark。
+    🔧 事务#4368：钉为成熟历史（关闭早期不限制远迭代的放宽）以复现窗口拦截。
     """
+    _pin_window(monkeypatch, 3)
     h = MessageHistory()
     h.add_user("任务")
     _add_tool_batch(h, "b0", "1000")  # 迭代0（3批之外）
@@ -881,9 +896,12 @@ def test_compact_window_config_read_and_clamp(monkeypatch):
     assert MessageHistory()._compact_window_iterations() == 3
 
 
-def test_compact_window_marks_truncation_clamp():
+def test_compact_window_marks_truncation_clamp(monkeypatch):
     """第N批工具迭代早于保留的最早mark（marks仅留8条被空转挤掉）时，
-    窗口起点钳制到marks[0]，不失控覆盖远古历史"""
+    窗口起点钳制到marks[0]，不失控覆盖远古历史
+    🔧 事务#4368：钉为成熟历史（关闭早期不限制远迭代的放宽）以复现窗口拦截。
+    """
+    _pin_window(monkeypatch, 3)
     h = MessageHistory()
     h.add_user("任务")
     _add_tool_batch(h, "b1", "1001")  # 批次1（其mark将被挤出）
@@ -946,7 +964,7 @@ def _make_history_3_iterations_with_old_hint():
 
 def test_compact_by_id_force_cross_iteration(monkeypatch):
     """N=1窗口：同一目标不带force被拦截（错误提示可用force），带force无视窗口精简成功"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = _make_history_3_iterations_with_old_hint()
     orig = h._messages[2]["content"]
 
@@ -996,7 +1014,7 @@ def test_compact_by_id_force_excludes_current_iteration():
 
 def test_compact_by_id_force_still_skips_compact_results(monkeypatch):
     """force不放开compact自身结果排除：force成功消息含marker子串，同id重试不得命中（防假目标）"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = _make_history_3_iterations_with_old_hint()
     ok, msg = h.compact_by_id("1234", "摘要", force=True)
     assert ok is True
@@ -1023,7 +1041,7 @@ def test_compact_tool_force_param(monkeypatch):
     assert schema["required"] == []  # 🔧 事务#3653：id 与 ts 二选一；事务#3679：clear_thinking 模式无需 replace，由 execute 校验
     assert "force" in tool.description and "混淆判断风险" in tool.description
 
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     # 字符串"false"不得误触force（bool("false")为真）
     h0 = _make_history_3_iterations_with_old_hint()
     tool.set_context(history=h0, task_id=3653)

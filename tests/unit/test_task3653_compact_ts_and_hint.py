@@ -52,6 +52,17 @@ def _tc(call_id: str, name: str = "read") -> dict:
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}
 
 
+def _pin_window(monkeypatch, n: int):
+    """钉死 compact 迭代窗口=N 且关闭事务#4368的"早期不限制远迭代"放宽
+
+    窗口拒绝类用例构造的历史只有几轮迭代，总迭代数 < compact_free_window_iterations
+    （默认16）时引擎本就不限制远迭代（无需 force），无法复现"窗口拦截"。本辅助把
+    _compact_window_unlimited 钉为 False，等价于"总迭代数已达阈值的成熟历史"。
+    """
+    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: n)
+    monkeypatch.setattr(MessageHistory, "_compact_window_unlimited", lambda self: False)
+
+
 def _tcj(call_id: str, name: str, args_json: str) -> dict:
     """带指定 arguments JSON 的 tool_call"""
     tc = _tc(call_id, name)
@@ -188,7 +199,7 @@ def test_roundtrip_keeps_clean_format():
 
 def test_compact_window_counts_iterations_not_tool_messages(monkeypatch):
     """N=2：两批各3条并行tool结果，窗口应覆盖两个迭代，而非仅最后2条tool消息所在迭代"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 2)
+    _pin_window(monkeypatch, 2)
     h = MessageHistory()
     h.add_user("任务")
     for batch in ("a", "b"):
@@ -247,7 +258,7 @@ def _make_ts_history(with_current_user: bool = False) -> MessageHistory:
 
 def test_compact_by_ts_user_and_tool(monkeypatch):
     """N=1（窗口=迭代2）：user/tool 按可见 ts 精简，替换保留原时间戳"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = _make_ts_history()
     ok, msg = h.compact_by_ts(f"[{D} 10:00:11]", "tool", "内容已精简")  # 带方括号也可
     assert ok is True and h._messages[4]["content"] == f"[{D} 10:00:11] 内容已精简"
@@ -263,7 +274,7 @@ def test_compact_by_ts_user_and_tool(monkeypatch):
 
 def test_compact_by_ts_assistant_via_anchor(monkeypatch):
     """assistant 无可见时间戳：part=thinking/output 用该轮之后最近带时间戳消息的 ts（锚点）定位"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = _make_ts_history()
     # 迭代2：锚点=其工具结果 10:00:11（user 10:00:12 也可锚定同一轮）
     ok, msg = h.compact_by_ts(f"{D} 10:00:11", "output", "第二轮已精简")
@@ -286,7 +297,7 @@ def test_compact_by_ts_assistant_via_anchor(monkeypatch):
 
 def test_compact_by_ts_separate_thinking_and_no_thinking(monkeypatch):
     """分离存储的 thinking-only（紧邻 assistant 之前）经锚点 ts 定位；无思考轮 → 未找到"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = MessageHistory()
     h._messages = [
         {"role": "assistant", "reasoning_content": "独立思考", MessageHistory._THINKING_ONLY: True},
@@ -310,7 +321,7 @@ def test_compact_by_ts_separate_thinking_and_no_thinking(monkeypatch):
 
 def test_compact_by_ts_minute_precision_multiple_matches(monkeypatch):
     """分钟级 ts：匹配该分钟内任意秒，多个候选取最后一条并说明"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 3)
+    _pin_window(monkeypatch, 3)
     h = _make_ts_history()
     ok, msg = h.compact_by_ts(f"{D} 10:00:0", None, "x")  # 非法：秒须两位或缺省
     assert ok is False and "ts 格式" in msg
@@ -323,7 +334,7 @@ def test_compact_by_ts_minute_precision_multiple_matches(monkeypatch):
 
 def test_compact_by_ts_force_current_iteration_user(monkeypatch):
     """当前迭代注入的 user 消息（最后一次 mark 之后）：非 force 拒绝，force 可精简"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     h = _make_ts_history(with_current_user=True)
     ok, msg = h.compact_by_ts(f"{D} 10:00:21", "user", "x")
     assert ok is False and "不在最近1次迭代精简窗口内" in msg and "偏移0次迭代" in msg
@@ -334,7 +345,7 @@ def test_compact_by_ts_force_current_iteration_user(monkeypatch):
 
 def test_compact_by_ts_errors_and_multimodal(monkeypatch):
     """格式错误/部位非法/未找到报错；空 replace 回退占位；多模态 user 替换为纯文本（附件清除）"""
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 3)
+    _pin_window(monkeypatch, 3)
     h = _make_ts_history()
     ok, msg = h.compact_by_ts(f"{D}", "user", "x")
     assert ok is False and "ts 格式" in msg
@@ -360,9 +371,11 @@ def test_compact_by_ts_errors_and_multimodal(monkeypatch):
     assert ok is True and h._messages[7]["content"] == f"[{D} 10:00:30] 图片已精简"
 
 
-def test_force_on_restored_history_without_window():
+def test_force_on_restored_history_without_window(monkeypatch):
     """恢复的历史（无迭代边界/窗口为空）：非 force 报无窗口并提示 force；force 可精简；
-    id 模式下当前迭代（mark 之后）的结果 force 仍不可精简"""
+    id 模式下当前迭代（mark 之后）的结果 force 仍不可精简
+    🔧 事务#4368：钉为成熟历史（关闭早期放宽）——否则总迭代数<16时不限制远迭代，无窗口拒绝"""
+    monkeypatch.setattr(MessageHistory, "_compact_window_unlimited", lambda self: False)
     h = _make_ts_history()
     h._iteration_marks = []  # 恢复的历史尚无 mark
     ok, msg = h.compact_by_ts(f"{D} 10:00:12", "user", "x")
@@ -395,7 +408,7 @@ def test_force_on_restored_history_without_window():
 
 
 def test_compact_tool_ts_routing(monkeypatch):
-    monkeypatch.setattr(MessageHistory, "_compact_window_iterations", lambda self: 1)
+    _pin_window(monkeypatch, 1)
     tool = CompactTool()
     props = tool.parameters["properties"]
     assert props["part"]["enum"] == ["user", "thinking", "output", "tool"]
@@ -667,6 +680,9 @@ def test_compact_calls_after_last_hint_and_seed_state():
 def _make_check_engine(monkeypatch, threshold=320000):
     fake_om = types.SimpleNamespace(write_output=lambda **kw: None)
     monkeypatch.setattr("peng.llm.tool_engine.get_output_manager", lambda: fake_om)
+    # 🔧 事务#4368：提醒②候选表按"成熟历史"语义（关闭早期不限制远迭代的放宽）——
+    # 用例构造的历史只有几轮迭代，放宽后无"窗口外"候选，无法复现候选表/催促逻辑
+    monkeypatch.setattr(MessageHistory, "_compact_window_unlimited", lambda self: False)
     eng = object.__new__(ToolExecutionEngine)
     eng.llm = SimpleNamespace(thinking_type=None, provider_config=None)
     eng.task_manager = types.SimpleNamespace(get_task=lambda tid: {"content": "", "progress": 50})
