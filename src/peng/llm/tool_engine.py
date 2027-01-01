@@ -9186,19 +9186,38 @@ class ToolExecutionEngine:
         if not tool_calls:
             return []
 
-        # wait 调用延后到本批其他工具全部完成之后（按原顺序串行），结果按下标回填
+        # 🔧 事务#4482（refine1 §3.2-3）：同批重复工具调用去重——(tool_name, 规范化 args_json)
+        # 完全相同的调用只执行一次，其余下标回填同一结果（DualOutput 拷贝避免共享可变状态），
+        # 回显标注"[去重:与第 i 个调用相同]"。wait 工具不参与去重（等待语义不可合并）。
+        groups: dict[str, list[int]] = {}
         deferred: list[int] = []
-        tasks: list[asyncio.Future[str | DualOutput]] = []
         for idx, tc in enumerate(tool_calls):
-            name, _ = self._get_tool_call_name_and_args(tc)
+            name, args = self._get_tool_call_name_and_args(tc)
             if name == WAIT_TOOL_NAME:
                 deferred.append(idx)
-            else:
-                tasks.append(self._execute_tool(tc))
-        results: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
+                continue
+            key = name + "\x00" + json.dumps(args, sort_keys=True, ensure_ascii=False)
+            groups.setdefault(key, []).append(idx)
 
+        results: list[Any] = [None] * len(tool_calls)
+        tasks: list[asyncio.Future[str | DualOutput]] = []
+        group_order: list[tuple[str, list[int]]] = []
+        for key, idxs in groups.items():
+            tasks.append(self._execute_tool(tool_calls[idxs[0]]))
+            group_order.append((key, idxs))
+        gathered: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
+
+        for i, (key, idxs) in enumerate(group_order):
+            result = gathered[i]
+            results[idxs[0]] = result
+            if len(idxs) > 1:
+                first_no = idxs[0] + 1  # 标注用 1-based 序号
+                for dup_idx in idxs[1:]:
+                    results[dup_idx] = self._dedup_copy_result(result, first_no)
+
+        # wait 调用延后到本批其他工具全部完成之后（按原顺序串行），结果按下标回填
         for idx in deferred:
-            results.insert(idx, await self._execute_tool(tool_calls[idx]))
+            results[idx] = await self._execute_tool(tool_calls[idx])
 
         # 处理异常结果
         final_results: list[str | DualOutput] = []
@@ -9219,6 +9238,29 @@ class ToolExecutionEngine:
                 self._save_history(self._history)
 
         return final_results
+
+    @staticmethod
+    def _dedup_copy_result(result: Any, first_no: int) -> Any:
+        """🔧 事务#4482（refine1 §3.2-3）：去重回填时拷贝结果并标注"[去重:与第 first_no 个调用相同]"。
+
+        DualOutput 是可变 dataclass（attachments 为 list），必须拷贝避免共享可变状态；
+        Exception 结果原样回填（由后续循环转为错误消息），不标注。
+        """
+        annotation = f"\n[去重:与第 {first_no} 个调用相同]"
+        if isinstance(result, DualOutput):
+            from dataclasses import replace
+
+            return replace(
+                result,
+                summary=result.summary + annotation,
+                display=(result.display + annotation) if result.display else None,
+                attachments=(
+                    list(result.attachments) if result.attachments is not None else None
+                ),
+            )
+        if isinstance(result, str):
+            return result + annotation
+        return result
 
     def _check_line_edit_read_required(self, tool_args: dict) -> str | None:
         """检查 line_edit 操作前是否已 read 了同一文件的相关行号区域
