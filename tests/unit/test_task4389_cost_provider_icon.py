@@ -58,9 +58,7 @@ class TestFastContextMeta:
         assert _fast_context_meta(None) == {}
 
     def test_existing_fields_preserved(self):
-        m = _fast_context_meta(
-            _ctx(cost=2.0, _total_tokens_consumed=100, _total_output_tokens=20)
-        )
+        m = _fast_context_meta(_ctx(cost=2.0, _total_tokens_consumed=100, _total_output_tokens=20))
         assert m["total_cost"] == 2.0
         assert m["prompt_tokens"] == 5000
         assert m["total_tokens_consumed"] == 100
@@ -84,9 +82,7 @@ class _FakeConfig:
 
 
 def _patched(icons: dict[str, str]):
-    return patch(
-        "peng.config.loader.load_config", return_value=_FakeConfig(icons)
-    )
+    return patch("peng.config.loader.load_config", return_value=_FakeConfig(icons))
 
 
 class TestCostProviderIcon:
@@ -126,18 +122,14 @@ class TestCostProviderIcon:
 
     def test_config_error_returns_robot(self):
         meta = _fast_context_meta(_ctx(breakdown={"deepseek": {"cost": 1.0}}))
-        with patch(
-            "peng.config.loader.load_config", side_effect=RuntimeError("boom")
-        ) as _:
+        with patch("peng.config.loader.load_config", side_effect=RuntimeError("boom")) as _:
             assert _get_cost_provider_icon({}, meta) == "🤖"
 
     def test_malformed_breakdown_cost_falls_back(self):
         # breakdown 值不是 dict（脏数据），max 应抛错后回退 task.provider
         meta = {"cost_breakdown": {"bad": "oops"}}
         with _patched({"deepseek": "🐳"}) as _:
-            assert (
-                _get_cost_provider_icon({"provider": "deepseek"}, meta) == "🐳"
-            )
+            assert _get_cost_provider_icon({"provider": "deepseek"}, meta) == "🐳"
 
 
 # ==================== 3. 树文本渲染 ====================
@@ -164,7 +156,14 @@ class _FakeDB:
                 children_map.setdefault(p, []).append(n)
         lines: list[str] = []
         self._impl._build_tree_text_from_map(
-            nodes[0]["id"], 0, True, 80, lines, ANSI_COLORS if highlight else {}, task_map, children_map
+            nodes[0]["id"],
+            0,
+            True,
+            80,
+            lines,
+            ANSI_COLORS if highlight else {},
+            task_map,
+            children_map,
         )
         return "\n".join(lines)
 
@@ -193,8 +192,8 @@ class TestTreeTextIcon:
         ]
         with _patched({"deepseek": "🐳", "gemini": "🍀"}) as _:
             text = _ANSI.sub("", db.render(nodes, highlight=False))
-        assert "[🐳费用1.23元]" in text
-        assert "[🍀费用0.50元]" in text
+        assert "[🐳 费用1.23元]" in text
+        assert "[🍀 费用0.50元]" in text
         assert text.index("子事务#2") > text.index("根事务#1")
 
     def test_no_cost_no_icon(self):

@@ -162,7 +162,7 @@ def _get_cost_ansi(cost: float) -> str:
     """
     if cost <= 0:
         return ""
-    lo = 0.1   # 0.1元 → 绿
+    lo = 0.1  # 0.1元 → 绿
     hi = 10.0  # 10元 → 橙红
     ratio = (cost - lo) / (hi - lo) if cost > lo else 0.0
     ratio = min(max(ratio, 0.0), 1.0)
@@ -177,7 +177,7 @@ def _get_cost_html_color(cost: float) -> str:
     """根据费用返回RGB渐变HTML颜色码（绿→橙红线性插值）。"""
     if cost <= 0:
         return "#3fb950"
-    lo = 0.1   # 0.1元 → 绿
+    lo = 0.1  # 0.1元 → 绿
     hi = 10.0  # 10元 → 橙红
     ratio = (cost - lo) / (hi - lo) if cost > lo else 0.0
     ratio = min(max(ratio, 0.0), 1.0)
@@ -201,7 +201,7 @@ def _get_consumption_ansi(total_tokens: int) -> str:
     if total_tokens <= 0:
         return ""
     # 渐变区间
-    lo = 100_000   # 100K → 蓝
+    lo = 100_000  # 100K → 蓝
     hi = 2_000_000  # 2M → 紫
     ratio = (total_tokens - lo) / (hi - lo) if total_tokens > lo else 0.0
     ratio = min(max(ratio, 0.0), 1.0)
@@ -1477,9 +1477,7 @@ class TaskDatabase(metaclass=MetaSingleton):
 
         return deleted
 
-    def delete_task_recursive(
-        self, task_id: int, force=False, _delete_message=True
-    ) -> int:
+    def delete_task_recursive(self, task_id: int, force=False, _delete_message=True) -> int:
         """
         递归删除事务及其所有子事务，同时递归删除对应的根消息
 
@@ -1516,9 +1514,7 @@ class TaskDatabase(metaclass=MetaSingleton):
                     from peng.message.database import MessageDatabase
 
                     msg_db = MessageDatabase()
-                    msg_deleted = msg_db.delete_message_recursive(
-                        message_id, force=force
-                    )
+                    msg_deleted = msg_db.delete_message_recursive(message_id, force=force)
                     if msg_deleted:
                         logger.info(
                             f"[delete_task_recursive] 事务#{task_id} 关联消息#{message_id} 已删除 {msg_deleted} 条"
@@ -1693,9 +1689,7 @@ class TaskDatabase(metaclass=MetaSingleton):
             cursor = conn.execute(sql, params)
             return [dict(row) for row in cursor.fetchall()]
 
-    def get_root_tasks_message_status(
-        self, include_archived: bool = True
-    ) -> list[dict[str, Any]]:
+    def get_root_tasks_message_status(self, include_archived: bool = True) -> list[dict[str, Any]]:
         """
         批量获取所有根事务及其关联消息的归档状态（高性能版本）。
 
@@ -1738,9 +1732,7 @@ class TaskDatabase(metaclass=MetaSingleton):
             result.append(d)
         return result
 
-    def get_subtree_batch(
-        self, root_ids: list[int]
-    ) -> dict[int, list[dict[str, Any]]]:
+    def get_subtree_batch(self, root_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
         """
         批量获取多个事务树的全部节点（高性能版本）。
 
@@ -1783,9 +1775,7 @@ class TaskDatabase(metaclass=MetaSingleton):
                 # 该事务可能没有 root_id 字段或 root_id 是自己
                 # 需要单独查询
                 with self._get_connection() as conn:
-                    cursor = conn.execute(
-                        "SELECT * FROM tasks WHERE id = %s", (rid,)
-                    )
+                    cursor = conn.execute("SELECT * FROM tasks WHERE id = %s", (rid,))
                     row = cursor.fetchone()
                     if row:
                         result[rid] = [dict(row)]
@@ -3392,9 +3382,7 @@ class TaskDatabase(metaclass=MetaSingleton):
 
         with self._get_connection() as conn:
             # SELECT ... FOR UPDATE 锁定行，防止并发修改
-            cursor = conn.execute(
-                "SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,)
-            )
+            cursor = conn.execute("SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
             row = cursor.fetchone()
             if not row:
                 return False
@@ -3438,9 +3426,7 @@ class TaskDatabase(metaclass=MetaSingleton):
                 )
 
             new_value = serialize_info_list(info_list)
-            conn.execute(
-                "UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id)
-            )
+            conn.execute("UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id))
 
         # 通知 WebUI
         self._notify_webui("updated", task_id, {"info": new_value})
@@ -3519,9 +3505,7 @@ class TaskDatabase(metaclass=MetaSingleton):
 
         with self._get_connection() as conn:
             # SELECT ... FOR UPDATE 锁定行，防止并发修改
-            cursor = conn.execute(
-                "SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,)
-            )
+            cursor = conn.execute("SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
             row = cursor.fetchone()
             if not row:
                 return False
@@ -3546,9 +3530,7 @@ class TaskDatabase(metaclass=MetaSingleton):
                     return False
 
             new_value = serialize_info_list(info_list)
-            conn.execute(
-                "UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id)
-            )
+            conn.execute("UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id))
 
         # 通知 WebUI
         self._notify_webui("updated", task_id, {"info": new_value})
@@ -3582,9 +3564,7 @@ class TaskDatabase(metaclass=MetaSingleton):
             return True
 
         with self._get_connection() as conn:
-            cursor = conn.execute(
-                "SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,)
-            )
+            cursor = conn.execute("SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
             row = cursor.fetchone()
             if not row:
                 return False
@@ -3614,7 +3594,11 @@ class TaskDatabase(metaclass=MetaSingleton):
                 if entry_id > 0 and entry_id in target_ids:
                     entry["read"] = read
                     marked += 1
-                elif entry_id == 0 and entry.get("content") in target_contents and not entry.get("read"):
+                elif (
+                    entry_id == 0
+                    and entry.get("content") in target_contents
+                    and not entry.get("read")
+                ):
                     # 无id旧数据：按内容匹配（仅未读项，避免误改历史已读同内容项）
                     entry["read"] = read
                     marked += 1
@@ -3623,9 +3607,7 @@ class TaskDatabase(metaclass=MetaSingleton):
                 return True  # 无匹配项（可能已被并发标记），无需写回
 
             new_value = serialize_info_list(info_list)
-            conn.execute(
-                "UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id)
-            )
+            conn.execute("UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id))
 
         # 通知 WebUI
         self._notify_webui("updated", task_id, {"info": new_value})
@@ -3649,9 +3631,7 @@ class TaskDatabase(metaclass=MetaSingleton):
         from peng.task.info import parse_info_to_list_with_status, serialize_info_list
 
         with self._get_connection() as conn:
-            cursor = conn.execute(
-                "SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,)
-            )
+            cursor = conn.execute("SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
             row = cursor.fetchone()
             if not row:
                 return {}
@@ -3664,9 +3644,7 @@ class TaskDatabase(metaclass=MetaSingleton):
 
             removed_item = info_list.pop(index)
             new_value = serialize_info_list(info_list)
-            conn.execute(
-                "UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id)
-            )
+            conn.execute("UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id))
 
         self._notify_webui("updated", task_id, {"info": new_value})
         return removed_item
@@ -3686,9 +3664,7 @@ class TaskDatabase(metaclass=MetaSingleton):
         from peng.task.info import parse_info_to_list_with_status, serialize_info_list
 
         with self._get_connection() as conn:
-            cursor = conn.execute(
-                "SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,)
-            )
+            cursor = conn.execute("SELECT info FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
             row = cursor.fetchone()
             if not row:
                 return None
@@ -3701,9 +3677,7 @@ class TaskDatabase(metaclass=MetaSingleton):
 
             info_list[index]["read"] = read
             new_value = serialize_info_list(info_list)
-            conn.execute(
-                "UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id)
-            )
+            conn.execute("UPDATE tasks SET info = %s WHERE id = %s", (new_value, task_id))
 
         self._notify_webui("updated", task_id, {"info": new_value})
         return True
@@ -3805,7 +3779,7 @@ class TaskDatabase(metaclass=MetaSingleton):
             if cost > 0:
                 cost_color = _get_cost_ansi(cost)
                 icon = _get_cost_provider_icon(task, meta)
-                context_info += f" [{cost_color}{icon}费用{cost:.2f}元{R}]"
+                context_info += f" [{cost_color}{icon} 费用{cost:.2f}元{R}]"
 
         line = f"{prefix}{task_label} [{status_text}]{context_info} {content}"
         lines.append(line)
@@ -3937,7 +3911,7 @@ class TaskDatabase(metaclass=MetaSingleton):
             if cost > 0:
                 cost_color = _get_cost_ansi(cost)
                 icon = _get_cost_provider_icon(task, meta)
-                context_info += f" [{cost_color}{icon}费用{cost:.2f}元{R}]"
+                context_info += f" [{cost_color}{icon} 费用{cost:.2f}元{R}]"
 
         line = f"{prefix}{task_label} [{status_text}]{context_info} {content}"
         lines.append(line)

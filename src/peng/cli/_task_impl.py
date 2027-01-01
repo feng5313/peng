@@ -553,7 +553,7 @@ def print_tree_recursive(
 
         _cost_c = _gc_ansi(_cost)
         _icon = _get_cost_provider_icon(task, meta)
-        cost_info = f" [{_cost_c}{_icon}费用{_cost:.2f}元{Colors.RESET}]"
+        cost_info = f" [{_cost_c}{_icon} 费用{_cost:.2f}元{Colors.RESET}]"
     if tokens > 2000 and status in ["running", "paused"]:
         color = get_context_color(tokens, task.get("provider", ""))
         is_danger = color == "context_red"
@@ -1159,7 +1159,6 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
     if not call_meta:
         return []
 
-
     stats: list[dict] = []
     seen: set[str] = set()
     for msg in messages:
@@ -1172,12 +1171,22 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
         m = _COMPACT_OK_RE.search(content)
         if m:
             # 成功消息的实际寻址方式即工具真实执行方式，优先于调用参数
-            ok_stat = {"id": m.group(1), "mode": "id", "orig": int(m.group(2)), "new": int(m.group(3))}
+            ok_stat = {
+                "id": m.group(1),
+                "mode": "id",
+                "orig": int(m.group(2)),
+                "new": int(m.group(3)),
+            }
         else:
             # 🔧 事务#3653：ts+part 寻址的成功消息
             tm = _COMPACT_OK_TS_RE.search(content)
             if tm:
-                ok_stat = {"id": tm.group(1), "mode": "ts", "orig": int(tm.group(3)), "new": int(tm.group(4))}
+                ok_stat = {
+                    "id": tm.group(1),
+                    "mode": "ts",
+                    "orig": int(tm.group(3)),
+                    "new": int(tm.group(4)),
+                }
             else:
                 # 🔧 事务#3679：clear_thinking 清空全部历史思考的成功消息（清空条数不展示，orig=清空字符数）
                 cm = _COMPACT_OK_CLEAR_RE.search(content)
@@ -1191,7 +1200,13 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
                     }
                 elif _COMPACT_NOOP_CLEAR_RE.search(content):
                     # 🔧 事务#3679（风主#17314）：clear_thinking 时历史已无思考 → 空操作，计为成功（0 字符）
-                    ok_stat = {"id": "clear_thinking", "mode": "clear_thinking", "orig": 0, "new": 0, "noop": True}
+                    ok_stat = {
+                        "id": "clear_thinking",
+                        "mode": "clear_thinking",
+                        "orig": 0,
+                        "new": 0,
+                        "noop": True,
+                    }
                 else:
                     ok_stat = None
         if ok_stat:
@@ -1241,7 +1256,6 @@ def _compact_usage_stats(messages: list[Any]) -> list[dict]:
                 }
             )
     return stats
-
 
 
 # compact失败原因分类正则（事务#3214）：从错误消息文本提取原因/偏移/未compact字符数
@@ -1296,7 +1310,9 @@ _EST_OTHER_CHARS_PER_TOKEN = 3.5
 def _est_text_tokens(text: str) -> float:
     """估算文本 token 数（中英文分权重，事务#3677）"""
     cjk_chars = len(text) - len(_EST_CJK_RE.sub("", text))
-    return cjk_chars * _EST_CJK_TOKENS_PER_CHAR + (len(text) - cjk_chars) / _EST_OTHER_CHARS_PER_TOKEN
+    return (
+        cjk_chars * _EST_CJK_TOKENS_PER_CHAR + (len(text) - cjk_chars) / _EST_OTHER_CHARS_PER_TOKEN
+    )
 
 
 def _provider_keeps_thinking(provider_name: str | None) -> bool:
@@ -1333,7 +1349,9 @@ def _context_thinking_ratio(messages: list) -> int | None:
     """
     total = 0.0
     thinking = 0.0
-    part_tokens: int | None = None  # 多模态附件固定 token（懒导入，避免 CLI/WebUI 进程加载 tool_engine）
+    part_tokens: int | None = (
+        None  # 多模态附件固定 token（懒导入，避免 CLI/WebUI 进程加载 tool_engine）
+    )
 
     def _walk(obj: Any, in_thinking: bool) -> None:
         nonlocal total, thinking
@@ -1415,9 +1433,9 @@ def _compact_stats_section_html(compact_stats: list[dict]) -> str:
         chars_fmt = "{:,}" if ok_items else "-"  # 无成功调用时字符列显示 "-"
         rows.append(
             f"<tr><th>{_h(_COMPACT_MODE_LABELS[mode])}</th>"
-            f'<td {num_cell}>{len(items)}</td><td {num_cell}>{n_ok}{note}</td>'
-            f'<td {num_cell}>{len(items) - n_ok}</td><td {num_cell}>{chars_fmt.format(orig)}</td>'
-            f'<td {num_cell}>{chars_fmt.format(new)}</td><td {num_cell}>{chars_fmt.format(orig - new)}</td></tr>'
+            f"<td {num_cell}>{len(items)}</td><td {num_cell}>{n_ok}{note}</td>"
+            f"<td {num_cell}>{len(items) - n_ok}</td><td {num_cell}>{chars_fmt.format(orig)}</td>"
+            f"<td {num_cell}>{chars_fmt.format(new)}</td><td {num_cell}>{chars_fmt.format(orig - new)}</td></tr>"
         )
         tot_n += len(items)
         tot_ok += n_ok
@@ -1429,8 +1447,8 @@ def _compact_stats_section_html(compact_stats: list[dict]) -> str:
         "<th>精简前字符</th><th>精简后字符</th><th>节省字符</th></tr>"
         + "".join(rows)
         + f"<tr><th>合计</th><td {num_cell}>{tot_n}</td><td {num_cell}>{tot_ok}</td>"
-        f'<td {num_cell}>{tot_n - tot_ok}</td><td {num_cell}>{_num(tot_orig)}</td>'
-        f'<td {num_cell}>{_num(tot_new)}</td><td {num_cell}>{_num(tot_orig - tot_new)}</td></tr></table>'
+        f"<td {num_cell}>{tot_n - tot_ok}</td><td {num_cell}>{_num(tot_orig)}</td>"
+        f"<td {num_cell}>{_num(tot_new)}</td><td {num_cell}>{_num(tot_orig - tot_new)}</td></tr></table>"
     )
 
     # ② 失败原因汇总（事务#3214）
@@ -1465,7 +1483,6 @@ def _compact_stats_section_html(compact_stats: list[dict]) -> str:
     if clear_n:
         summary += f"；其中 clear_thinking {clear_n} 次"
     return _section_html(f"🧹 compact使用统计 ({summary})", html)
-
 
 
 def render_task_detail_html(
@@ -1585,7 +1602,7 @@ def render_task_detail_html(
 
         _icon = _get_cost_provider_icon(task, _fast_context_meta(_ctx_str)) or "🤖"
         title_spans.append(
-            f'<span style="color:{_cost_html_color};font-weight:bold;">[{_icon}费用{_cost:.2f}元]</span>'
+            f'<span style="color:{_cost_html_color};font-weight:bold;">[{_icon} 费用{_cost:.2f}元]</span>'
             f'<span style="font-size:0.8em;color:#8b949e;">[输入命中缓存{_fmt_m(_usage["input_hit"])} ({_price_hit}元/M) 未命中{_fmt_m(_usage["input_miss"])} ({_price_miss}元/M) 输出{_fmt_m(_usage["output"])} ({_price_out}元/M)]</span>'
         )
     parts.append(f'<div class="task-title">{"&nbsp; ".join(title_spans)}</div>')
@@ -2503,7 +2520,7 @@ def cmd_new(args):
     if not content:
         print(f"{Colors.RED}❌ 请提供新事务的需求描述{Colors.RESET}")
         print('用法：task new "需求描述" [选项]，或直接 task "需求描述"')
-        print('选项：--file FILE / --timeout 秒 / --nest NAME / --workdir DIR / --from / --to')
+        print("选项：--file FILE / --timeout 秒 / --nest NAME / --workdir DIR / --from / --to")
         return 1
     content = get_text_from_args(content)
 
@@ -2524,7 +2541,11 @@ def cmd_new(args):
 
         nest = get_self_nest_name()
         if not nest:
-            from peng.cli.remote import is_local_service_running, get_default_nest_name, is_default_nest_local
+            from peng.cli.remote import (
+                is_local_service_running,
+                get_default_nest_name,
+                is_default_nest_local,
+            )
 
             if is_local_service_running():
                 nest = "local"
@@ -2545,10 +2566,7 @@ def cmd_new(args):
         return 1
 
     msg_id = msg["id"]
-    print(
-        f"{Colors.GREEN}✅ 已发布新根消息 #{msg_id} [{msg.get('timestamp', '')}]"
-        f"{Colors.RESET}"
-    )
+    print(f"{Colors.GREEN}✅ 已发布新根消息 #{msg_id} [{msg.get('timestamp', '')}]{Colors.RESET}")
 
     # 轮询等待 inbox_monitor 创建根事务（check_interval 默认1秒）
     wait_deadline = _time.time() + 30
@@ -2628,7 +2646,11 @@ def _context_message_search_units(messages: list) -> list[tuple[int, str, str]]:
                 units.append((idx, "assistant(thinking)", line))
         for tool_call in msg.get("tool_calls") or []:
             units.append(
-                (idx, "assistant(tool_calls)", json.dumps(_decode_tool_call_for_search(tool_call), ensure_ascii=False))
+                (
+                    idx,
+                    "assistant(tool_calls)",
+                    json.dumps(_decode_tool_call_for_search(tool_call), ensure_ascii=False),
+                )
             )
     return units
 
@@ -2696,10 +2718,14 @@ def _cmd_context_search(args):
         print(f"{Colors.YELLOW}⚠️ 无匹配内容显示{Colors.RESET}")
         return 0
     if len(selected) < len(matched):
-        print(f"{Colors.BOLD}显示范围: 匹配行 {len(selected)} 行（下标为 context.messages 数组下标，从0开始）{Colors.RESET}")
+        print(
+            f"{Colors.BOLD}显示范围: 匹配行 {len(selected)} 行（下标为 context.messages 数组下标，从0开始）{Colors.RESET}"
+        )
 
     for idx, role, line in selected:
-        text = highlight_matches(clip_search_line(line, pattern), pattern, Colors.MAGENTA, Colors.RESET)
+        text = highlight_matches(
+            clip_search_line(line, pattern), pattern, Colors.MAGENTA, Colors.RESET
+        )
         print(f"{Colors.WHITE}#{idx:<5}{Colors.RESET} {role:<24} {text}")
     return 0
 
@@ -2783,6 +2809,7 @@ def cmd_pause(args):
         all_task_ids = [args.id]
 
         if getattr(args, "recursive", False):
+
             def collect_recursive(task_id: int):
                 children = tm.get_children(task_id)
                 for child in children:
@@ -2832,6 +2859,7 @@ def cmd_cancel(args):
         all_task_ids = [args.id]
 
         if getattr(args, "recursive", False):
+
             def collect_recursive(task_id: int):
                 children = tm.get_children(task_id)
                 for child in children:
@@ -2966,6 +2994,7 @@ def cmd_restart(args):
         # 默认仅重启自身；-r/--recursive 时递归重启所有子事务
         all_task_ids = [args.id]
         if getattr(args, "recursive", False):
+
             def _collect(task_id: int):
                 for child in tm.get_children(task_id):
                     all_task_ids.append(child["id"])
@@ -3013,6 +3042,7 @@ def cmd_resume(args):
         # 默认仅恢复自身；-r/--recursive 时递归恢复所有子事务
         all_task_ids = [args.id]
         if getattr(args, "recursive", False):
+
             def _collect(task_id: int):
                 for child in tm.get_children(task_id):
                     all_task_ids.append(child["id"])
@@ -4081,7 +4111,9 @@ def cmd_output(args):
         print(f"{Colors.BOLD}事务: {task_id}, 消息: {message_id}{Colors.RESET}")
         print(f"{Colors.BOLD}总行数: {total_lines}{Colors.RESET}")
         if pattern is not None:
-            print(f"{Colors.BOLD}🔍 搜索: {pattern.pattern}  → 匹配行数: {len(candidates)}{Colors.RESET}")
+            print(
+                f"{Colors.BOLD}🔍 搜索: {pattern.pattern}  → 匹配行数: {len(candidates)}{Colors.RESET}"
+            )
         return 0
 
     # 范围控制参数作用于候选行（--search 时即匹配行，同 grep | head/tail）
@@ -4094,7 +4126,11 @@ def cmd_output(args):
     if pattern is not None:
         print(f"{Colors.BOLD}🔍 搜索: {pattern.pattern}  → 匹配 {len(candidates)} 行{Colors.RESET}")
     if not selected:
-        print(f"{Colors.YELLOW}⚠️ 无匹配内容显示{Colors.RESET}" if pattern is not None else f"{Colors.YELLOW}⚠️ 无有效内容显示{Colors.RESET}")
+        print(
+            f"{Colors.YELLOW}⚠️ 无匹配内容显示{Colors.RESET}"
+            if pattern is not None
+            else f"{Colors.YELLOW}⚠️ 无有效内容显示{Colors.RESET}"
+        )
         return 0
     if pattern is not None:
         print(
@@ -4127,7 +4163,9 @@ def cmd_output(args):
         if parsed:
             timestamp, output_type, task_id_display, content = parsed
             if pattern is not None:
-                content = highlight_matches(clip_search_line(content, pattern), pattern, Colors.MAGENTA, Colors.RESET)
+                content = highlight_matches(
+                    clip_search_line(content, pattern), pattern, Colors.MAGENTA, Colors.RESET
+                )
             if args.verbose:
                 # verbose 模式：显示完整信息（含回滚ID标记）
                 print(
@@ -4140,7 +4178,9 @@ def cmd_output(args):
             # 无法解析的行，直接显示（仍尝试追加回滚ID+命令行标记）
             text = lines[i]
             if pattern is not None:
-                text = highlight_matches(clip_search_line(text, pattern), pattern, Colors.MAGENTA, Colors.RESET)
+                text = highlight_matches(
+                    clip_search_line(text, pattern), pattern, Colors.MAGENTA, Colors.RESET
+                )
             print(f"{line_num:<8}  {_annotate_rollback_ids(text)}")
 
     return 0
@@ -4680,7 +4720,9 @@ output/context 子命令的搜索参数:
     down_parser.set_defaults(func=cmd_down)
 
     # restart 命令
-    restart_parser = subparsers.add_parser("restart", help="重启事务（从步骤1开始，默认不联动子事务）")
+    restart_parser = subparsers.add_parser(
+        "restart", help="重启事务（从步骤1开始，默认不联动子事务）"
+    )
     restart_parser.add_argument("id", type=int, help="事务ID")
     restart_parser.add_argument("-f", "--force", action="store_true", help="强制重新启动")
     restart_parser.add_argument(
@@ -4689,7 +4731,9 @@ output/context 子命令的搜索参数:
     restart_parser.set_defaults(func=cmd_restart)
 
     # resume 命令
-    resume_parser = subparsers.add_parser("resume", help="恢复事务（从当前步骤继续，默认不联动子事务）")
+    resume_parser = subparsers.add_parser(
+        "resume", help="恢复事务（从当前步骤继续，默认不联动子事务）"
+    )
     resume_parser.add_argument("id", type=int, help="事务ID")
     resume_parser.add_argument(
         "-r", "--recursive", action="store_true", help="递归恢复整棵事务树（包括子事务）"
@@ -4711,7 +4755,9 @@ output/context 子命令的搜索参数:
     context_parser.set_defaults(func=cmd_context)
 
     # rules 命令（事务#3328：查看事务系统提示词）
-    rules_parser = subparsers.add_parser("rules", help="显示事务的系统提示词（context的system或user第一条）")
+    rules_parser = subparsers.add_parser(
+        "rules", help="显示事务的系统提示词（context的system或user第一条）"
+    )
     rules_parser.add_argument("id", type=int, help="事务ID")
     rules_parser.set_defaults(func=cmd_rules)
 

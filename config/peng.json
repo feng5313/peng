@@ -109,7 +109,13 @@
     "max_concurrent": 5,
     "small_model_max_concurrent": 200,
     "small_model_thinking": "auto",
-    "cache_control": {"enabled": false, "providers": [], "marker": {"type": "ephemeral"}},
+    "cache_control": {
+      "enabled": false,
+      "providers": [],
+      "marker": {
+        "type": "ephemeral"
+      }
+    },
     "pua_threshold": 16,
     "max_announced_continues": 4,
     "default_cooldown": 60,
