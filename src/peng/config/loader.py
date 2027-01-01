@@ -1392,6 +1392,9 @@ class ProviderConfig(BaseModel):
     small_model: str = ""
     max_tokens: int | None = None  # 最大输出token数，None时使用全局配置
     thinking_mode: str = "auto"  # auto, enabled, disabled, low, high, max
+    # 🔧 事务#4481 §5.8-1：缓存标记 provider 类型（anthropic_like/bedrock/
+    # openai_compatible），空=不参与显式缓存标记（llm.cache_control.enabled 总开关下生效）
+    cache_type: str = ""
     thinking_dead_loop_threshold: int | None = None  # 思考死循环检测阈值，None时使用全局配置
     content_dead_loop_threshold: int | None = None  # 内容死循环检测阈值，None时使用全局配置
     thinking_type: str | None = None  # "thinking" | "chat_template_kwargs" | None（None=自动检测）

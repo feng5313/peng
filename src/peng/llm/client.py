@@ -10,6 +10,7 @@ LLM 客户端
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import queue
 import re
@@ -146,6 +147,97 @@ def resolve_small_model_thinking(
     except Exception as e:  # noqa: BLE001 - 读取失败不阻断请求
         logger.debug(f"[LLM Client] 读取模板 thinking 失败(忽略): {e}")
         return None
+
+
+# 🔧 事务#4481 §5.8-1：显式缓存标记——provider 类型 → 标记字段名
+# （refine1 §5.1：anthropic/openrouter→cacheControl、bedrock→cachePoint、
+#  openaiCompatible→cache_control；anthropic/bedrock 消息级，其余 content 级）
+_CACHE_MARKER_FIELDS = {
+    "anthropic_like": "cache_control",
+    "bedrock": "cachePoint",
+    "openai_compatible": "cache_control",
+}
+# 进程内记忆：拒绝缓存标记的 provider 类型（4xx 且响应体点名标记字段）
+_cache_control_blocked: set[str] = set()
+
+
+def apply_cache_control(
+    messages: list[dict[str, Any]],
+    provider_type: str,
+    cache_cfg: dict[str, Any] | None,
+    system_prompt_as_user: bool = False,
+) -> list[dict[str, Any]]:
+    """事务#4481 §5.8-1：按 provider 类型注入显式缓存标记（纯函数，可单测）。
+
+    - 默认 disabled（cache_cfg 为空或 enabled=false）或 provider 类型不在
+      providers 列表 → 原样返回 messages（对现有行为零影响，返回同一对象）；
+    - 标记位置：system 消息（system_prompt_as_user=on 且无 system 时取首条
+      user）+ 最后 2 条消息；
+    - anthropic_like/bedrock：消息级标记字段；openai_compatible：content 级
+      （字符串 content 转 parts 列表并在 part 上挂标记）。
+    返回新列表（被标记消息深拷贝，不改动原消息）。
+    """
+    cfg = cache_cfg or {}
+    if not cfg.get("enabled", False):
+        return messages
+    providers = cfg.get("providers") or []
+    if provider_type not in providers:
+        return messages
+    marker_field = _CACHE_MARKER_FIELDS.get(provider_type)
+    if not marker_field:
+        return messages
+    marker = dict(cfg.get("marker") or {"type": "ephemeral"})
+    out = list(messages)
+    # 标记位置 1：system（或 system_prompt_as_user=on 时的首条 user）
+    target_idx: int | None = None
+    for i, m in enumerate(out):
+        if m.get("role") == "system":
+            target_idx = i
+            break
+    if target_idx is None and system_prompt_as_user:
+        for i, m in enumerate(out):
+            if m.get("role") == "user":
+                target_idx = i
+                break
+    # 标记位置 2：最后 2 条消息
+    indices = set(range(max(0, len(out) - 2), len(out)))
+    if target_idx is not None:
+        indices.add(target_idx)
+    for i in sorted(indices):
+        nm = copy.deepcopy(out[i])
+        if provider_type in ("anthropic_like", "bedrock"):
+            nm[marker_field] = dict(marker)
+        else:
+            content = nm.get("content")
+            if isinstance(content, str):
+                nm["content"] = [
+                    {"type": "text", "text": content, marker_field: dict(marker)}
+                ]
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        part[marker_field] = dict(marker)
+        out[i] = nm
+    return out
+
+
+def strip_cache_control(
+    messages: list[dict[str, Any]], provider_type: str
+) -> list[dict[str, Any]]:
+    """事务#4481 §5.8-1：去除消息中的缓存标记（4xx 回退路径用，纯函数）。"""
+    marker_field = _CACHE_MARKER_FIELDS.get(provider_type, "cache_control")
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        nm = copy.deepcopy(m)
+        nm.pop(marker_field, None)
+        nm.pop("cacheControl", None)
+        content = nm.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    part.pop(marker_field, None)
+        out.append(nm)
+    return out
 
 
 def _pending_tag_prefix_len(text: str) -> int:
@@ -1433,6 +1525,34 @@ class GLMClient:
             except Exception as e:
                 logger.debug(f"[LLM Client] 空附件净化检查失败(忽略): {e}")
 
+            # 🔧 事务#4481 §5.8-1：显式缓存标记（llm.cache_control 默认 enabled=false，
+            # 对现有行为零影响；provider 需配 cache_type 且类型在 providers 列表内）
+            _cache_cfg = getattr(self.config, "cache_control", None) if self.config else None
+            _cache_applied = False
+            _cache_provider_type = ""
+            _cache_marker_field = "cache_control"
+            if _cache_cfg and _cache_cfg.get("enabled") and provider_data:
+                _cache_provider_type = str(provider_data.get("cache_type") or "")
+                if _cache_provider_type and _cache_provider_type not in _cache_control_blocked:
+                    _marked = apply_cache_control(
+                        messages or [],
+                        _cache_provider_type,
+                        _cache_cfg,
+                        system_prompt_as_user=bool(
+                            getattr(self.config, "system_prompt_as_user", False)
+                        ),
+                    )
+                    if _marked is not messages:
+                        messages = _marked
+                        _cache_applied = True
+                        _cache_marker_field = _CACHE_MARKER_FIELDS.get(
+                            _cache_provider_type, "cache_control"
+                        )
+                        logger.debug(
+                            f"[LLM Client] Applied cache markers for "
+                            f"{_cache_provider_type} provider (last 2 + system/first-user marked)"
+                        )
+
             payload: dict[str, Any] = {
                 "model": effective_model,
                 "messages": messages,
@@ -1686,19 +1806,59 @@ class GLMClient:
                         except Exception:
                             pass
                         error_text = body.decode("utf-8", errors="ignore")[:1000] if body else ""
-                        logger.warning(
-                            f"[LLM Client] API返回HTTP {resp.status_code}, "
-                            f"provider={self.provider}, model={effective_model}, "
-                            f"响应体: {error_text[:500] if error_text else '(空)'}"
-                        )
-                        _line_q.put(
-                            httpx.HTTPStatusError(
-                                error_text or f"HTTP {resp.status_code} (响应体为空)",
-                                request=resp.request,
-                                response=resp,
+                        # 🔧 事务#4481 §5.8-1：4xx 且响应体点名缓存标记字段 →
+                        # 去标记重发一次，并按 provider 类型记忆（进程内，
+                        # 参照 alma cacheControlFallback）
+                        if (
+                            _cache_applied
+                            and 400 <= resp.status_code < 500
+                            and (
+                                _cache_marker_field in error_text
+                                or "cache_control" in error_text
+                                or "cachePoint" in error_text
                             )
-                        )
-                        return
+                        ):
+                            _cache_control_blocked.add(_cache_provider_type)
+                            logger.warning(
+                                f"[LLM Client] provider={self.provider} 拒绝缓存标记"
+                                f"(HTTP {resp.status_code})，去标记重发一次并记忆该类型"
+                            )
+                            try:
+                                _sse_state["cm"].__exit__(None, None, None)
+                            except Exception:
+                                pass
+                            payload["messages"] = strip_cache_control(
+                                payload["messages"], _cache_provider_type
+                            )
+                            resp_cm = _call_client.stream("POST", url, json=payload)
+                            resp = resp_cm.__enter__()
+                            _sse_state["cm"] = resp_cm
+                            if resp.status_code < 300:
+                                body = b""
+                                error_text = ""
+                            else:
+                                try:
+                                    body = resp.read()
+                                except Exception:
+                                    pass
+                                error_text = (
+                                    body.decode("utf-8", errors="ignore")[:1000] if body else ""
+                                )
+                        if resp.status_code >= 300:
+                            logger.warning(
+                                f"[LLM Client] API返回HTTP {resp.status_code}, "
+                                f"provider={self.provider}, model={effective_model}, "
+                                f"响应体: {error_text[:500] if error_text else '(空)'}"
+                            )
+                            _line_q.put(
+                                httpx.HTTPStatusError(
+                                    error_text
+                                    or f"HTTP {resp.status_code} (响应体为空)",
+                                    request=resp.request,
+                                    response=resp,
+                                )
+                            )
+                            return
                     # 🔧 事务#2689：响应头已到达且状态<300 ⇒ 服务端接受了本次请求
                     # （429在响应头阶段抛出），据此清零限流退避状态恢复全速。
                     # 只在真正被接受时清零，避免"重试也被拒"时误恢复全速抢流量。
