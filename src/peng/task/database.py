@@ -52,7 +52,8 @@ def _fast_context_meta(context: str | None) -> dict:
 
     Returns:
         {"prompt_tokens": int, "total_cost": float, "total_tokens_consumed": int,
-         "total_input_hit": int, "total_input_miss": int, "total_output": int}
+         "total_input_hit": int, "total_input_miss": int, "total_output": int,
+         "cost_breakdown": dict}  # 按 provider 分账 {name: {cost, input_hit, ...}}
     """
     if not context:
         return {}
@@ -66,10 +67,45 @@ def _fast_context_meta(context: str | None) -> dict:
                 "total_input_hit": data.get("_total_input_hit_tokens", 0),
                 "total_input_miss": data.get("_total_input_miss_tokens", 0),
                 "total_output": data.get("_total_output_tokens", 0),
+                "cost_breakdown": data.get("_cost_breakdown", {}) or {},
             }
     except Exception:
         pass
     return {}
+
+
+def _get_cost_provider_icon(task: dict, meta: dict) -> str:
+    """返回费用所属 provider 的图标（费用前缀显示用）。
+
+    provider 判定优先级：
+    1. context 的 _cost_breakdown 中费用最高的 provider（多 provider 切换时以花钱最多的为准）
+    2. task 的 provider 字段（旧事务无 breakdown 时的回退）
+    均无则返回空串（不显示图标）。
+
+    Args:
+        task: 事务数据 dict
+        meta: _fast_context_meta 的返回值
+
+    Returns:
+        图标字符串（如 "🐰"），provider 未设置图标或不存在时为 "🤖"
+    """
+    provider_name = None
+    breakdown = meta.get("cost_breakdown") or {}
+    if breakdown:
+        try:
+            provider_name = max(breakdown, key=lambda k: float(breakdown[k].get("cost", 0) or 0))
+        except Exception:
+            provider_name = None
+    if not provider_name:
+        provider_name = task.get("provider") or None
+    if not provider_name:
+        return ""
+    try:
+        from peng.config.loader import load_config
+
+        return load_config().llm.get_icon(provider_name) or "🤖"
+    except Exception:
+        return "🤖"
 
 
 def get_context_total_tokens(context: str | None) -> int:
@@ -3749,11 +3785,12 @@ class TaskDatabase(metaclass=MetaSingleton):
             if tokens > 2000:
                 ctx_color = c(get_context_color(tokens, task.get("provider", "")))
                 context_info = f" [{ctx_color}上下文{tokens // 1000}K{R}]"
-            # 费用（绿→橙渐变着色）
+            # 费用（绿→橙渐变着色，前缀 provider 图标）
             cost = meta.get("total_cost", 0.0)
             if cost > 0:
                 cost_color = _get_cost_ansi(cost)
-                context_info += f" [{cost_color}费用{cost:.2f}元{R}]"
+                icon = _get_cost_provider_icon(task, meta)
+                context_info += f" [{cost_color}{icon}费用{cost:.2f}元{R}]"
 
         line = f"{prefix}{task_label} [{status_text}]{context_info} {content}"
         lines.append(line)
@@ -3884,7 +3921,8 @@ class TaskDatabase(metaclass=MetaSingleton):
             cost = meta.get("total_cost", 0.0)
             if cost > 0:
                 cost_color = _get_cost_ansi(cost)
-                context_info += f" [{cost_color}费用{cost:.2f}元{R}]"
+                icon = _get_cost_provider_icon(task, meta)
+                context_info += f" [{cost_color}{icon}费用{cost:.2f}元{R}]"
 
         line = f"{prefix}{task_label} [{status_text}]{context_info} {content}"
         lines.append(line)

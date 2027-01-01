@@ -542,7 +542,7 @@ def print_tree_recursive(
     # 构建显示行
     formatted_id = format_task_id(task_id, task)
     # 快速路径：直接解析 JSON 元数据，避免创建 MessageHistory 对象
-    from peng.task.database import _fast_context_meta
+    from peng.task.database import _fast_context_meta, _get_cost_provider_icon
 
     meta = _fast_context_meta(task.get("context"))
     tokens = meta.get("prompt_tokens", 0)
@@ -552,7 +552,8 @@ def print_tree_recursive(
         from peng.task.database import _get_cost_ansi as _gc_ansi
 
         _cost_c = _gc_ansi(_cost)
-        cost_info = f" [{_cost_c}费用{_cost:.2f}元{Colors.RESET}]"
+        _icon = _get_cost_provider_icon(task, meta)
+        cost_info = f" [{_cost_c}{_icon}费用{_cost:.2f}元{Colors.RESET}]"
     if tokens > 2000 and status in ["running", "paused"]:
         color = get_context_color(tokens, task.get("provider", ""))
         is_danger = color == "context_red"
@@ -1579,8 +1580,12 @@ def render_task_detail_html(
         def _fmt_m(n):
             return f"{n / 1_000_000:.3f}".rstrip("0").rstrip(".") + "M"
 
+        # 费用前缀 provider 图标（breakdown 费用最高者 → task.provider 回退 → 🤖）
+        from peng.task.database import _fast_context_meta, _get_cost_provider_icon
+
+        _icon = _get_cost_provider_icon(task, _fast_context_meta(_ctx_str)) or "🤖"
         title_spans.append(
-            f'<span style="color:{_cost_html_color};font-weight:bold;">[费用{_cost:.2f}元]</span>'
+            f'<span style="color:{_cost_html_color};font-weight:bold;">[{_icon}费用{_cost:.2f}元]</span>'
             f'<span style="font-size:0.8em;color:#8b949e;">[输入命中缓存{_fmt_m(_usage["input_hit"])} ({_price_hit}元/M) 未命中{_fmt_m(_usage["input_miss"])} ({_price_miss}元/M) 输出{_fmt_m(_usage["output"])} ({_price_out}元/M)]</span>'
         )
     parts.append(f'<div class="task-title">{"&nbsp; ".join(title_spans)}</div>')
