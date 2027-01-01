@@ -250,8 +250,9 @@ class ToolRegistry(metaclass=MetaSingleton):
 
         try:
             result = await tool.execute(**arguments)
-
-            # 处理双通道输出：返回 DualOutput 对象，打印由 agent 负责
+            # 🔧 事务#4372（refine1 §4.2）：工具结果进入模型上下文前脱敏高置信密钥；
+            # DualOutput.display 保留原文全文（本地落盘可查），只脱敏 summary
+            result = self._redact_result(result)
             if isinstance(result, DualOutput):
                 result = self._check_and_truncate_dual_output(name, result)
                 return result
@@ -268,7 +269,9 @@ class ToolRegistry(metaclass=MetaSingleton):
                 )
             # 返回错误消息给大模型，而不是抛出异常
             # 这样大模型可以知道工具执行失败并继续处理
-            return f"工具执行失败: {e}"
+            # 异常消息可能回显含密钥的命令/参数，同样脱敏
+            redacted_err = self._redact_result(f"工具执行失败: {e}")
+            return redacted_err if isinstance(redacted_err, str) else f"工具执行失败: {e}"
 
     def _heal_arguments(self, primary: str, tool: Tool, arguments: Any) -> dict[str, Any]:
         """🔧 事务#4372（refine1 §2.2）：执行前按工具 schema 确定性修复参数
@@ -294,6 +297,42 @@ class ToolRegistry(metaclass=MetaSingleton):
         except Exception as e:  # noqa: BLE001 — 自修复绝不阻断工具执行
             logger.debug(f"工具参数自修复跳过（{primary}）: {e}")
             return arguments
+
+    @staticmethod
+    def _redact_result(result: Any) -> Any:
+        """🔧 事务#4372（refine1 §4.2）：工具结果进入模型上下文前脱敏高置信密钥
+
+        - DualOutput：只脱敏 summary；display 若为 None 则先把**原文 summary** 存入 display，
+          保证"全文落盘保留原文（本地可查）"——随后 _check_and_truncate_dual_output 的
+          ``display or truncated_summary`` 回退也不会把脱敏文误当原文；
+        - str：直接脱敏；dict/list：递归脱敏字符串值（随后 _check_and_truncate_result 转 JSON）；
+        - 其他类型（None/int/自定义对象）不动；命中时 logger.info 一行便于诊断。
+        """
+        from peng.common.secret_redaction import redact_mapping, redact_secrets, redact_sequence
+
+        if isinstance(result, DualOutput):
+            summary, n = redact_secrets(result.summary)
+            if n == 0:
+                return result
+            logger.info(f"🔧 工具结果脱敏 {n} 处密钥")
+            display = result.summary if result.display is None else result.display
+            return DualOutput(summary=summary, display=display, attachments=result.attachments)
+        if isinstance(result, str):
+            text, n = redact_secrets(result)
+            if n:
+                logger.info(f"🔧 工具结果脱敏 {n} 处密钥")
+            return text
+        if isinstance(result, dict):
+            data, n = redact_mapping(result)
+            if n:
+                logger.info(f"🔧 工具结果脱敏 {n} 处密钥")
+            return data
+        if isinstance(result, list):
+            items, n = redact_sequence(result)
+            if n:
+                logger.info(f"🔧 工具结果脱敏 {n} 处密钥")
+            return items
+        return result
 
     def _get_heal_defaults(self) -> dict[str, dict[str, Any]]:
         """读取 config tools.heal_defaults 安全默认值表（配置加载失败视为空表）"""
