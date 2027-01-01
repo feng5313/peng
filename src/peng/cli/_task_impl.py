@@ -4415,55 +4415,13 @@ def main():
     has_all = "--all" in sys.argv or "-a" in sys.argv
     no_subcommand = True
 
-    # 子命令列表
-    subcommands = [
-        "trees",
-        "children",
-        "new",
-        "subtask",
-        "list",
-        "show",
-        "tree",
-        "full-tree",
-        "msg",
-        "pause",
-        "cancel",
-        "up",
-        "down",
-        "restart",
-        "resume",
-        "start",
-        "context",
-        "rules",
-        "chain",
-        "status",
-        "delete",
-        "kill",
-        "killall",
-        "daemon",
-        "move",
-        "small-model",
-        "big-model",
-        "timer",
-        "heartbeat",
-        "prompt",
-        "description",
-        "content",
-        "title",
-        "workdir",
-        "branch",
-        "result",
-        "metadata",
-        "title",
-        "info",
-        "compact",
-        "provider",
-        "nest",
-        "output",
-        "rollback",
-        "checklist",
-        "report",
-    ]
+    # parser 只构建一次：子命令检测与参数解析共用同一实例
+    parser = build_parser()
+
+    # 子命令集合：从 parser 的 subparsers 自动提取（单一事实来源），
+    # 不再手工维护额外列表——避免注册与检测脱节（事务#4375事故：
+    # 检测列表缺 rules 导致 "task rules 123 --all" 被误判为无子命令）
+    subcommands = _registered_subcommands(parser)
 
     # 检查是否有子命令
     for arg in sys.argv[1:]:
@@ -4502,7 +4460,6 @@ def main():
             print_provider_usage_footer()
         return rc
 
-    parser = build_parser()
     args = parser.parse_args()
 
     if hasattr(args, "func"):
@@ -4516,6 +4473,25 @@ def main():
         return run_with_range_filter(args.func, args)
 
     return 0
+
+
+def _registered_subcommands(parser=None) -> frozenset:
+    """提取 argparse 解析器中全部已注册子命令名（单一事实来源）
+
+    子命令检测（如 main() 判断无子命令/扩展查询）必须基于此集合，
+    禁止手工维护额外列表——两份清单必然脱节，引发子命令误判事故
+    （事务#4375：检测列表缺 rules/subtask/compact 等，带 --all 参数时
+    被误判为无子命令扩展查询）。
+
+    Args:
+        parser: 已构建的 parser（可选；缺省时内部构建，供独立调用/测试）
+    """
+    if parser is None:
+        parser = build_parser()
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return frozenset(action.choices)
+    return frozenset()
 
 
 def build_parser():
