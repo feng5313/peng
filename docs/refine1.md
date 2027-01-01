@@ -411,3 +411,56 @@ alma 与 peng 解决同一类问题的哲学差异可归纳为三句话：
 风主感知的三点 alma 优点与一点缺点，对应根因分别是：**工具调用效率高** ← activeToolSet 分层 + toolCallRepair 自修复 + 分析型调用关思考（2.1/2.2/2.3）；**交互智能简洁** ← turn-prompt 行为规范（先一句确认、禁止空承诺、主动汇报、按原文验收、失败两次就换）+ 工具组摘要（2.6）；**几乎没有雷霆思考/死循环** ← 步数硬上限 100 + 子代理预算自知 + announced/goal 续跑判定 + 分析型调用关思考，是**结构约束**而非检测（2.3/2.4/3.2）；**难以插入中间指示** ← 恰是 peng 的强项（info 注入 + 感叹号紧急打断），只需显性化约定与细化迭代边界粒度即可反超（2.5）。缓存命中率方面，alma 以 8 项显式机制保障前缀稳定，peng 基础（持久化逐字节回放、工具列表固定、动态注入在尾部）良好但缺显式标记与可观测告警（第五章）。
 
 按第七章路线图，P0 五项（约 3 天）即可覆盖风主关注的大部分感知差异；P1 六项（约 8 天）补齐结构约束与证据验收；P2 五项（约 10 天）完成知识闭环与安全底线。全部建议均贴合 peng 现有架构（纯 Python、消息树/事务树、checklist 路线），不引入 alma 的技术栈依赖。
+
+---
+
+## 九、实施记录（子事务A）
+
+事务#4481（worktree `peng_refine1_a`，基于 main 0d05c01）实施 §2.6 / §2.3 / §2.5 / §5.8-1 / §5.8-2，并完成 §5.8-3 前缀稳定性审计。域范围：提示词/配置/客户端。
+
+### 9.1 改动清单
+
+| 条目 | 文件 / 函数 | 改动 |
+|---|---|---|
+| §2.6 | `config/prompts.jsonp` system_prompt | "注意事项"节后新增"## 交互行为规范"6 条（先一句确认再调工具 / 禁止纯文本承诺后停止 / 里程碑主动汇报 / 按任务原文验收 / 结果先写盘再改进 / 失败两次就换）；既有准则全部保留 |
+| §2.6 | `tests/unit/test_prompt_behavior_rules.py`（新） | golden 式快照：6 条关键短语 + 旧准则未删 + 感叹号约定（3 用例） |
+| §2.5(a) | `config/prompts.jsonp` system_prompt 注意事项 | 加一条：收到新回复/info 按指示调整；感叹号开头（! / ！）= 紧急打断 |
+| §2.5(b) | `skills/task-master/SKILL.md` | info 用法处补一句：感叹号开头可立即打断子事务思考流与运行中 bash |
+| §2.3 | `config/prompts.jsonp` assistant_prompt / task_manager_prompt | 模板对象各加 `"thinking": "disabled"` |
+| §2.3 | `src/peng/llm/client.py` `resolve_small_model_thinking()`（新，纯函数） | `llm.small_model_thinking`（默认 auto）=auto 时读模板 thinking 字段，非 auto 直接覆盖；非法值忽略并 warning；无模板/无字段返回 None |
+| §2.3 | `src/peng/llm/client.py` `chat_stream` | `thinking_mode is None`（无 @think 显式覆盖）时用其结果替换 `effective_thinking`，走既有档位→provider 参数分支（与 `_parse_think_override` 同一套档位） |
+| §2.3 | `src/peng/config/loader.py` `LLMConfig` | 加 `small_model_thinking: str = "auto"`（允许的最小改动；**无 prompts 模板 dataclass**——prompts.jsonp 由 agent.py `_prepare_prompt` 直接 json.load，无需兼容字段） |
+| §2.3 | `config/peng.json` llm 节 | `"small_model_thinking": "auto"` |
+| §2.3 | `tests/unit/test_small_model_thinking.py`（新） | 7 用例：auto 取模板 / 显式覆盖 / 非法值 / 无字段 / 未知模板 |
+| §5.8-1 | `src/peng/llm/client.py` `apply_cache_control()` / `strip_cache_control()`（新，纯函数） | enabled 且 provider 类型在列表时，对 system（`system_prompt_as_user=on` 时首条 user）+ 最后 2 条消息打标记；anthropic_like/bedrock 消息级（cache_control / cachePoint），openai_compatible content 级；深拷贝不改原消息；disabled 返回同一对象 |
+| §5.8-1 | `src/peng/llm/client.py` `chat_stream` | payload 构建前应用标记；`_sse_reader` 内 4xx 且响应体点名标记字段 → 记入 `_cache_control_blocked`（进程内按类型记忆）→ 去标记重发一次 |
+| §5.8-1 | `src/peng/config/loader.py` `LLMConfig.cache_control: dict` / `ProviderConfig.cache_type: str` | 默认空 dict / 空串 = 完全关闭 |
+| §5.8-1 | `config/peng.json` llm 节 | `"cache_control": {"enabled": false, "providers": [], "marker": {"type": "ephemeral"}}` |
+| §5.8-1 | `tests/unit/test_cache_control.py`（新） | 7 用例：disabled 返回同对象且逐字节相同 / provider 不在列表 / 标记位置 / bedrock cachePoint / openai content 级 / strip 还原 |
+| §5.8-2 | `src/peng/llm/client.py` `extract_cached_tokens()` / `check_cache_miss()`（新，纯函数） | 缓存字段口径与 `tool_engine._update_token_usage` 一致（DeepSeek prompt_cache_hit_tokens / OpenAI prompt_tokens_details.cached_tokens / 通用 cached_tokens、cache_hit_tokens）；按 task 记忆上一轮 (prompt, cached)；连续 2 轮 ratio<0.3 且 prompt 环比未增 ≥30% → `logger.warning("[CacheMiss] task#N ratio=… prompt=…")`，仅日志不注入上下文 |
+| §5.8-2 | `src/peng/llm/client.py` `chat_stream` finish_reason 块 | 调用 `check_cache_miss(task_id, current_usage)` |
+| §5.8-2 | `tests/unit/test_cache_miss_monitor.py`（新） | 10 用例：三种 usage 格式 / 每轮返回比率 / 连续两轮低比率告警 / prompt 增长 ≥30% 不告警 / 前轮高比率不告警 / 多事务独立 |
+
+### 9.2 测试与静态检查
+
+- 新增 4 个测试文件共 27 用例，全部通过。`pytest tests/unit -q` 全量：改动前后失败集合经 `git stash` 对比**完全一致**（39 项均为 main 基线既有失败，非本事务引入）。
+- ruff：改动文件告警集合与基线对比完全一致，零新增。
+- mypy（client.py + loader.py 两文件同口径）：唯一差异为既有 `no-redef` 告警的行号偏移，零新增。
+
+### 9.3 §5.8-3 前缀稳定性审计结论（只审计，未改 tool_engine）
+
+1. **动态注入全部在消息尾部**：`MessageHistory.add_user`（tool_engine.py:685）只有 append 路径（同迭代合并到末条 user，或新 append），无任何头部/中间 insert。全部 27 处 `history.add_user(...)` 调用点（pua_text 8912、干预提示 8047-8281、info 注入 8884、workdir 冲突 8622、nest_workdir_info 4630、thinking_only_reminder 5162 等）均经由该方法 → 缓存友好，**结论：已正确**。
+2. **system 拼接顺序稳定**：`_prepare_prompt`（agent.py:488）顺序固定为 `AGENTS.md(或 prompts.jsonp system_prompt) → skills discovery → task_prompt → 工作目录 AGENTS.md`，各段均为静态文本（skills discovery 由 SkillLoader 的 name+description 列表生成，事务生命周期内不变）。`add_system`（on 模式）累积到首条 user 且设 `_user_merge_floor=1` 防被合并。
+3. **resume 逐字节回放**：`run_stream` 中 `from_str(context)` 成功则**跳过 `_prepare_prompt`**（agent.py ~638），系统提示词直接从 task.context 恢复 → 同一事务 resume 后前缀逐字节相同。`from_api_format` 恢复 user 消息时 `add_timestamp=False`，不会二次加戳改写历史。
+4. **首条 user 不含日期/nest 等易变内容**：`system_prompt_as_user=on` 下首条 user = 纯静态系统提示词；`nest_workdir_info`（含 task_id/nest/workdir/platform）由 `_get_task_info` 经 `add_user` 注入在**尾部**且仅在首次或 nest/workdir 变化时注入，带时间戳并随 context 持久化。时间戳仅出现在尾部新增消息，符合 §5.4"时间线索放动态部分"。
+5. **发现的前缀不稳定点（列为后续事项，本次不改）**：
+   - **resume 后 nest_workdir_info 可能重复注入一次**：`_last_injected_nest` 是引擎实例内存状态，resume 新进程后为空，而 `_get_task_info` 在非 fresh-start 路径仍会执行 → 在尾部再追加一条相同 nest_workdir_info。发生在尾部不破坏前缀缓存，但产生一条冗余消息。后续可改为"恢复路径检查 history 中已含 `[事务#N工作nest：` 标记则跳过"。
+   - **to_api_format 的 copy 模式每次序列化重渲染首条 user**：内容取自 `_system_message.content`，resume 后 `_system_message` 为空（from_api_format 去重）→ copy 模式下 resume 后首条 user 副本消失，与首次请求形态不同。当前部署为 on 模式不受影响；若切 copy 模式需注意。
+   - **工具列表固定**：peng 每轮全量发送固定 tools schema（§5.8 已述），无 alma 的 turnSettings 继承问题；引入 activeToolSet（§2.1）时须保证单调追加（§5.8-4），由子事务 C 处理。
+
+### 9.4 未做事项及原因
+
+- §2.5-2 迭代边界粒度细化（工具批次内每工具完成后检查 `_has_pending_interrupts`）：属 tool_engine，子事务 B 独占，未改。
+- §2.5-3 长思考软打断（`llm.steer_after_seconds`）：默认关闭项，需求未列入本事务清单，未实施。
+- §2.3 推理等级分层（按模型推断 low/high/max）：需求仅要求 thinking 档位映射，未扩展。
+- `task msg`/`info` 命令帮助与 WebUI 输入框占位提示（§2.5-1 其余两处）：`src/peng/tools/task.py` 属子事务 C 独占，WebUI 不在域内，未改。
