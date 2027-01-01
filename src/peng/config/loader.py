@@ -1687,22 +1687,13 @@ class LLMPromptsConfig(BaseModel):
         "请尽快结束本轮对话，避免强制中断。"
     )
 
-    # 达到最大迭代强制结束（{max_iterations} 为变量）
-    # 🔧 事务#4482：达上限走 pause 而非 kill——提示模型先落地 checklist/report 再暂停
+    # 达到最大迭代次数的处理提示（变量 {max_iterations} {task_id}）
+    # 🔧 事务#4482 → 事务#4372 按风主#17937 重设计：不催促结束，与上下文紧张同一套
+    # 自愈路径——提示模型把进展记录到 checklist 后用 task restart 重启续跑
     iteration_exhausted: str = (
-        " @compact! 达到最大迭代次数 {max_iterations}。请立即用 checklist 工具记录进展、"
-        "用 report 工具汇报，随后事务将暂停（可 resume 恢复）。"
-    )
-
-    # 🔧 事务#4482（refine1 §3.2-2）：迭代预算自知——每10轮注入一次，让模型知道剩余预算
-    iteration_budget_note: str = (
-        "📊 迭代预算：第 {iteration}/{max_iterations} 轮，剩余 {remaining} 轮可调工具。"
-        "请合理安排工作节奏，避免后期预算不足。"
-    )
-    # 🔧 事务#4482（refine1 §3.2-2）：达到 0.8×max 后升级为每3轮一次的收尾催促
-    iteration_budget_critical: str = (
-        "⚠️ 迭代预算紧张：第 {iteration}/{max_iterations} 轮，剩余 {remaining} 轮。"
-        "请在剩余 {remaining} 轮内完成：先用 checklist 记录进展，再用 report 汇报。"
+        "⚠️  已达到本事务最大迭代次数 {max_iterations} 轮。上下文已很长，请把已完成事项、"
+        "需要继续处理的事项、重要决策依据和结论、当前进展、相关代码详细位置记录到 checklist，"
+        "然后用工具调用 'task restart {task_id}'（禁止添加 --force）重启本事务继续处理。"
     )
     # 🔧 事务#4482（refine1 §2.4-1）：宣布下一步却未发起工具调用时的 nudge
     announced_next_step_nudge: str = (
@@ -1834,9 +1825,6 @@ class LLMConfig(BaseModel):
     # 并发控制
     max_concurrent: int = 5  # 大模型并发数
     small_model_max_concurrent: int = 200  # 小模型并发数
-    # 🔧 事务#4481 §2.3：小模型调用思考控制（auto=用 prompt 模板的 thinking 字段；
-    # disabled/enabled/low/medium/high/xhigh/max 直接覆盖模板值）
-    small_model_thinking: str = "auto"
     # 🔧 事务#4481 §5.8-1：显式缓存标记配置（默认空 dict=enabled 关闭，对现有行为零影响）。
     # 形如 {"enabled": true, "providers": ["anthropic_like"], "marker": {"type": "ephemeral"}}
     cache_control: dict[str, Any] = Field(default_factory=dict)
