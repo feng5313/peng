@@ -2452,7 +2452,11 @@ def _cmd_msg_reply(args, root_message_id: int, content: str):
         print(f"{Colors.RED}❌ 请提供消息内容{Colors.RESET}")
         return 1
 
-    sender = getattr(args, "sender", None)
+    # 发送者/接收者默认值（同 cmd_info，事务#2089/#4367）：CLI 调用者默认为风主🍃 → 鹏；
+    # LLM 工具调用时显式传入「事务#N」（鹏侧），数据库层据 is_agent_side 推导接收者为风主。
+    # 禁止留 None 交给数据库兜底——database.create_message 在 sender/receiver 皆空时
+    # 默认 鹏→风主，与 task msg「风主→鹏」的方向相反。
+    sender = getattr(args, "sender", None) or get_master_name()
     timeout = getattr(args, "timeout", 0) or 0
     msg = cli_service.send_message(
         content,
@@ -4546,7 +4550,7 @@ output/context 子命令的搜索参数:
     msg_parser.add_argument(
         "--sender",
         type=str,
-        help="指定发送者（缺省=风主🍃；LLM工具调用时自动注入 事务#N）",
+        help="指定发送者（缺省=风主🍃→鹏🐣；LLM工具调用时自动注入 鹏🐣·事务#N→风主🍃）",
     )
     msg_parser.add_argument(
         "-n",

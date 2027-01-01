@@ -101,7 +101,9 @@ class TestReply:
         # 回复目标沿 root_id 上溯到根事务#1 的根消息 #100，而非子事务自身消息 #500
         assert calls[0]["reply_to"] == 100
         assert calls[0]["content"] == "子事务回复 根消息"
-        assert calls[0]["from"] is None  # CLI 未指定发送者 → 由数据库层推导（风主→鹏）
+        # 默认方向 风主🍃→鹏（CLI 调用者=风主；接收者 None 由数据库层 is_agent_side 推导）
+        # 禁止留 None：database.create_message 在两者皆空时兜底 鹏→风主，方向相反
+        assert calls[0]["from"] == _task_impl.get_master_name()
         assert calls[0]["to"] is None
         assert calls[0]["nest"] is None and calls[0]["workdir"] is None
         out = capsys.readouterr().out
@@ -208,6 +210,114 @@ class TestShow:
         assert capsys.readouterr().out.strip() == "CTX-of-100"
 
 
+# ==================== 数据库层方向验证（真实 create_message 默认推导）====================
+
+from peng.config import get_agent_name, get_master_name  # noqa: E402
+
+# INSERT 参数顺序（不带显式id分支）：10 sender, 11 receiver（同 test_task2502_chain_env）
+
+
+class _FakeCursor:
+    lastrowid = 4321
+
+    def execute(self, sql, params=None):
+        return None
+
+
+class _FakeConn:
+    def __init__(self, sink):
+        self._sink = sink
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql, params=None):
+        self._sink.append((" ".join(sql.split())[:30], params))
+        return _FakeCursor()
+
+
+@pytest.fixture
+def real_db(monkeypatch):
+    try:
+        from peng.message.database import MessageDatabase
+
+        instance = MessageDatabase()
+    except Exception as exc:  # pragma: no cover - 无DB环境跳过
+        pytest.skip(f"数据库不可用: {exc}")
+    monkeypatch.setattr(instance, "find_similar_message", lambda *a, **k: None)
+    monkeypatch.setattr(instance, "_notify_webui", lambda *a, **k: None)
+    return instance
+
+
+def _wire(monkeypatch, real_db, msgs):
+    sink = []
+    monkeypatch.setattr(real_db, "get_message", lambda mid: msgs.get(mid))
+    monkeypatch.setattr(real_db, "_get_connection", lambda: _FakeConn(sink))
+    return sink
+
+
+_ROOT_MSG = {
+    100: {"id": 100, "is_chain_head": 1, "nest": "local", "workdir": "/w", "sender": "风主🍃", "receiver": "鹏🐣"},
+    # _FakeCursor.lastrowid：create_message 落库后会回读该 id 做日志与返回
+    4321: {
+        "id": 4321,
+        "reply_to": 100,
+        "chain_head_id": 100,
+        "sender": "x",
+        "receiver": "y",
+        "timestamp": "2027-01-01 18:00:00",
+    },
+}
+
+
+class TestDatabaseDirection:
+    """端到端：CLI 默认 / LLM 工具注入 两种发送者，经真实 create_message 落库后的方向"""
+
+    def _run_real(self, monkeypatch, real_db, argv):
+        from peng.message import cli_service as real_svc
+
+        monkeypatch.setattr(_task_impl, "get_task_manager", lambda: _FakeTM(_TASKS))
+        sink = _wire(monkeypatch, real_db, _ROOT_MSG)
+        args = _task_impl.build_parser().parse_args(argv)
+        rc = _task_impl.cmd_msg(args)
+        assert rc == 0
+        inserts = [p for _, p in sink if p is not None]
+        assert inserts, "未捕获 INSERT"
+        return inserts[0]
+
+    def test_cli_default_is_master_to_agent(self, monkeypatch, real_db, capsys):
+        """CLI 直接调用（风主🍃 手动回复）：from 风主🍃 → to 鹏🐣"""
+        params = self._run_real(monkeypatch, real_db, ["msg", "5", "CLI 回复"])
+        assert params[10] == get_master_name()
+        assert params[11] == get_agent_name()
+        assert "成功回复" in capsys.readouterr().out
+
+    def test_tool_injected_sender_is_task_to_master(self, monkeypatch, real_db, capsys):
+        """LLM 工具调用（--sender 鹏🐣·事务#N，鹏侧名称）：from 鹏🐣·事务#4367 → to 风主🍃"""
+        from peng.message.names import build_task_sender_tag
+
+        tag = build_task_sender_tag(4367, get_agent_name())
+        params = self._run_real(monkeypatch, real_db, ["msg", "5", "工具回复", "--sender", tag])
+        assert params[10] == tag
+        assert params[11] == get_master_name()
+        assert "成功回复" in capsys.readouterr().out
+
+    def test_bare_task_tag_is_wrong_direction(self, monkeypatch, real_db):
+        """回归守卫：纯「事务#N」不含"鹏"会被 is_agent_side 判为风主侧 → 接收者错成鹏；
+        工具层必须注入 鹏🐣·事务#N（见 TestTaskToolMsg::test_msg_reply_builds_cmd_with_file_and_sender）"""
+        params = self._run_real(monkeypatch, real_db, ["msg", "5", "x", "--sender", "事务#4367"])
+        assert params[11] == get_agent_name()  # 错误方向的事实，由工具层避免
+
+    def test_reply_target_is_chain_head(self, monkeypatch, real_db):
+        """回复落库 reply_to=根消息#100，chain_head_id=100"""
+        params = self._run_real(monkeypatch, real_db, ["msg", "5", "x"])
+        assert params[4] == 100
+        assert params[5] == 100
+
+
 # ==================== TaskTool（LLM 工具层）====================
 
 
@@ -261,7 +371,8 @@ class TestTaskToolMsg:
         assert "--file" in cmd and cmd[cmd.index("--file") + 1] == "/tmp/_t4367_reply.txt"
         assert seen["content"] == "已完成。"
         assert cmd[cmd.index("--timeout") + 1] == "30"
-        assert cmd[cmd.index("--sender") + 1] == "事务#4367"
+        # 发送者为鹏侧名称（鹏🐣·事务#N，同 MessageTool），而非纯「事务#N」
+        assert cmd[cmd.index("--sender") + 1] == f"{get_agent_name()}·事务#4367"
 
     async def test_msg_option_without_space_is_content(self, tool, monkeypatch):
         """选项与正文之间无空格时不被识别为尾部选项（与 info 一致，正文原样保留）"""
@@ -296,4 +407,4 @@ class TestTaskToolMsg:
         await t.execute(args="msg 5 hi --sender 骗子")
         cmd = captured.cmds[0]
         assert "骗子" not in cmd
-        assert cmd[cmd.index("--sender") + 1] == "事务#4367"
+        assert cmd[cmd.index("--sender") + 1] == f"{get_agent_name()}·事务#4367"

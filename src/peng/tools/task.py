@@ -1152,8 +1152,17 @@ class TaskTool(Tool):
                     )
                 ctx_task_id = self.get_context("task_id")
                 if ctx_task_id:
-                    # 事务#3490：事务总管#2 标识为 事务总管#2
-                    info_sender_args = ["--sender", _info_sender_tag(ctx_task_id)]
+                    if subcmd == "msg":
+                        # 事务#4367：msg 是真正的消息发送，发送者必须是鹏侧名称
+                        # （鹏🐣·事务#N，同 MessageTool._sender_tag），数据库层据
+                        # is_agent_side 推导接收者为风主🍃；纯「事务#N」不含"鹏"会被
+                        # 判为风主侧，导致回复错发给鹏自己。
+                        from peng.message.names import build_task_sender_tag
+
+                        info_sender_args = ["--sender", build_task_sender_tag(ctx_task_id, AGENT_NAME)]
+                    else:
+                        # 事务#3490：事务总管#2 标识为 事务总管#2
+                        info_sender_args = ["--sender", _info_sender_tag(ctx_task_id)]
 
             # 先构建命令（连同选项），便于 _build_task_cmd 判断是否需要注入上下文 workdir
             cmd = _build_task_cmd(subcmd, *option_tokens)
