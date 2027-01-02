@@ -678,6 +678,33 @@ def check_tables_exist() -> bool:
         return False
 
 
+_PGDATA_CONTAINER_PATH = "/var/lib/postgresql/data"
+
+
+def _container_pgdata_mount_ok(container, pgdata_host: Path) -> bool:
+    """
+    判断现有容器的 PGDATA（/var/lib/postgresql/data）是否"直接"绑定到宿主机的 pgdata_host。
+
+    注意：不能用子串匹配 "/var/lib/postgresql"——postgres 镜像声明了
+    VOLUME /var/lib/postgresql/data，若容器只挂载了父目录 /var/lib/postgresql，
+    docker 会为 PGDATA 自动创建匿名卷遮住宿主机的 data 子目录（Mounts 里
+    Destination 同样含 "/var/lib/postgresql"，但 Type 是 volume），数据实际落在
+    匿名卷里，而不是项目数据目录。
+    """
+    try:
+        for mount in container.attrs.get("Mounts") or []:
+            if mount.get("Destination") != _PGDATA_CONTAINER_PATH:
+                continue
+            if mount.get("Type") != "bind":
+                continue
+            source = mount.get("Source")
+            if source and Path(source).resolve() == pgdata_host:
+                return True
+    except Exception as e:
+        logger.debug(f"检查容器挂载失败: {e}")
+    return False
+
+
 def deploy_with_docker() -> bool:
     """
     使用Docker自动部署PostgreSQL
@@ -697,8 +724,14 @@ def deploy_with_docker() -> bool:
         # 获取数据目录（会自动检查/创建）
         _data_root = _get_postgresql_data_dir()
         _peng_data_dir = _data_root / "peng"
+        # 容器 PGDATA 对应的宿主机目录（data/postgresql/data）。必须把该目录
+        # 直接挂载到 /var/lib/postgresql/data：镜像声明了 VOLUME /var/lib/postgresql/data，
+        # 若只挂载父目录 /var/lib/postgresql，docker 会为 PGDATA 自动创建匿名卷遮住
+        # 宿主机的 data 子目录，数据落到匿名卷而非 data/postgresql/data
+        # （迁移后表现为：连接正常但库是全新的空库）。
+        pgdata_host = (_data_root / "data").resolve()
 
-        logger.info(f"✓ 数据卷: {_data_root}")
+        logger.info(f"✓ 数据卷: {pgdata_host}")
 
         # 不预先创建 _peng_data_dir，让Docker容器自己创建
 
@@ -706,8 +739,8 @@ def deploy_with_docker() -> bool:
         try:
             existing_container = docker_client.containers.get(_container_name)
             if existing_container:
-                # 容器已存在，检查是否使用了正确的卷挂载
-                if "/var/lib/postgresql" in str(existing_container.attrs["Mounts"]):
+                # 容器已存在，检查 PGDATA 是否直接绑定到项目数据目录
+                if _container_pgdata_mount_ok(existing_container, pgdata_host):
                     # 容器配置正确，检查运行状态
                     if existing_container.status == "running":
                         logger.info(f"✓ PostgreSQL容器已在运行: {_container_name}")
@@ -727,8 +760,10 @@ def deploy_with_docker() -> bool:
                             logger.warning("⚠️  WAL 配置失败，PostgreSQL 将使用默认配置")
                         return True
                 else:
-                    # 容器配置不正确，需要重建
-                    logger.warning(f"⚠️  PostgreSQL容器配置已更新，需要重建")
+                    # 容器挂载不正确（PGDATA 未直接绑定到项目数据目录），需要重建
+                    logger.warning(
+                        f"⚠️  PostgreSQL容器挂载不符合预期（PGDATA 需直接绑定 {pgdata_host}），需要重建"
+                    )
                     existing_container.stop()
                     time.sleep(2)
                     existing_container.remove()
@@ -743,7 +778,7 @@ def deploy_with_docker() -> bool:
         logger.info(f"   端口: {config.port}")
         logger.info(f"   数据库: {config.database}")
         logger.info(f"   用户: {config.user}")
-        logger.info(f"   数据目录: {_data_root}")
+        logger.info(f"   数据目录: {pgdata_host}")
         logger.info(f"   Peng数据: {_peng_data_dir}")
 
         container = docker_client.containers.run(
@@ -753,12 +788,13 @@ def deploy_with_docker() -> bool:
                 "POSTGRES_USER": config.user,
                 "POSTGRES_PASSWORD": config.password,
                 "POSTGRES_DB": config.database,
-                "PGDATA": "/var/lib/postgresql/data",  # 明确指定数据目录
+                "PGDATA": _PGDATA_CONTAINER_PATH,  # 明确指定数据目录
             },
             ports={f"{config.port}": "5432"},
             volumes={
-                # 映射PostgreSQL数据目录到容器
-                str(_data_root): {"bind": "/var/lib/postgresql", "mode": "rw"}
+                # PGDATA 直接绑定到项目数据目录（data/postgresql/data）。
+                # 勿挂载父目录 /var/lib/postgresql：会被镜像的匿名卷遮住，见函数开头说明
+                str(pgdata_host): {"bind": _PGDATA_CONTAINER_PATH, "mode": "rw"}
             },
             detach=True,
             restart_policy={"Name": "unless-stopped"},
@@ -2545,7 +2581,14 @@ def show_manual_install_guide() -> None:
         logger.warning(f"     -e POSTGRES_DB={config.database} \\")
         logger.warning(f"     -e PGDATA=/var/lib/postgresql/data \\")
         logger.warning(f"     -p {config.port}:5432 \\")
-        logger.warning(f"     -v /mnt/wsl/work/db/postgresql:/var/lib/postgresql \\")
+        try:
+            from peng.config.loader import load_config as _load_config
+
+            _pgdata_host = Path(_load_config().paths.postgresql_data_dir) / "data"
+        except Exception:
+            _pgdata_host = Path("data/postgresql/data")
+        logger.warning(f"     -v {_pgdata_host}:/var/lib/postgresql/data \\")
+        logger.warning("     # 注意: PGDATA 目录须直接挂载，勿只挂父目录 /var/lib/postgresql（镜像 VOLUME 会以匿名卷遮住 data 子目录）")
         logger.warning(f"     --restart unless-stopped \\")
         logger.warning(f"     postgres:14")
         logger.warning("")
