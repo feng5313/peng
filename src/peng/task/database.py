@@ -27,6 +27,17 @@ from .task_types import StepStatus, TaskPriority, TaskStatus, TaskType
 
 logger = logging.getLogger(__name__)
 
+
+def _peng_internal_headers() -> dict[str, str]:
+    """🔐 事务#4517：本机内部客户端凭证头（WebUI 设置密码后仍可访问 API）"""
+    try:
+        from peng.webui.auth import internal_headers
+
+        return internal_headers()
+    except Exception:
+        return {}
+
+
 from peng.common import MetaSingleton
 
 
@@ -603,7 +614,7 @@ class TaskDatabase(metaclass=MetaSingleton):
             req = urllib.request.Request(
                 url,
                 data=payload,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **_peng_internal_headers()},  # 🔐 事务#4517
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=3) as resp:

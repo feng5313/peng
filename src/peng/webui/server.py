@@ -212,6 +212,59 @@ async def _lifespan(app: FastAPI):
     logger.info("✅ 输出文件监控事务已停止")
 
 
+def _install_auth_middleware(app: FastAPI) -> None:
+    """
+    🔐 事务#4517：WebUI 密码保护中间件（HTTP + WebSocket）
+
+    规则：
+    - 未设置密码（data/webui_auth.json 无 password_sha256）→ 全部放行，保持原有行为
+    - 已设置密码：
+        * 放行：/login、/api/auth/*、/static/*、/favicon.ico
+        * 调试通道：X-Peng-Debug = SHA256(SHA256(用户密码)) → 仅放行 /api/webui/debug*（debug-peng 技能 RPC）
+        * 本机回环直连（127.0.0.0/8、::1，不信任 X-Forwarded-For）→ 放行（localhost 免密码）
+        * 本机内部客户端（X-Peng-Internal 凭证正确）→ 放行
+        * 会话 cookie 有效 → 放行
+        * 其余 HTTP：页面请求 302 → /login；API 请求 401 JSON
+        * WebSocket（/ws/*）握手鉴权在 websocket.py 端点内完成（BaseHTTPMiddleware 不覆盖 WS）
+    """
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.responses import JSONResponse, RedirectResponse
+
+    from peng.webui import auth
+
+    class AuthMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            if not auth.is_password_set():
+                return await call_next(request)
+            path = request.url.path
+            # 公开路径
+            if (
+                path == "/login"
+                or path == "/favicon.ico"
+                or path.startswith("/static/")
+                or path.startswith("/api/auth/")
+            ):
+                return await call_next(request)
+            # 🔐 调试通道：仅调试接口放行，其他路径不认 debug 密钥
+            if auth.is_debug_path(path) and auth.verify_debug_key(request.headers.get(auth.DEBUG_HEADER)):
+                return await call_next(request)
+            # 本机回环访问（localhost/127.0.0.1/::1）免密码；内部客户端凭证；会话 cookie
+            client = request.client.host if request.client else None
+            if auth.is_authenticated(request.cookies, request.headers, client_host=client):
+                return await call_next(request)
+            # 未认证
+            if path.startswith("/api/") or path.startswith("/ws/"):
+                return JSONResponse({"detail": "未认证，请先登录"}, status_code=401)
+            next_url = str(request.url.path)
+            if request.url.query:
+                next_url += "?" + request.url.query
+            from urllib.parse import quote
+
+            return RedirectResponse(url=f"/login?next={quote(next_url)}", status_code=302)
+
+    app.add_middleware(AuthMiddleware)
+
+
 def create_app() -> FastAPI:
     """创建 FastAPI 应用"""
     app = FastAPI(
@@ -228,6 +281,7 @@ def create_app() -> FastAPI:
     # 将 1.1MB 的静态资源压缩到 ~215KB（减少80%传输量）
     # minimum_size=500: 最小压缩阈值，避免压缩已经很小或不可压缩的响应
     # compresslevel=6: 中等压缩级别，平衡压缩率和CPU开销（默认9太慢）
+    # 注意：中间件按添加顺序倒序执行（后添加的先执行），鉴权中间件在下方最后添加 → 最先执行
     app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 
     # 挂载静态文件
@@ -245,6 +299,10 @@ def create_app() -> FastAPI:
                     del response.headers["last-modified"]
             return response
     app.add_middleware(NoCacheMiddleware)
+
+    # 🔐 事务#4517：密码保护（最后添加 → 最先执行，先于 GZip/NoCache 处理请求）
+    _install_auth_middleware(app)
+
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -255,6 +313,13 @@ def create_app() -> FastAPI:
     # 各子模块分别注册路由
     app.include_router(api.router, prefix="/api")
     app.include_router(pages.router)
+
+    # 🔐 事务#4517：认证路由（/login 页面 + /api/auth/*）
+    from .routes.auth_routes import root_router as auth_root_router
+    from .routes.auth_routes import router as auth_router
+
+    app.include_router(auth_root_router)
+    app.include_router(auth_router, prefix="/api")
 
     # 子模块路由（从 api.py 拆分出的功能模块）
     from .routes.file_operations import router as file_ops_router

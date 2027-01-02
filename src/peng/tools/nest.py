@@ -576,11 +576,21 @@ class NestTool(Tool):
             pass
         return 6688
 
+    @staticmethod
+    def _internal_headers() -> dict[str, str]:
+        """🔐 事务#4517：本机内部客户端凭证（WebUI 设置密码后仍可访问 API）"""
+        try:
+            from peng.webui.auth import internal_headers
+
+            return internal_headers()
+        except Exception:
+            return {}
+
     def _api_get(self, path: str) -> dict:
         """通过HTTP GET调用本地webui API"""
         port = self._get_webui_port()
         url = f"http://localhost:{port}{path}"
-        req = urllib.request.Request(url)
+        req = urllib.request.Request(url, headers=self._internal_headers())
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -589,7 +599,9 @@ class NestTool(Tool):
         port = self._get_webui_port()
         url = f"http://localhost:{port}{path}"
         body = json.dumps(data).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json", **self._internal_headers()}
+        )
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
 

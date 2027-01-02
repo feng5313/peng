@@ -6,6 +6,7 @@
 #   ./install.sh                交互式安装（推荐）
 #   ./install.sh --with-service 安装完成后注册 systemd 系统服务（需 sudo）
 #   ./install.sh --yes          非交互模式，全部使用默认选项（CI 友好）
+#   ./install.sh --reset-password 重置 WebUI 访问密码（已设置也重新设置）
 #   ./install.sh --help         查看帮助
 #
 # 脚本功能:
@@ -13,8 +14,9 @@
 #   2. 检测/安装 Python 3.12（uv python install）
 #   3. uv sync 创建 .venv 并安装全部依赖
 #   4. 验证安装（import peng + fly --help）
-#   5. 检查大模型 API Key 配置并给出指引
-#   6. 可选: 注册 systemd 系统服务（fly install，含 PostgreSQL 自动部署）
+#   5. 检测/设置 WebUI 访问密码（SHA256 存储；未设置则交互式输入）
+#   6. 检查大模型 API Key 配置并给出指引
+#   7. 可选: 注册 systemd 系统服务（fly install，含 PostgreSQL 自动部署）
 #
 # 幂等性: 可重复运行，已安装的组件会自动跳过。
 #
@@ -26,6 +28,7 @@ set -euo pipefail
 PENG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
 ASSUME_YES=0
 WITH_SERVICE=0
+RESET_PASSWORD=0
 
 # 颜色输出（非 TTY 时自动禁用）
 if [ -t 1 ]; then
@@ -55,20 +58,23 @@ usage() {
 选项:
   -y, --yes           非交互模式，全部使用默认选项（不注册系统服务）
       --with-service  安装完成后注册 systemd 系统服务并启动（需 sudo 密码）
+      --reset-password 重置 WebUI 访问密码（已设置也重新设置）
       --no-banner     不显示横幅信息
   -h, --help          显示本帮助
 
 环境变量:
   PENG_SKIP_UV_INSTALL=1   跳过 uv 自动安装（使用系统已有 uv）
   PENG_SKIP_PY_INSTALL=1   跳过 Python 3.12 自动安装（使用系统已有 3.12）
+  PENG_WEBUI_PASSWORD      直接指定 WebUI 访问密码（免交互输入）
 EOF
 }
 
 for arg in "$@"; do
     case "$arg" in
-        -y|--yes)       ASSUME_YES=1 ;;
-        --with-service) WITH_SERVICE=1 ;;
-        --no-banner)    : ;;
+        -y|--yes)          ASSUME_YES=1 ;;
+        --with-service)    WITH_SERVICE=1 ;;
+        --reset-password)  RESET_PASSWORD=1 ;;
+        --no-banner)       : ;;
         -h|--help)      usage; exit 0 ;;
         *)              error "未知参数: $arg"; usage; exit 1 ;;
     esac
@@ -106,7 +112,7 @@ done
 # ---------------------------------------------------------------------------
 # 1. 安装 uv
 # ---------------------------------------------------------------------------
-banner "步骤 1/6: 检查 uv 包管理器"
+banner "步骤 1/7: 检查 uv 包管理器"
 
 UV_BIN="$(command -v uv 2>/dev/null || true)"
 if [ -z "$UV_BIN" ] && [ -x "${HOME}/.local/bin/uv" ]; then
@@ -132,7 +138,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. 安装 Python 3.12
 # ---------------------------------------------------------------------------
-banner "步骤 2/6: 检查 Python 3.12"
+banner "步骤 2/7: 检查 Python 3.12"
 
 PY_OK=0
 if command -v python3 >/dev/null 2>&1; then
@@ -162,7 +168,7 @@ fi
 # ---------------------------------------------------------------------------
 # 3. 安装依赖 (uv sync)
 # ---------------------------------------------------------------------------
-banner "步骤 3/6: 安装依赖 (uv sync)"
+banner "步骤 3/7: 安装依赖 (uv sync)"
 
 cd "${PENG_ROOT}"
 "${UV_BIN}" sync --python 3.12
@@ -174,7 +180,7 @@ VENV_PYTHON="${PENG_ROOT}/.venv/bin/python"
 # ---------------------------------------------------------------------------
 # 4. 验证安装
 # ---------------------------------------------------------------------------
-banner "步骤 4/6: 验证安装"
+banner "步骤 4/7: 验证安装"
 
 "${VENV_PYTHON}" -c "import peng" \
     || die "peng 包导入失败，请检查上方依赖安装日志"
@@ -206,9 +212,24 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 5. API Key 检查
+# WebUI 访问密码（🔐 事务#4517）
 # ---------------------------------------------------------------------------
-banner "步骤 5/6: 检查大模型 API 密钥"
+banner "WebUI 访问密码"
+
+PW_ARGS=()
+[ "$RESET_PASSWORD" = "1" ] && PW_ARGS+=(--reset)
+[ -n "${PENG_WEBUI_PASSWORD:-}" ] && PW_ARGS+=(--password "${PENG_WEBUI_PASSWORD}")
+[ "$ASSUME_YES" = "1" ] && PW_ARGS+=(--generate)
+if "${PENG_ROOT}/bin/fly" password "${PW_ARGS[@]}"; then
+    success "WebUI 访问密码已就绪（首次访问 WebUI 需输入，之后免输入）"
+else
+    warn "WebUI 访问密码未设置（非致命），可稍后运行: ./bin/fly password"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. API Key 检查
+# ---------------------------------------------------------------------------
+banner "步骤 6/7: 检查大模型 API 密钥"
 
 HAS_KEY=0
 for env_var in ZHIPU_AI_API_KEY OPENAI_API_KEY DASHSCOPE_API_KEY DEEPSEEK_API_KEY; do
@@ -257,7 +278,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. ripgrep 搜索加速（可选，非致命）
 # ---------------------------------------------------------------------------
-banner "步骤 6/6: 检查 ripgrep"
+banner "步骤 7/7: 检查 ripgrep"
 
 "${VENV_PYTHON}" -X utf8 -c "import sys; from peng.common.ripgrep import ensure_ripgrep; sys.exit(0 if ensure_ripgrep() else 1)" \
     && success "ripgrep 就绪（grep 工具将优先使用）" \

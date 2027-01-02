@@ -1,12 +1,11 @@
 /**
- * {{ agent_name }} 登录页面 JavaScript
+ * {{ agent_name }} 登录页面 JavaScript（事务#4517：单密码模式）
  *
  * 功能：
  * - 密码显示/隐藏切换
- * - 表单验证
- * - 登录提交处理
- * - 记住我功能
- * - 错误提示
+ * - 提交到 /api/auth/login（成功后服务端下发会话 cookie，下次免输入）
+ * - 限速提示：两次尝试间隔 ≥3 秒（按钮倒计时），每日最多 10 次错误
+ * - 登录成功后跳回 next 参数指定的页面（默认 /）
  */
 
 // ==================== 初始化 ====================
@@ -15,7 +14,8 @@ document.addEventListener('DOMContentLoaded', () => {
     initTheme();
     initPasswordToggle();
     initLoginForm();
-    loadRememberedUsername();
+    checkStatus();
+    updateCountdownLabel();
 });
 
 // ==================== 主题管理 ====================
@@ -43,191 +43,184 @@ function initPasswordToggle() {
 
 // ==================== 登录表单处理 ====================
 
+// 限速状态（由 /api/auth/status 与登录响应同步）
+let _retryNotBefore = 0;   // 时间戳（ms）：此前不允许再次提交
+let _blockedToday = false; // 今日错误次数已达上限
+
 function initLoginForm() {
     const form = document.getElementById('login-form');
     const loginBtn = document.getElementById('login-btn');
     const errorDiv = document.getElementById('login-error');
+    const infoDiv = document.getElementById('login-info');
+    const passwordInput = document.getElementById('password');
 
-    if (form) {
-        form.addEventListener('submit', async (e) => {
-            e.preventDefault();
+    if (!form) return;
 
-            // 获取表单数据
-            const username = document.getElementById('username').value.trim();
-            const password = document.getElementById('password').value;
-            const rememberMe = document.getElementById('remember-me').checked;
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        hideEl(infoDiv);
 
-            // 验证输入
-            if (!validateForm(username, password, errorDiv)) {
+        if (_blockedToday) {
+            showError(errorDiv, `今日密码错误已达上限，请明天再试或在服务器上执行 bin/fly password --reset 重置`);
+            return;
+        }
+        const now = Date.now();
+        if (now < _retryNotBefore) {
+            showError(errorDiv, `尝试过于频繁，请在 ${Math.ceil((_retryNotBefore - now) / 1000)} 秒后重试`);
+            return;
+        }
+
+        const password = passwordInput.value;
+        if (!password) {
+            showError(errorDiv, '请输入访问密码');
+            return;
+        }
+
+        setLoading(true, loginBtn);
+        hideEl(errorDiv);
+
+        try {
+            const response = await fetch('/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({ password })
+            });
+
+            let data = {};
+            try { data = await response.json(); } catch (e) {}
+
+            if (response.ok && data.ok) {
+                showInfo(infoDiv, '✅ 密码正确，正在进入...');
+                const next = getNextParam();
+                // 下次访问免输入：会话 cookie 由服务端 Set-Cookie 下发（HttpOnly，30天）
+                setTimeout(() => { window.location.href = next; }, 200);
                 return;
             }
 
-            // 显示加载状态
-            setLoading(true, loginBtn);
-            hideError(errorDiv);
-
-            try {
-                // 发送登录请求
-                const response = await fetch('/api/login', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        username,
-                        password,
-                        remember_me: rememberMe,
-                    }),
-                });
-
-                const data = await response.json();
-
-                if (response.ok) {
-                    // 登录成功
-                    handleLoginSuccess(data, rememberMe, username);
+            // 限速（429）：两次尝试间隔 <3 秒
+            if (response.status === 429) {
+                if (data.retry_after) {
+                    _retryNotBefore = Date.now() + data.retry_after * 1000;
+                    showError(errorDiv, data.error || `尝试过于频繁，请稍后重试`);
+                    startCountdown();
                 } else {
-                    // 登录失败
-                    handleLoginError(data.detail || '登录失败，请检查用户名和密码', errorDiv);
+                    // 每日上限
+                    _blockedToday = true;
+                    showError(errorDiv, data.error || '今日密码错误次数已达上限，请明天再试');
                 }
-            } catch (error) {
-                console.error('登录请求失败:', error);
-                handleLoginError('网络错误，请稍后重试', errorDiv);
-            } finally {
                 setLoading(false, loginBtn);
+                return;
             }
-        });
-    }
-}
 
-// ==================== 表单验证 ====================
-
-function validateForm(username, password, errorDiv) {
-    // 验证用户名
-    if (!username) {
-        showError('请输入用户名', errorDiv);
-        document.getElementById('username').focus();
-        return false;
-    }
-
-    if (username.length < 3) {
-        showError('用户名长度至少为 3 个字符', errorDiv);
-        document.getElementById('username').focus();
-        return false;
-    }
-
-    // 验证密码
-    if (!password) {
-        showError('请输入密码', errorDiv);
-        document.getElementById('password').focus();
-        return false;
-    }
-
-    if (password.length < 6) {
-        showError('密码长度至少为 6 个字符', errorDiv);
-        document.getElementById('password').focus();
-        return false;
-    }
-
-    return true;
-}
-
-// ==================== 登录成功处理 ====================
-
-function handleLoginSuccess(data, rememberMe, username) {
-    // 如果选择了记住我，保存用户名
-    if (rememberMe) {
-        localStorage.setItem('peng-remembered-username', username);
-    }
-
-    // 显示成功消息
-    showSuccess('登录成功，正在跳转...');
-
-    // 延迟跳转到主页
-    setTimeout(() => {
-        // 如果有 token，保存到 localStorage
-        if (data.token) {
-            localStorage.setItem('peng-token', data.token);
+            // 密码错误（401）：服务端已记录失败次数；下一次尝试需等 3 秒
+            _retryNotBefore = Date.now() + 3000;
+            const failed = data.login_failures;
+            const limit = data.login_limit;
+            const counter = (typeof failed === 'number' && typeof limit === 'number')
+                ? `（今日已错误 ${failed}/${limit} 次）` : '';
+            showError(errorDiv, `❌ ${data.error || '密码错误'}${counter}`);
+            if (typeof failed === 'number' && typeof limit === 'number' && failed >= limit) {
+                _blockedToday = true;
+            }
+            passwordInput.select();
+            startCountdown();
+        } catch (err) {
+            showError(errorDiv, '网络错误，无法连接服务器');
+        } finally {
+            setLoading(false, loginBtn);
         }
-
-        // 跳转到主页
-        window.location.href = '/';
-    }, 1000);
+    });
 }
 
-// ==================== 登录失败处理 ====================
+// ==================== 状态检查 ====================
 
-function handleLoginError(message, errorDiv) {
-    showError(message, errorDiv);
-}
-
-// ==================== 记住我功能 ====================
-
-function loadRememberedUsername() {
-    const rememberedUsername = localStorage.getItem('peng-remembered-username');
-    if (rememberedUsername) {
-        const usernameInput = document.getElementById('username');
-        const rememberMeCheckbox = document.getElementById('remember-me');
-
-        if (usernameInput) {
-            usernameInput.value = rememberedUsername;
+async function checkStatus() {
+    try {
+        const response = await fetch('/api/auth/status', { credentials: 'same-origin' });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!data.password_set || data.authenticated) {
+            // 未设密码或已登录：直接进入主页
+            window.location.href = getNextParam();
+            return;
         }
+        if (data.login_failures >= data.login_limit) {
+            _blockedToday = true;
+            showError(document.getElementById('login-error'),
+                `今日密码错误已达 ${data.login_limit} 次，请明天再试或在服务器上执行 bin/fly password --reset 重置`);
+        } else if (data.retry_after > 0) {
+            _retryNotBefore = Date.now() + data.retry_after * 1000;
+        }
+    } catch (e) {}
+}
 
-        if (rememberMeCheckbox) {
-            rememberMeCheckbox.checked = true;
+function getNextParam() {
+    const params = new URLSearchParams(window.location.search);
+    const next = params.get('next');
+    // 只允许站内相对路径，防开放重定向
+    if (next && next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/login')) {
+        return next;
+    }
+    return '/';
+}
+
+// ==================== 倒计时 ====================
+
+let _countdownTimer = null;
+
+function startCountdown() {
+    if (_countdownTimer) return;
+    _countdownTimer = setInterval(updateCountdownLabel, 200);
+}
+
+function updateCountdownLabel() {
+    const loginBtn = document.getElementById('login-btn');
+    const btnText = loginBtn ? loginBtn.querySelector('.btn-text') : null;
+    if (!btnText) return;
+    const remain = Math.ceil((_retryNotBefore - Date.now()) / 1000);
+    if (remain > 0) {
+        loginBtn.disabled = true;
+        btnText.textContent = `${remain} 秒后可重试`;
+    } else {
+        loginBtn.disabled = false;
+        btnText.textContent = '进入';
+        if (_countdownTimer) {
+            clearInterval(_countdownTimer);
+            _countdownTimer = null;
         }
     }
 }
 
-// ==================== UI 状态管理 ====================
+// ==================== UI 辅助 ====================
 
 function setLoading(loading, loginBtn) {
     const btnText = loginBtn.querySelector('.btn-text');
     const btnLoading = loginBtn.querySelector('.btn-loading');
-
     if (loading) {
         loginBtn.disabled = true;
         if (btnText) btnText.style.display = 'none';
         if (btnLoading) btnLoading.style.display = 'flex';
     } else {
         loginBtn.disabled = false;
-        if (btnText) btnText.style.display = 'inline';
+        if (btnText) btnText.style.display = '';
         if (btnLoading) btnLoading.style.display = 'none';
+        updateCountdownLabel();
     }
 }
 
-function showError(message, errorDiv) {
-    if (errorDiv) {
-        errorDiv.textContent = message;
-        errorDiv.style.display = 'block';
-        errorDiv.className = 'error-message';
-    }
+function showError(errorDiv, message) {
+    if (!errorDiv) return;
+    errorDiv.textContent = message;
+    errorDiv.style.display = 'block';
 }
 
-function hideError(errorDiv) {
-    if (errorDiv) {
-        errorDiv.style.display = 'none';
-        errorDiv.textContent = '';
-    }
+function showInfo(infoDiv, message) {
+    if (!infoDiv) return;
+    infoDiv.textContent = message;
+    infoDiv.style.display = 'block';
 }
 
-function showSuccess(message) {
-    const errorDiv = document.getElementById('login-error');
-    if (errorDiv) {
-        errorDiv.textContent = message;
-        errorDiv.style.display = 'block';
-        errorDiv.className = 'success-message';
-    }
+function hideEl(el) {
+    if (el) el.style.display = 'none';
 }
-
-// ==================== 键盘快捷键 ====================
-
-// 支持在输入框中按 Enter 键提交表单（表单默认已支持）
-// 支持按 Esc 键清空密码
-document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-        const passwordInput = document.getElementById('password');
-        if (passwordInput && document.activeElement === passwordInput) {
-            passwordInput.value = '';
-        }
-    }
-});

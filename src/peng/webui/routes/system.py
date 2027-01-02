@@ -683,6 +683,15 @@ async def webui_debug_help():
     """返回调试API使用说明"""
     return {
         "usage": "curl http://localhost:6688/api/webui/debug  # 就是这个接口，返回使用说明",
+        "auth": {
+            "desc": "🔐 设置了 WebUI 密码后，调试接口需携带调试密钥（仅能访问本组接口，不能登录）",
+            "header": "X-Peng-Debug: <SHA256(SHA256(用户密码)) 的 hex>",
+            "get_key": "bin/fly password --show-debug-key   # 在服务器上查看调试密钥",
+            "curl_example": "curl -H \"X-Peng-Debug: $(bin/fly password --show-debug-key)\" -X POST "
+                            "http://localhost:6688/api/webui/debug-eval -H 'Content-Type: application/json' "
+                            "-d '{\"code\":\"result=1+1\"}'",
+            "unauthenticated": "未设置密码时无需认证；从 localhost/127.0.0.1 访问也免认证（仅远程调用需要本密钥）",
+        },
         "api": {
             "POST /api/webui/debug-exec": {"desc": "【服务端】Python exec执行代码", "params": {"code": "Python代码字符串(最长10000字符)"}},
             "POST /api/webui/debug-eval": {"desc": "【服务端】执行Python代码，可获取/修改运行时任何状态", "params": {"code": "Python代码字符串(最多10000字符)"}},

@@ -35,7 +35,14 @@ def _fetch_json(path: str, timeout: float = 10.0) -> dict | None:
     try:
         import requests
 
-        resp = requests.get(f"{_service_base_url()}{path}", timeout=timeout)
+        headers = {}
+        try:  # 🔐 事务#4517：携带本机内部凭证（WebUI 设置密码后仍可读取）
+            from peng.webui.auth import internal_headers
+
+            headers.update(internal_headers())
+        except Exception:
+            pass
+        resp = requests.get(f"{_service_base_url()}{path}", timeout=timeout, headers=headers)
         if resp.status_code != 200:
             return None
         return resp.json()

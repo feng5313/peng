@@ -154,6 +154,7 @@ function createWebSocketWithReconnect(wsUrl, xterm, tabId, onOpen, onClose, onRe
       try {
         // 先尝试解析为JSON消息
         const msg = JSON.parse(event.data);
+        if (handleAuthMessage(msg)) return;  // 🔐 事务#4517：会话失效→登录页
         if (msg.type === 'session_created' && msg.session_id) {
           // 🔧 修复：后端创建新会话后返回session_id，保存到tab对象
           const tab = state.terminalTabs.find(t => t.id === tabId);
@@ -197,6 +198,7 @@ function createWebSocketWithReconnect(wsUrl, xterm, tabId, onOpen, onClose, onRe
     };
 
     ws.onclose = (event) => {
+      if (handleAuthClose(event)) return;  // 🔐 事务#4517：停止重连，跳登录页
 
       // 🔧 修复：需求#7 - 断开前尝试最后同步一次屏幕（页面刷新等场景）
       // 使用 sendBeacon 或同步发送（WebSocket可能已经关闭，所以用try-catch）

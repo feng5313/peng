@@ -43,6 +43,17 @@ from peng.db.connection import get_connection, get_cursor, row_to_dict, rows_to_
 
 logger = logging.getLogger(__name__)
 
+
+def _peng_internal_headers() -> dict[str, str]:
+    """🔐 事务#4517：本机内部客户端凭证头（WebUI 设置密码后仍可访问 API）"""
+    try:
+        from peng.webui.auth import internal_headers
+
+        return internal_headers()
+    except Exception:
+        return {}
+
+
 # Agent 名称
 AGENT_NAME = get_agent_name()  # 从配置中获取
 MASTER_NAME = get_master_name()
@@ -234,7 +245,7 @@ class MessageDatabase(metaclass=MetaSingleton):
             req = urllib.request.Request(
                 url,
                 data=payload,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **_peng_internal_headers()},  # 🔐 事务#4517
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=3) as resp:

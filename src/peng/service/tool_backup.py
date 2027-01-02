@@ -50,6 +50,17 @@ from peng.common.paths import (
 
 logger = logging.getLogger(__name__)
 
+
+def _internal_auth_headers() -> dict[str, str]:
+    """🔐 事务#4517：本机内部客户端凭证头（WebUI 设置密码后仍可访问 API）"""
+    try:
+        from peng.webui.auth import internal_headers
+
+        return internal_headers()
+    except Exception:
+        return {}
+
+
 # ==================== 回滚元数据存储池 ====================
 # 历史遗留内存池：旧的 rollback:id:<uuid12> 链接在服务未重启时仍可解析；
 # 新回滚链接统一使用持久化ID "<task_id>-<seq>"（见 RollbackIdRegistry 一节），
@@ -1103,6 +1114,7 @@ def _nest_exec_post(
                     params={"nest": nest_name, "command": command, "timeout": timeout},
                     json={},
                     timeout=timeout + 10,
+                    headers=_internal_auth_headers(),  # 🔐 事务#4517
                 )
                 result = resp.json()
                 if not result.get("success"):

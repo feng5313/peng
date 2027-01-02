@@ -21,6 +21,17 @@ from typing import Any
 
 _logger = logging.getLogger(__name__)
 
+
+def _peng_internal_headers() -> dict[str, str]:
+    """🔐 事务#4517：本机内部客户端凭证头（WebUI 设置密码后仍可访问 API）"""
+    try:
+        from peng.webui.auth import internal_headers
+
+        return internal_headers()
+    except Exception:
+        return {}
+
+
 # 轮询参数
 _MSG_POLL_INTERVAL = 0.1  # 轮询间隔（秒）
 _MSG_POLL_TIMEOUT = 30.0  # 轮询超时（秒）—— 足够覆盖 InboxMonitor 串行处理排队消息的延迟
@@ -66,7 +77,7 @@ def _resolve_workdir_from_nest(nest: str | None, workdir: str | None) -> str | N
         peng_port = int(os.environ.get("PENG_PORT", "6688"))
         url = f"http://{peng_host}:{peng_port}/api/nest/list"
         
-        req = urllib.request.Request(url, method="GET")
+        req = urllib.request.Request(url, method="GET", headers=_peng_internal_headers())  # 🔐 事务#4517
         req.add_header("Content-Type", "application/json")
         
         with urllib.request.urlopen(req, timeout=3) as resp:

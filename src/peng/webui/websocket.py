@@ -1008,6 +1008,28 @@ async def _send_history_output_async(
         logger.error(f"[WebSocket后台任务] 异步发送历史输出失败: {e}\n{traceback.format_exc()}")
 
 
+async def _ws_auth_ok(websocket: WebSocket) -> bool:
+    """
+    🔐 事务#4517：校验 WebSocket 握手是否已认证。
+
+    未设置密码 → 放行；内部客户端凭证或会话 cookie 有效 → 放行；
+    否则先 accept 再以 4401 码关闭，并推送一条 JSON 提示，让前端跳转登录页。
+    """
+    from peng.webui import auth
+
+    client = websocket.client.host if websocket.client else None
+    if auth.is_authenticated(websocket.cookies, websocket.headers, client_host=client):
+        return True
+    await websocket.accept()
+    try:
+        await websocket.send_text(json.dumps({"type": "auth_required", "message": "未认证，请先登录"}))
+    except Exception:
+        pass
+    await websocket.close(code=4401, reason="unauthenticated")
+    logger.info("🔐 WebSocket 未认证连接已拒绝: %s", websocket.url.path if websocket.url else "")
+    return False
+
+
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """
     WebSocket 端点
@@ -1015,6 +1037,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     处理进程输出的实时推送
     """
     from peng.ui.output_reader import get_output_reader
+
+    # 🔐 事务#4517：WebSocket 握手鉴权（BaseHTTPMiddleware 不覆盖 WS，需在端点内校验）
+    if not await _ws_auth_ok(websocket):
+        return
 
     await manager.connect(websocket)
     reader = get_output_reader()
@@ -1338,6 +1364,10 @@ async def terminal_websocket_endpoint(
         rows: 初始行数（创建新会话时使用，默认24）
         nest: 远程nest名称（可选，指定后在远程nest上创建终端）
     """
+    # 🔐 事务#4517：WebSocket 握手鉴权（本地/远程终端统一校验）
+    if not await _ws_auth_ok(websocket):
+        return
+
     # 🔧 如果指定了远程nest，走远程终端路径
     if nest and nest != "local":
         await _remote_terminal_endpoint(websocket, session_id, cols, rows, nest)

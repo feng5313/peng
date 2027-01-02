@@ -142,10 +142,12 @@ function initWebSocket() {
 
     state.ws.onmessage = (event) => {
       const data = JSON.parse(event.data);
+      if (handleAuthMessage(data)) return;  // 🔐 事务#4517：会话失效→登录页
       handleWebSocketMessage(data);
     };
 
-    state.ws.onclose = () => {
+    state.ws.onclose = (event) => {
+      if (handleAuthClose(event)) { state.ws = null; return; }  // 🔐 事务#4517：停止重连，跳登录页
       const nestTrafficEl = document.getElementById('nest-traffic');
       if (nestTrafficEl) nestTrafficEl.textContent = '';
 

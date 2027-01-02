@@ -36,6 +36,16 @@ import uuid
 from pathlib import Path
 
 
+def _internal_headers() -> dict[str, str]:
+    """🔐 事务#4517：本机内部客户端凭证头（WebUI 设置密码后仍可访问 API）"""
+    try:
+        from peng.webui.auth import internal_headers
+
+        return internal_headers()
+    except Exception:
+        return {}
+
+
 def _ensure_safe_stdio() -> None:
     """让 stdout/stderr 永不因编码问题中断（Windows GBK 控制台/重定向场景）。
 
@@ -142,7 +152,7 @@ def _do_exec(nest_name: str, command: str, timeout: int = 60, stream: bool = Fal
             params = urllib.parse.urlencode({"nest": nest_name, "command": command, "timeout": timeout})
             url = f"http://{api_host}:{port}/api/nest/exec?{params}"
             body = json.dumps({}).encode("utf-8")
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", **_internal_headers()})
             with urllib.request.urlopen(req, timeout=timeout + 10) as resp:
                 result = json.loads(resp.read().decode("utf-8"))
         except urllib.error.URLError as e:
@@ -192,6 +202,7 @@ def _do_exec_stream(nest_name: str, command: str, timeout: int, port: int, api_h
             req = urllib.request.Request(url, data=body, headers={
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
+                **_internal_headers(),  # 🔐 事务#4517
             })
             
             _safe_write(sys.stdout, f"[{nest_name}]$ {command}\n")

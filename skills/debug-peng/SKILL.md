@@ -143,6 +143,20 @@ python3 /tmp/test_lsp.py
 
 ## 六、服务端调试（不依赖浏览器）
 
+### 🔐 认证（设置了 WebUI 密码时必须）
+
+**localhost / 127.0.0.1 访问免密码**——技能在本机执行时下面的 `curl http://localhost:6688/...` 无需认证头，直接可用。
+只有从其他机器（非回环地址）调用时才需要**调试密钥**：`SHA256(SHA256(用户密码))` 的 hex，通过请求头 `X-Peng-Debug` 携带。
+它只能访问本章节的调试接口（`/api/webui/debug*`、`/api/nest/exec`），**不能用于登录 WebUI**。
+
+```bash
+# 在服务器上查看调试密钥（未设密码时输出"无需认证"）
+KEY=$(bin/fly password --show-debug-key | grep -o '[0-9a-f]\{64\}')
+# 或由用户密码直接计算：
+# python3 -c "import hashlib;p='用户密码';print(hashlib.sha256(hashlib.sha256(p.encode()).hexdigest().encode()).hexdigest())"
+```
+所有 curl 加 `-H "X-Peng-Debug: $KEY"`（本机 localhost 可省略）。未设置密码时无需认证。
+
 ### Python eval — 查询peng服务端状态
 
 ```json
@@ -150,7 +164,7 @@ python3 /tmp/test_lsp.py
 {"code": "len(MessageManager().db.get_all_messages())"}
 ```
 ```
-curl -s -X POST http://localhost:6688/api/webui/debug-eval -H "Content-Type: application/json" -d @/tmp/q.json
+curl -s -X POST http://localhost:6688/api/webui/debug-eval -H "Content-Type: application/json" -H "X-Peng-Debug: $KEY" -d @/tmp/q.json
 ```
 
 ### Python exec — 修改peng服务端状态（通过result返回）
@@ -160,20 +174,20 @@ curl -s -X POST http://localhost:6688/api/webui/debug-eval -H "Content-Type: app
 {"code": "import sys; result[\"version\"] = sys.version"}
 ```
 ```
-curl -s -X POST http://localhost:6688/api/webui/debug-exec -H "Content-Type: application/json" -d @/tmp/ex.json
+curl -s -X POST http://localhost:6688/api/webui/debug-exec -H "Content-Type: application/json" -H "X-Peng-Debug: $KEY" -d @/tmp/ex.json
 ```
 
 ### 在远端nest执行bash命令
 
 ```
-curl -s -X POST "http://localhost:6688/api/nest/exec?nest=wsl&command=hostname&timeout=10" -H "Content-Type: application/json"
+curl -s -X POST "http://localhost:6688/api/nest/exec?nest=wsl&command=hostname&timeout=10" -H "Content-Type: application/json" -H "X-Peng-Debug: $KEY"
 ```
 返回：`{"success": true, "exit_code": 0, "stdout": "...", "stderr": "..."}`
 
 ### 获取完整状态快照
 
 ```
-curl -s http://localhost:6688/api/webui/debug-webui | python3 -m json.tool
+curl -s -H "X-Peng-Debug: $KEY" http://localhost:6688/api/webui/debug-webui | python3 -m json.tool
 ```
 
 ### 可用变量
@@ -231,7 +245,7 @@ for cid, cs in data.get('client_state', {}).items():
             print(f"  FAIL {f['key']}: expected={f['expected']}, actual={f['actual']}")
 ```
 ```
-curl -s http://localhost:6688/api/webui/debug-webui > /tmp/snap.json
+curl -s -H "X-Peng-Debug: $KEY" http://localhost:6688/api/webui/debug-webui > /tmp/snap.json
 python3 /tmp/read_result.py
 ```
 

@@ -159,7 +159,9 @@ def _resolve_workdir_from_nest(nest: str) -> str | None:
         peng_port = int(os.environ.get("PENG_PORT", "6688"))
         url = f"http://{peng_host}:{peng_port}/api/nest/list"
         
-        req = urllib.request.Request(url, method="GET")
+        from peng.webui.auth import internal_headers  # 🔐 事务#4517
+
+        req = urllib.request.Request(url, method="GET", headers=internal_headers())
         req.add_header("Content-Type", "application/json")
         
         with urllib.request.urlopen(req, timeout=3) as resp:

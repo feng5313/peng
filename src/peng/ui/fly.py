@@ -44,6 +44,151 @@ from peng.ui.message_utils import process_message as _process_message
 from peng.ui.message_utils import process_reply as _process_reply
 
 
+def _internal_auth_headers() -> dict[str, str]:
+    """🔐 事务#4517：本机内部客户端凭证头（WebUI 设置密码后仍可访问 API）"""
+    try:
+        from peng.webui.auth import internal_headers
+
+        return internal_headers()
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# 🔐 事务#4517：WebUI 访问密码管理
+# ---------------------------------------------------------------------------
+def _webui_password_status_line() -> str:
+    """返回密码设置状态描述"""
+    try:
+        from peng.webui.auth import get_password_hash, is_password_set
+
+        if is_password_set():
+            return "已设置（SHA256 加盐存储于 data/webui_auth.json）"
+        return "未设置（WebUI 无密码保护）"
+    except Exception as e:
+        return f"无法读取状态: {e}"
+
+
+def _read_new_password_twice() -> str | None:
+    """交互式读取新密码（两次输入一致才通过，不回显）；非 TTY 返回 None"""
+    import getpass
+
+    if not sys.stdin.isatty():
+        return None
+    for _ in range(3):
+        try:
+            pw1 = getpass.getpass("请输入新的 WebUI 访问密码（至少 4 位）: ")
+            pw2 = getpass.getpass("请再次输入密码: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if len(pw1) < 4:
+            print("❌ 密码长度至少 4 位，请重试")
+            continue
+        if pw1 != pw2:
+            print("❌ 两次输入不一致，请重试")
+            continue
+        return pw1
+    return None
+
+
+def _generate_random_password() -> str:
+    """生成 12 位随机密码（去掉易混淆字符）"""
+    import secrets
+    import string
+
+    alphabet = "".join(c for c in string.ascii_letters + string.digits if c not in "0O1lI")
+    return "".join(secrets.choice(alphabet) for _ in range(12))
+
+
+def _setup_webui_password(
+    *,
+    password: str | None = None,
+    reset: bool = False,
+    skip: bool = False,
+) -> bool:
+    """
+    设置 WebUI 访问密码（fly install / fly password 共用）。
+
+    Args:
+        password: 直接指定的密码（--password）
+        reset: True=已设置也重置；False=已设置则跳过
+        skip: True=跳过（--no-password / install.sh --yes 默认行为）
+
+    Returns:
+        True=密码已就绪（已设置或本次设置成功），False=未设置
+    """
+    from peng.webui.auth import is_password_set, set_password
+
+    already = is_password_set()
+    if already and not reset:
+        print(f"🔐 WebUI 访问密码{_webui_password_status_line()}")
+        return True
+    if skip:
+        print("⏭️  已跳过 WebUI 访问密码设置（可用 fly password 随时设置）")
+        return False
+
+    # 优先级：--password 参数 → 交互式输入 → 随机生成
+    if password is None:
+        password = _read_new_password_twice()
+        if password is None:
+            if sys.stdin.isatty():
+                print("❌ 未设置密码")
+                return False
+            password = _generate_random_password()
+            print(f"🎲 非交互环境，已自动生成随机密码: {password}")
+            print("   请妥善保存，可用 fly password --reset 修改")
+
+    try:
+        set_password(password)
+    except ValueError as e:
+        print(f"❌ 密码设置失败: {e}")
+        return False
+    from peng.webui.auth import get_debug_key
+
+    debug_key = get_debug_key()
+    print("🔐 WebUI 访问密码已设置（SHA256 加盐存储），首次访问 WebUI 需输入密码")
+    print(f"🔐 调试密钥（X-Peng-Debug，debug-peng 技能用）: {debug_key}")
+    return True
+
+
+def _handle_password_command(args: argparse.Namespace) -> int:
+    """fly password 子命令：设置/重置/清除/查看 WebUI 访问密码"""
+    from peng.webui.auth import clear_password, is_password_set
+
+    if args.status:
+        print(f"🔐 WebUI 访问密码: {_webui_password_status_line()}")
+        return 0
+    if args.show_debug_key:
+        from peng.webui.auth import get_debug_key
+
+        key = get_debug_key()
+        if key:
+            print(f"🔐 调试密钥（X-Peng-Debug）: {key}")
+            print('   用法: curl -H "X-Peng-Debug: <key>" -X POST http://localhost:6688/api/webui/debug-eval ...')
+        else:
+            print("ℹ️  未设置密码，调试接口无需认证")
+        return 0
+    if args.clear:
+        was_set = is_password_set()
+        clear_password()
+        if was_set:
+            print("🔓 WebUI 访问密码已清除，WebUI 恢复无密码访问")
+        else:
+            print("ℹ️  当前未设置密码（已清理残留的会话/限速状态）")
+        return 0
+    if is_password_set() and not args.reset:
+        print("🔐 WebUI 访问密码已设置。如需修改请使用: fly password --reset")
+        return 0
+    password = args.password
+    if password is None and args.generate:
+        password = _generate_random_password()
+        print(f"🎲 已自动生成随机密码: {password}")
+        print("   请妥善保存，可用 fly password --reset 修改")
+    ok = _setup_webui_password(password=password, reset=args.reset)
+    return 0 if ok else 1
+
+
 def _setup_global_exception_handler():
     """设置全局异常处理器，确保异常退出时有完整 traceback"""
 
@@ -137,6 +282,7 @@ def _create_arg_parser() -> argparse.ArgumentParser:
   fly service --webui       启动后台服务并启用WebUI
   fly service --force       强制启动（清理端口）
   fly install               安装为系统服务（peng + PostgreSQL）并启动
+  fly password [--reset]    设置/重置 WebUI 访问密码（--clear 清除，--status 查看状态）
   fly uninstall             卸载系统服务（peng + PostgreSQL）
   fly start                 启动 peng + nest 服务
   fly stop                  停止 peng + nest 服务
@@ -221,6 +367,56 @@ def _create_arg_parser() -> argparse.ArgumentParser:
 
     install_parser = subparsers.add_parser(
         "install", help="安装为系统服务（peng + PostgreSQL）并自动启动"
+    )
+    install_parser.add_argument(
+        "--password",
+        type=str,
+        default=None,
+        help="设置 WebUI 访问密码（未设置密码时生效；不传则交互式输入）",
+    )
+    install_parser.add_argument(
+        "--reset-password",
+        action="store_true",
+        help="重置 WebUI 访问密码（已设置密码时也重新设置）",
+    )
+    install_parser.add_argument(
+        "--no-password",
+        action="store_true",
+        help="跳过 WebUI 访问密码设置（保持无密码状态，不推荐）",
+    )
+
+    # 🔐 事务#4517：password 子命令（设置/重置/清除 WebUI 访问密码）
+    password_parser = subparsers.add_parser("password", help="设置/重置 WebUI 访问密码")
+    password_parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="重置密码（已设置密码时覆盖为新密码）",
+    )
+    password_parser.add_argument(
+        "--password",
+        type=str,
+        default=None,
+        help="直接指定新密码（不传则交互式输入，输入不回显）",
+    )
+    password_parser.add_argument(
+        "--clear",
+        action="store_true",
+        help="清除密码（关闭 WebUI 密码保护）",
+    )
+    password_parser.add_argument(
+        "--generate",
+        action="store_true",
+        help="非交互模式：未提供 --password 时自动生成随机密码并打印（install.sh --yes 使用）",
+    )
+    password_parser.add_argument(
+        "--status",
+        action="store_true",
+        help="仅显示当前密码设置状态",
+    )
+    password_parser.add_argument(
+        "--show-debug-key",
+        action="store_true",
+        help="显示调试密钥 SHA256(SHA256(密码))（debug-peng 技能 RPC 的 X-Peng-Debug 请求头）",
     )
 
     # uninstall 子命令
@@ -621,6 +817,7 @@ def run_fly(argv: list[str] | None = None) -> int:
         "status",
         "install",
         "uninstall",
+        "password",
         "rollback",
         "git-reset-soft",
         "git-reset-mixed",
@@ -868,6 +1065,7 @@ def run_fly(argv: list[str] | None = None) -> int:
         "status",
         "install",
         "uninstall",
+        "password",
         "rollback",
         "crash-logs",
         "clear-all-data",
@@ -1279,7 +1477,10 @@ def run_fly(argv: list[str] | None = None) -> int:
             for _i in range(15):
                 _time.sleep(1)
                 try:
-                    req = urllib.request.Request("http://localhost:6688/api/nest/list")
+                    req = urllib.request.Request(
+                        "http://localhost:6688/api/nest/list",
+                        headers=_internal_auth_headers(),  # 🔐 事务#4517
+                    )
                     with urllib.request.urlopen(req, timeout=2) as resp:
                         data = _json.loads(resp.read())
                     if "local" in {
@@ -1493,7 +1694,10 @@ def run_fly(argv: list[str] | None = None) -> int:
                     import urllib.request
                     import json as _json
 
-                    req = urllib.request.Request("http://localhost:6688/api/nest/list")
+                    req = urllib.request.Request(
+                        "http://localhost:6688/api/nest/list",
+                        headers=_internal_auth_headers(),  # 🔐 事务#4517
+                    )
                     with urllib.request.urlopen(req, timeout=3) as resp:
                         api_data = _json.loads(resp.read())
                     connections = {
@@ -1620,7 +1824,10 @@ def run_fly(argv: list[str] | None = None) -> int:
                     import urllib.request
                     import json as _json
 
-                    req = urllib.request.Request("http://localhost:6688/api/nest/list")
+                    req = urllib.request.Request(
+                        "http://localhost:6688/api/nest/list",
+                        headers=_internal_auth_headers(),  # 🔐 事务#4517
+                    )
                     with urllib.request.urlopen(req, timeout=3) as resp:
                         api_data = _json.loads(resp.read())
                     connections = {
@@ -1769,6 +1976,17 @@ def run_fly(argv: list[str] | None = None) -> int:
 
     elif command == "install":
         setup_logging_from_config()
+
+        # 🔐 事务#4517：检测/设置 WebUI 访问密码（未设置则设置；--reset-password 重置）
+        try:
+            _setup_webui_password(
+                password=getattr(args, "password", None),
+                reset=getattr(args, "reset_password", False),
+                skip=getattr(args, "no_password", False),
+            )
+        except Exception as e:
+            print(f"⚠️ WebUI 密码设置异常（非致命，可稍后运行 fly password）: {e}")
+
         if sys.platform == "win32":
             from peng.service.windows_service import (
                 _is_peng_installed,
@@ -1931,7 +2149,10 @@ def run_fly(argv: list[str] | None = None) -> int:
             for i in range(15):
                 time.sleep(1)
                 try:
-                    req = urllib.request.Request("http://localhost:6688/api/nest/list")
+                    req = urllib.request.Request(
+                        "http://localhost:6688/api/nest/list",
+                        headers=_internal_auth_headers(),  # 🔐 事务#4517
+                    )
                     with urllib.request.urlopen(req, timeout=2) as resp:
                         data = json.loads(resp.read())
                     if "local" in {
@@ -1981,6 +2202,10 @@ def run_fly(argv: list[str] | None = None) -> int:
             # 当 fly service 启动时会自动启动 local nest，并保证其不可用时立即重启
 
             return 0 if success else 1
+
+    elif command == "password":
+        setup_logging_from_config()
+        return _handle_password_command(args)
 
     elif command == "uninstall":
         setup_logging_from_config()

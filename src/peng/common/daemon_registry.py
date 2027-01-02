@@ -46,6 +46,17 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+
+def _peng_internal_headers() -> dict[str, str]:
+    """🔐 事务#4517：本机内部客户端凭证头（WebUI 设置密码后仍可访问 API）"""
+    try:
+        from peng.webui.auth import internal_headers
+
+        return internal_headers()
+    except Exception:
+        return {}
+
+
 _DAEMON_FILE_NAME = "daemon.json"
 
 # daemon退出码标记：包装命令在daemon进程结束时把退出码以
@@ -330,7 +341,9 @@ def _http_nest_exec(
             {"nest": nest_name, "command": command, "timeout": timeout}
         )
         url = f"http://localhost:{port}/api/nest/exec?{params}"
-        req = urllib.request.Request(url, data=b"", method="POST")
+        req = urllib.request.Request(
+            url, data=b"", method="POST", headers=_peng_internal_headers()  # 🔐 事务#4517
+        )
         with urllib.request.urlopen(req, timeout=timeout + 5) as resp:
             result = _json.loads(resp.read().decode("utf-8"))
         if result.get("success"):

@@ -11,6 +11,7 @@
 
 // 模块加载列表（按依赖顺序，路径相对于 /static/js/）
 var __peng_modules = [
+  'modules/auth.js',
   'modules/state.js',
   'modules/undo-redo.js',
   'modules/output-history.js',

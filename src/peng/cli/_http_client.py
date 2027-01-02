@@ -107,14 +107,23 @@ class PengHttpClient:
         if data is not None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
 
+        # 构建请求头（🔐 事务#4517：携带本机内部客户端凭证，通过 WebUI 密码保护）
+        headers = {}
+        if body:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        try:
+            from peng.webui.auth import internal_headers
+
+            headers.update(internal_headers())
+        except Exception as e:  # 内部凭证不可用时退化为无认证（WebUI 未设密码时仍可工作）
+            logger.debug(f"获取内部凭证失败: {e}")
+
         # 创建请求
         req = urllib.request.Request(
             url,
             data=body,
             method=method,
-            headers={"Content-Type": "application/json; charset=utf-8"}
-            if body
-            else {},
+            headers=headers,
         )
 
         try:

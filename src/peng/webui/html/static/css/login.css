@@ -222,6 +222,25 @@
     color: var(--text-secondary);
 }
 
+/* 事务#4517：密码提示（重置命令） */
+.login-help {
+    font-size: 12px !important;
+    color: var(--text-muted) !important;
+    line-height: 1.6;
+}
+
+.login-help code {
+    font-family: Consolas, Monaco, monospace;
+    font-size: 12px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background-color: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    user-select: all;
+    white-space: nowrap;
+}
+
 .register-link {
     color: var(--accent-color);
     text-decoration: none;

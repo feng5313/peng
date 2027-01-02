@@ -44,6 +44,16 @@ logger = logging.getLogger(__name__)
 _SUBPROC_RUN_KW = dict(encoding="utf-8", errors="replace")
 
 
+def _internal_headers() -> dict[str, str]:
+    """🔐 事务#4517：本机内部客户端凭证头（WebUI 设置密码后仍可访问 API）"""
+    try:
+        from peng.webui.auth import internal_headers
+
+        return internal_headers()
+    except Exception:
+        return {}
+
+
 def _safe_print(msg: str, **kwargs) -> None:
     """安全打印，处理 Windows GBK 编码问题"""
     kwargs.setdefault("flush", True)
@@ -1823,7 +1833,7 @@ def do_status() -> int:
     for api_host in api_hosts:
         try:
             url = f"http://{api_host}:{webui_port}/api/nest/list"
-            req = urllib.request.Request(url)
+            req = urllib.request.Request(url, headers=_internal_headers())  # 🔐 事务#4517
             with urllib.request.urlopen(req, timeout=3) as resp:
                 api_data = _json.loads(resp.read())
             break

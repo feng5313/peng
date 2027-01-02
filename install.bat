@@ -15,6 +15,7 @@ REM                                 (target host + optional name)
 REM                               - auto-installs PostgreSQL if missing
 REM    install.bat --with-service Non-interactive: register scheduled-task
 REM                               service + auto-install PostgreSQL (UAC prompt)
+REM    install.bat --reset-password Reset the WebUI access password
 REM    install.bat --yes          Non-interactive, use defaults:
 REM                               no service / no nest / no PostgreSQL (CI friendly)
 REM    install.bat --help         Show help
@@ -24,8 +25,9 @@ REM    1. Detect/install uv (official Astral installer)
 REM    2. Detect/install Python 3.12 (uv python install)
 REM    3. uv sync - create .venv and install all dependencies
 REM    4. Verify installation (import peng + fly --help)
-REM    5. Check LLM API key configuration and print guidance
-REM    6. Interactive setup:
+REM    5. Set WebUI access password if not set (SHA256 salted hash stored)
+REM    6. Check LLM API key configuration and print guidance
+REM    7. Interactive setup:
 REM       - peng system service? [Y/n]
 REM       - nest client (connect to a remote peng service)? [y/N]
 REM         * target host (host or host:port, required)
@@ -48,6 +50,7 @@ if "%PENG_ROOT:~-1%"=="\" set "PENG_ROOT=%PENG_ROOT:~0,-1%"
 
 set "ASSUME_YES=0"
 set "WITH_SERVICE=0"
+set "RESET_PASSWORD=0"
 set "RC=0"
 set "INSTALL_SERVICE="
 set "INSTALL_NEST="
@@ -62,6 +65,7 @@ if "%~1"=="" goto :args_done
 if /i "%~1"=="-y"             ( set "ASSUME_YES=1" & shift & goto :parse_args )
 if /i "%~1"=="--yes"          ( set "ASSUME_YES=1" & shift & goto :parse_args )
 if /i "%~1"=="--with-service" ( set "WITH_SERVICE=1" & shift & goto :parse_args )
+if /i "%~1"=="--reset-password" ( set "RESET_PASSWORD=1" & shift & goto :parse_args )
 if /i "%~1"=="--no-banner"    ( shift & goto :parse_args )
 if /i "%~1"=="-h"             ( goto :usage )
 if /i "%~1"=="--help"         ( goto :usage )
@@ -78,10 +82,12 @@ echo   -y, --yes            Non-interactive, use defaults
 echo                        (no service, no nest, no PostgreSQL deploy)
 echo   --with-service       Non-interactive: register scheduled-task service
 echo                        and auto-install PostgreSQL (UAC prompt)
+echo   --reset-password     Reset the WebUI access password (even if one is set)
 echo   --no-banner          Skip banner
 echo   -h, --help           Show this help
 echo.
 echo Interactive mode (default) asks:
+echo   0. Set WebUI access password if not set (SHA256 stored)
 echo   1. Install peng system service? [Y/n]
 echo   2. Install nest client connecting to a remote peng service? [y/N]
 echo      (asks for target host and optional nest name, default=hostname)
@@ -91,6 +97,7 @@ echo.
 echo Environment variables:
 echo   PENG_SKIP_UV_INSTALL=1   Skip uv auto-install (use system uv)
 echo   PENG_SKIP_PY_INSTALL=1   Skip Python 3.12 auto-install (use system 3.12)
+echo   PENG_WEBUI_PASSWORD      Set WebUI access password directly (no prompt)
 exit /b 0
 
 :args_done
@@ -109,7 +116,7 @@ if not exist "%PENG_ROOT%\pyproject.toml" (
 
 REM ---------- Step 1/6: uv ----------
 echo.
-echo == Step 1/6: Check uv package manager ==
+echo == Step 1/7: Check uv package manager ==
 
 set "UV_CMD="
 where uv >nul 2>&1 && set "UV_CMD=uv"
@@ -164,7 +171,7 @@ echo [ OK ] uv installed
 REM ---------- Step 2/6: Python 3.12 ----------
 :py_check
 echo.
-echo == Step 2/6: Check Python 3.12 ==
+echo == Step 2/7: Check Python 3.12 ==
 
 set "PY_OK=0"
 where py >nul 2>&1 && (
@@ -192,7 +199,7 @@ echo [ OK ] Python 3.12 installed
 REM ---------- Step 3/6: dependencies ----------
 :deps
 echo.
-echo == Step 3/6: Install dependencies (uv sync) ==
+echo == Step 3/7: Install dependencies (uv sync) ==
 
 cd /d "%PENG_ROOT%"
 %UV_CMD% sync --python 3.12
@@ -210,7 +217,7 @@ if not exist "%VENV_PYTHON%" (
 
 REM ---------- Step 4/6: verify ----------
 echo.
-echo == Step 4/6: Verify installation ==
+echo == Step 4/7: Verify installation ==
 
 "%VENV_PYTHON%" -c "import peng" >nul 2>&1
 if errorlevel 1 (
@@ -237,9 +244,24 @@ if errorlevel 1 (
     echo [ OK ] PostgreSQL data directory ready
 )
 
-REM ---------- Step 5/6: API keys ----------
+REM ---------- WebUI access password (SHA256 stored) ----------
 echo.
-echo == Step 5/6: Check LLM API keys ==
+echo == WebUI access password ==
+set "PW_ARGS="
+if "%RESET_PASSWORD%"=="1" set "PW_ARGS=%PW_ARGS% --reset"
+if defined PENG_WEBUI_PASSWORD set "PW_ARGS=%PW_ARGS% --password %PENG_WEBUI_PASSWORD%"
+if "%ASSUME_YES%"=="1" set "PW_ARGS=%PW_ARGS% --generate"
+echo [INFO] Checking WebUI access password...
+"%VENV_PYTHON%" "%PENG_ROOT%\bin\fly" password %PW_ARGS%
+if errorlevel 1 (
+    echo [WARN] WebUI access password not set ^(non-fatal^), run later: bin\fly password
+) else (
+    echo [ OK ] WebUI access password ready ^(required on first visit, remembered after login^)
+)
+
+REM ---------- Step 6/7: API keys ----------
+echo.
+echo == Step 6/7: Check LLM API keys ==
 
 set "HAS_KEY=0"
 if defined ZHIPU_AI_API_KEY  ( echo [ OK ] ZHIPU_AI_API_KEY is set   & set "HAS_KEY=1" )
@@ -262,7 +284,7 @@ if "%HAS_KEY%"=="0" (
 
 REM ---------- Step 6/6: interactive service & nest setup ----------
 echo.
-echo == Step 6/6: Service and nest setup ==
+echo == Step 7/7: Service and nest setup ==
 
 REM Non-interactive mode: --yes (env only) or --with-service (service + PG)
 if "%WITH_SERVICE%"=="1" goto :nonint_service
