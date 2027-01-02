@@ -390,6 +390,68 @@ def migrate_pg_data_to_project_dir() -> bool:
     return _migrate_system_pg_cluster(target_data)
 
 
+def pg_migration_needed() -> bool:
+    """
+    检测是否需要将现有 PostgreSQL 数据迁移到项目数据目录
+
+    判定：目标目录无数据（PG_VERSION 不存在）且存在可迁移源：
+    - Docker 容器 peng-postgres 存在（含无权限访问的情形，交由 sudo 处理）
+    - 存在端口与项目配置一致的系统 PG 集群
+
+    供安装脚本决定是否以 sudo 运行迁移（避免无谓的 sudo 提示）。
+    """
+    target = _get_postgresql_data_dir()
+    target_data = target / "data"
+    if (target_data / "PG_VERSION").exists():
+        return False
+    if sys.platform == "win32":
+        return False
+
+    # Docker 容器检测
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", _container_name],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode == 0:
+            return True
+        err = (result.stderr or "").lower()
+        if "permission denied" in err:
+            # 无权限访问 docker，无法确认容器是否存在，假定需要迁移（由 sudo 处理）
+            return True
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+
+    # 系统 PG 集群检测（端口须与项目配置一致）
+    try:
+        result = subprocess.run(
+            ["pg_lsclusters", "-h"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode == 0:
+            from peng.db.connection import get_config
+
+            project_port = get_config().port
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 6 and parts[3] in ("online", "down") and int(parts[2]) == project_port:
+                    return True
+    except Exception:
+        pass
+
+    return False
+
+
 def ensure_project_pg_data_dir() -> bool:
     """
     确保项目 PostgreSQL 数据目录（data/postgresql）存在，并将现有数据迁移到该目录
