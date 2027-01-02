@@ -45,6 +45,7 @@ if sys.platform == "win32":
 
 # 全局变量：记录是否已执行过自动部署
 _auto_deploy_done: bool = False
+_migration_attempted: bool = False
 _container_name: str = "peng-postgres"
 
 # PostgreSQL数据目录（从配置读取，默认值）
@@ -121,6 +122,304 @@ def _get_postgresql_data_dir() -> Path:
     _peng_data_dir = data_root / "peng"
 
     return _data_root
+
+
+# ---------------------------------------------------------------------------
+# 项目数据目录（data/postgresql）保障与迁移
+# ---------------------------------------------------------------------------
+
+def _run_docker_cli(args: list[str], timeout: int = 180) -> subprocess.CompletedProcess:
+    """运行 docker CLI 命令；遇到 socket 权限错误时自动升级 sudo 重试"""
+    result = subprocess.run(
+        ["docker"] + args,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0 and "permission denied" in (result.stderr or "").lower():
+        result = subprocess.run(
+            ["sudo", "docker"] + args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+        )
+    return result
+
+
+def _docker_pg_data_source(container_name: str = _container_name) -> Path | None:
+    """
+    获取 Docker 容器 PGDATA（/var/lib/postgresql/data）在宿主机上的实际数据目录
+
+    命名卷场景返回 /var/lib/docker/volumes/<id>/_data；bind mount 场景返回宿主绑定路径。
+    容器不存在或无法访问时返回 None。
+    """
+    try:
+        result = _run_docker_cli(
+            ["inspect", "--format", "{{json .Mounts}}", container_name], timeout=30
+        )
+        if result.returncode != 0:
+            return None
+        import json as _json
+
+        mounts = _json.loads(result.stdout or "[]")
+        for mount in mounts:
+            if mount.get("Destination") == "/var/lib/postgresql/data":
+                src = mount.get("Source")
+                if src and Path(src).exists():
+                    return Path(src)
+        return None
+    except Exception as e:
+        logger.debug(f"获取容器 {container_name} 数据卷路径失败: {e}")
+        return None
+
+
+def _run_with_sudo_fallback(cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
+    """运行命令；遇到权限错误时自动升级 sudo 重试"""
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0 and (
+        "permission denied" in (result.stderr or "").lower()
+        or "Operation not permitted" in (result.stderr or "")
+    ):
+        result = subprocess.run(
+            ["sudo"] + cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+        )
+    return result
+
+
+def _migrate_docker_volume_to_target(src: Path, target_data: Path) -> bool:
+    """
+    将 Docker 容器命名卷中的数据迁移到项目数据目录，并重建容器
+
+    步骤：停止并删除旧容器 → 复制卷数据到 target_data → 修正属主（镜像内
+    postgres 用户 uid/gid=999）→ deploy_with_docker() 以新数据目录重建容器。
+    """
+    print(f"🚚 迁移 PostgreSQL 数据: {src} → {target_data}")
+    sys.stdout.flush()
+
+    # 1. 停止并删除旧容器（释放卷）
+    stop_result = _run_docker_cli(["stop", _container_name], timeout=60)
+    if stop_result.returncode != 0:
+        print(f"❌ 停止容器失败: {stop_result.stderr.strip()}")
+        sys.stdout.flush()
+        return False
+    rm_result = _run_docker_cli(["rm", _container_name], timeout=60)
+    if rm_result.returncode != 0:
+        print(f"❌ 删除容器失败: {rm_result.stderr.strip()}")
+        sys.stdout.flush()
+        return False
+
+    # 2. 复制卷数据到目标目录（保留权限/属主）
+    target_data.parent.mkdir(parents=True, exist_ok=True)
+    copy_result = _run_with_sudo_fallback(["cp", "-a", f"{src}/.", str(target_data) + "/"])
+    if copy_result.returncode != 0:
+        print(f"❌ 复制数据失败: {copy_result.stderr.strip()}")
+        sys.stdout.flush()
+        return False
+
+    # 3. 修正属主为镜像内 postgres 用户（uid=999），否则容器无法读取数据。
+    #    注意：仅指定 uid（宿主上 gid 999 可能不存在，chown 999:999 会报 invalid group）
+    chown_result = _run_with_sudo_fallback(["chown", "-R", "999", str(target_data)])
+    if chown_result.returncode != 0:
+        print(f"⚠️  修正属主失败（容器可能无法读取数据）: {chown_result.stderr.strip()}")
+        sys.stdout.flush()
+
+    # 4. 以新数据目录重建容器
+    if not deploy_with_docker():
+        print("❌ 重建 PostgreSQL 容器失败")
+        sys.stdout.flush()
+        return False
+
+    if not check_postgresql_available():
+        print("❌ 迁移后 PostgreSQL 不可用")
+        sys.stdout.flush()
+        return False
+
+    print(f"✅ PostgreSQL 数据已迁移到: {target_data}")
+    sys.stdout.flush()
+    return True
+
+
+def _migrate_system_pg_cluster(target_data: Path) -> bool:
+    """
+    将 Linux 系统 PostgreSQL 集群数据目录迁移到项目数据目录
+
+    步骤：停止集群 → 移动数据目录 → 更新 postgresql.conf 的 data_directory →
+    启动集群。需要 sudo 权限。
+    """
+    # 解析集群信息（Debian pg_lsclusters）
+    cluster_info = None
+    try:
+        result = subprocess.run(
+            ["pg_lsclusters", "-h"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 6 and parts[3] in ("online", "down"):
+                    cluster_info = (parts[0], parts[1], Path(parts[5]), int(parts[2]))
+                    break
+    except Exception:
+        pass
+
+    if not cluster_info:
+        return False
+    ver, cluster, data_dir, cluster_port = cluster_info
+    if not data_dir.exists() or data_dir.resolve() == target_data.resolve():
+        return True
+
+    # 安全校验：仅当集群端口与项目配置端口一致时才迁移，
+    # 避免误迁移同机其他 PostgreSQL 集群（如系统默认集群）
+    try:
+        from peng.db.connection import get_config
+
+        if cluster_port != get_config().port:
+            logger.info(
+                f"跳过系统集群迁移: 集群 {ver}/{cluster} 端口 {cluster_port} "
+                f"与项目配置端口 {get_config().port} 不一致"
+            )
+            return False
+    except Exception:
+        return False
+
+    print(f"🚚 迁移系统 PostgreSQL 集群数据: {data_dir} → {target_data}")
+    sys.stdout.flush()
+
+    # 1. 停止集群
+    stop_result = _run_with_sudo_fallback(["pg_ctlcluster", ver, cluster, "stop"], timeout=60)
+    if stop_result.returncode != 0:
+        print(f"❌ 停止集群失败: {stop_result.stderr.strip()}")
+        sys.stdout.flush()
+        return False
+
+    # 2. 移动数据目录
+    target_data.parent.mkdir(parents=True, exist_ok=True)
+    move_result = _run_with_sudo_fallback(["mv", str(data_dir), str(target_data)])
+    if move_result.returncode != 0:
+        print(f"❌ 移动数据目录失败: {move_result.stderr.strip()}")
+        sys.stdout.flush()
+        # 尝试恢复启动
+        _run_with_sudo_fallback(["pg_ctlcluster", ver, cluster, "start"], timeout=60)
+        return False
+
+    # 3. 更新 postgresql.conf 的 data_directory
+    import glob as glob_mod
+
+    for conf_path in glob_mod.glob("/etc/postgresql/*/*/postgresql.conf"):
+        try:
+            sed_cmd = (
+                f"sed -i \"s|data_directory = '{data_dir}'|"
+                f"data_directory = '{target_data}'|\" '{conf_path}'"
+            )
+            result = _run_with_sudo_fallback(["bash", "-c", sed_cmd])
+            if result.returncode == 0:
+                print(f"   ✓ 已更新 {conf_path}")
+                sys.stdout.flush()
+        except Exception as e:
+            logger.debug(f"更新 {conf_path} 失败: {e}")
+
+    # 4. 启动集群
+    start_result = _run_with_sudo_fallback(["pg_ctlcluster", ver, cluster, "start"], timeout=60)
+    if start_result.returncode != 0:
+        print(f"❌ 启动集群失败: {start_result.stderr.strip()}")
+        sys.stdout.flush()
+        return False
+
+    print(f"✅ 系统 PostgreSQL 集群数据已迁移到: {target_data}")
+    sys.stdout.flush()
+    return True
+
+
+def migrate_pg_data_to_project_dir() -> bool:
+    """
+    将当前 PostgreSQL 数据迁移到项目数据目录（data/postgresql），幂等
+
+    场景：
+    1. 目标目录已有数据（PG_VERSION 存在）→ 视为已迁移，返回 True
+    2. Docker 容器（peng-postgres）数据在命名卷 → 迁移卷数据到目标目录并重建容器
+    3. Linux 系统 PG 集群 → 移动数据目录并更新配置
+    4. Windows → 原生部署使用 LOCALAPPDATA 数据目录，无需迁移
+
+    Returns:
+        True 表示目标目录已承载数据（已迁移或原本就在目标位置）
+    """
+    global _migration_attempted
+
+    target = _get_postgresql_data_dir()
+    target_data = target / "data"
+
+    if (target_data / "PG_VERSION").exists():
+        return True
+
+    if sys.platform == "win32":
+        return True
+
+    # 同一进程内只尝试一次迁移，避免反复拉起 docker/sudo 子进程
+    if _migration_attempted:
+        return False
+    _migration_attempted = True
+
+    # 场景 2：Docker 容器
+    src = _docker_pg_data_source()
+    if src is not None:
+        if src.resolve() == target_data.resolve():
+            return True
+        return _migrate_docker_volume_to_target(src, target_data)
+
+    # 场景 3：系统 PG 集群
+    return _migrate_system_pg_cluster(target_data)
+
+
+def ensure_project_pg_data_dir() -> bool:
+    """
+    确保项目 PostgreSQL 数据目录（data/postgresql）存在，并将现有数据迁移到该目录
+
+    供 install.sh / install.bat / fly install 调用，幂等。
+    目录创建失败返回 False；迁移失败仅警告（不阻断安装流程）。
+
+    Returns:
+        True 表示数据目录已就绪
+    """
+    try:
+        target = _get_postgresql_data_dir()  # 自动创建目录
+        print(f"📁 PostgreSQL 数据目录: {target}")
+        sys.stdout.flush()
+    except Exception as e:
+        print(f"❌ 创建 PostgreSQL 数据目录失败: {e}")
+        sys.stdout.flush()
+        return False
+
+    try:
+        if migrate_pg_data_to_project_dir():
+            print("✅ PostgreSQL 数据目录已就绪")
+        else:
+            print("⚠️  PostgreSQL 数据迁移未完成（未发现可迁移数据或权限不足），目录已创建")
+        sys.stdout.flush()
+    except Exception as e:
+        print(f"⚠️  PostgreSQL 数据迁移异常（非致命）: {e}")
+        sys.stdout.flush()
+
+    return True
 
 
 def _check_port_reachable(host: str, port: int, timeout: float = 2.0) -> bool:
@@ -2327,6 +2626,12 @@ def ensure_postgresql(component_name: Literal["fly", "task", "msg"]) -> bool:
     if _auto_deploy_done:
         logger.debug(f"PostgreSQL自动部署已在其他组件中执行，跳过")
         return True
+
+    # 确保项目数据目录（data/postgresql）存在，并迁移现有数据到该目录（幂等，best-effort）
+    try:
+        ensure_project_pg_data_dir()
+    except Exception as e:
+        logger.warning(f"⚠️  项目数据目录保障失败（非致命）: {e}")
 
     logger.info(f"📋 [{component_name}] 检查PostgreSQL可用性...")
     cleanup_postgresql_idle_connections()

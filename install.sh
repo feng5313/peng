@@ -185,6 +185,16 @@ success "peng 包导入正常"
     || warn "bin/fly --help 返回非零，可稍后运行 ./bin/fly --help 人工确认"
 
 # ---------------------------------------------------------------------------
+# PostgreSQL 数据目录（data/postgresql）
+# ---------------------------------------------------------------------------
+banner "PostgreSQL 数据目录"
+
+info "确保 data/postgresql 存在，并迁移现有 PostgreSQL 数据到该目录..."
+"${VENV_PYTHON}" -X utf8 -c "import sys; from peng.db.postgres_auto_deploy import ensure_project_pg_data_dir; sys.exit(0 if ensure_project_pg_data_dir() else 1)" \
+    && success "PostgreSQL 数据目录就绪" \
+    || warn "PostgreSQL 数据目录保障未完成（非致命），可稍后运行 fly install 重试"
+
+# ---------------------------------------------------------------------------
 # 5. API Key 检查
 # ---------------------------------------------------------------------------
 banner "步骤 5/6: 检查大模型 API 密钥"

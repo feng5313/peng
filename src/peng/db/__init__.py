@@ -12,7 +12,8 @@ from .connection import (DBConfig, close_pool, get_async_connection,
                          get_config, get_connection, get_cursor, row_to_dict,
                          rows_to_list)
 from .postgres_auto_deploy import (check_postgresql_available,
-                                   ensure_postgresql, ensure_postgresql_fly,
+                                   ensure_postgresql, ensure_project_pg_data_dir,
+                                   ensure_postgresql_fly,
                                    ensure_postgresql_msg,
                                    ensure_postgresql_task)
 
@@ -31,5 +32,6 @@ __all__ = [
     "ensure_postgresql_fly",
     "ensure_postgresql_task",
     "ensure_postgresql_msg",
+    "ensure_project_pg_data_dir",
     "check_postgresql_available",
 ]

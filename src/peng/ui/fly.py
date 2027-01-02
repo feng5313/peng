@@ -1794,7 +1794,11 @@ def run_fly(argv: list[str] | None = None) -> int:
                 from peng.db.postgres_auto_deploy import (
                     check_postgresql_available,
                     ensure_postgresql_fly,
+                    ensure_project_pg_data_dir,
                 )
+
+                # 确保项目数据目录（data/postgresql）存在（幂等）
+                ensure_project_pg_data_dir()
 
                 if not check_postgresql_available():
                     print("[PostgreSQL] 未检测到可用实例，正在自动部署（scoop/winget）...")

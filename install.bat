@@ -226,6 +226,17 @@ if errorlevel 1 (
     echo [ OK ] fly command works
 )
 
+REM ---------- PostgreSQL data directory (data\postgresql) ----------
+echo.
+echo == PostgreSQL data directory ==
+echo [INFO] Ensuring data\postgresql exists and migrating existing data...
+"%VENV_PYTHON%" -X utf8 -c "import sys; from peng.db.postgres_auto_deploy import ensure_project_pg_data_dir; sys.exit(0 if ensure_project_pg_data_dir() else 1)"
+if errorlevel 1 (
+    echo [WARN] PostgreSQL data directory setup incomplete ^(non-fatal^), re-run fly install later
+) else (
+    echo [ OK ] PostgreSQL data directory ready
+)
+
 REM ---------- Step 5/6: API keys ----------
 echo.
 echo == Step 5/6: Check LLM API keys ==

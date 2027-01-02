@@ -706,6 +706,7 @@ class PathsConfig(BaseModel):
             "output_dir",
             "logs_dir",
             "history_dir",
+            "postgresql_data_dir",
         ]:
             path_str = getattr(self, attr, None)
             if path_str and not path_str.startswith("~/") and not Path(path_str).is_absolute():
